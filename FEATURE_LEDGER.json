@@ -1,9 +1,9 @@
 {
   "project": "OpencodeX",
-  "version": "4.0.0",
-  "versionCode": 6,
-  "tag": "v4.0.0",
-  "commit": "f8876e5",
+  "version": "4.0.1",
+  "versionCode": 7,
+  "tag": "v4.0.1",
+  "commit": "812437e",
   "updatedAt": "2026-12-09",
   "features": [
     {
@@ -148,7 +148,8 @@
         "opencodex_bridge/pkg/opencode/manager.go",
         "opencodex_bridge/pkg/workspace/handlers.go",
         "scripts/build_bridge.sh"
-      ]
+      ],
+      "updatedIn": "4.0.1"
     },
     {
       "id": "termux-bootstrap-bionic-opencode-installer",
@@ -224,8 +225,18 @@
       "files": [
         "app/build.gradle.kts"
       ]
+    },
+    {
+      "id": "bridge-boot-reliability",
+      "name": "OpenCode Boot Reliability (lowercase --log-level CLI contract, health-gated running status, spawn-storm throttle, child kill on failed boot)",
+      "status": "shipped",
+      "introducedIn": "4.0.1",
+      "files": [
+        "opencodex_bridge/pkg/opencode/manager.go",
+        "opencodex_bridge/pkg/opencode/manager_test.go"
+      ]
     }
   ],
-  "lastUpdated": "2026-12-08",
-  "currentVersion": "3.0.0"
+  "lastUpdated": "2026-12-09",
+  "currentVersion": "4.0.1"
 }

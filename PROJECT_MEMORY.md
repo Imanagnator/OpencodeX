@@ -5,7 +5,7 @@
 - **Owner / Maintainer:** Tamal Mitra (`Imanagnator/OpencodeX`)
 - **Application ID & Namespace:** `dev.ocodex` (exact 10 ASCII characters matching `com.termux` for offset-safe ELF relocation; Kotlin namespace renamed from `com.example` to `dev.ocodex` in v4.0.0)
 - **SDK Targets:** `minSdk = 26`, `targetSdk = 28` (allows native `execve()` in app `files/` without PRoot/root; distributed via GitHub Releases / F-Droid), `compileSdk = 36`
-- **Current Release:** `v4.0.0` (`versionCode = 6`, main HEAD `f8876e5`, tag `v4.0.0`)
+- **Current Release:** `v4.0.1` (`versionCode = 7`, main HEAD `812437e`, tag `v4.0.1`)
 - **Engine Architecture (Path B — AntiGem-Style):**
   - Lean APK (~15–20 MB) bundling pure-Go static Android ARM64 bridge (`opencodex_bridge/` -> `jniLibs/arm64-v8a/libbridge.so`, `GOOS=android GOARCH=arm64 CGO_ENABLED=0`) listening on `127.0.0.1:1244` with per-boot random Bearer auth token.
   - First-launch setup downloads official `termux/termux-packages` `bootstrap-aarch64.zip` (~31.6 MB), 10-byte-patches `com.termux` -> `dev.ocodex` in memory during extraction into `/data/data/dev.ocodex/files/usr`, installs APT/dpkg auto-relocation hooks (`patch-prefix`, `relocate-debs`, `99-ocodex-relocate`, `dpkg` wrapper + `dpkg.real`), and downloads + SHA-256 verifies native Android Bionic OpenCode `v2.4.6` (`opencode_2.4.6_aarch64.deb`, ~67.9 MB from `bd-loser/opencode-bionic`).
@@ -14,7 +14,7 @@
 - **Pure-Go Android Bridge (`opencodex_bridge/`):**
   - `pkg/androiddns` & `pkg/androidcerts`: Custom pure-Go DNS resolver reading `$PREFIX/etc/resolv.conf` (`8.8.8.8`/`1.1.1.1` fallback) + auto `SSL_CERT_FILE=$PREFIX/etc/tls/cert.pem`, with `!android` stubs for host unit tests.
   - `pkg/relocate`: Built-in `relocate-debs` (rewrites `.deb` `ar` + `data.tar.*`/`control.tar.*` & recomputes `md5sums`, skipping zip/jar/apk CRCs) and `patch-prefix` (atomic directory + symlink patcher skipping `$HOME`).
-  - `pkg/opencode`: Launches native Bionic `$PREFIX/bin/opencode serve` on ephemeral loopback port, health probes, rolling logs, and zero-buffering SSE `httputil.ReverseProxy` (`/api/opencode/x/...` -> `/api/...`).
+  - `pkg/opencode`: Launches native Bionic `$PREFIX/bin/opencode serve` on ephemeral loopback port, health probes, rolling logs, and zero-buffering SSE `httputil.ReverseProxy` (`/api/opencode/x/...` -> `/api/...`). v4.0.1 hardening: `buildServeArgs()` pins the CLI flag contract (lowercase `--log-level info` — OpenCode rejects uppercase), running state is published only after `/api/info` health passes, failed/aborted boots kill + reap the child, and the relay throttles auto re-spawns to 1/3 s after a failure; contract + lifecycle covered by `pkg/opencode/manager_test.go` (4 tests).
   - `pkg/workspace`: Authenticated tool endpoints — `files`, `exec`, `git/status` (v3) plus v4 jail-resolved additions: `/api/bridge/fs/read|write|mkdir|delete|rename|search|upload|raw` (atomic writes, 4 MB editor cap, symlink-escape jail, binary detection) and `/api/bridge/git/clone|log|diff|commit`, plus `/api/bridge/opencode/logs` tail; unit-tested in `pkg/workspace/fs_ops_test.go`.
 - **Android Bootstrap & Engine Layer (`dev.ocodex.engine.*`):**
   - `TermuxBootstrapManager`: In-memory 10-byte `com.termux` -> `dev.ocodex` extractor, `0755` chmod, `SYMLINKS.txt` creation, `resolv.conf`, APT/dpkg hook installer, and native Bionic `.deb` installer.
