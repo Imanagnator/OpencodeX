@@ -1,21 +1,11 @@
 {
   "project": "OpencodeX",
-  "version": "3.0.0",
-  "versionCode": 5,
-  "tag": "v3.0.0",
-  "commit": "dfc51d6",
-  "updatedAt": "2026-12-08",
+  "version": "4.0.0",
+  "versionCode": 6,
+  "tag": "v4.0.0",
+  "commit": "f8876e5",
+  "updatedAt": "2026-12-09",
   "features": [
-    {
-      "id": "bundled-arm64-engine",
-      "name": "Bundled Native ARM64 OpenCode v2.4.6 Engine",
-      "status": "superseded_by_3.0.0_go_bridge_and_bionic_downloader",
-      "introducedIn": "1.1.0",
-      "files": [
-        "scripts/fetch_opencode_runtime.sh",
-        "app/build.gradle.kts"
-      ]
-    },
     {
       "id": "zero-proot-runtime",
       "name": "Zero-PRoot Android Runtime & Loopback DNS Proxy",
@@ -23,10 +13,10 @@
       "introducedIn": "1.1.0",
       "updatedIn": "3.0.0",
       "files": [
-        "app/src/main/java/com/example/engine/LocalNetworkProxy.kt",
-        "app/src/main/java/com/example/engine/RuntimeEnvironment.kt",
-        "app/src/main/java/com/example/engine/OpenCodeEngineManager.kt",
-        "app/src/main/java/com/example/engine/OpenCodeForegroundService.kt"
+        "app/src/main/java/dev/ocodex/engine/LocalNetworkProxy.kt",
+        "app/src/main/java/dev/ocodex/engine/RuntimeEnvironment.kt",
+        "app/src/main/java/dev/ocodex/engine/OpenCodeEngineManager.kt",
+        "app/src/main/java/dev/ocodex/engine/OpenCodeForegroundService.kt"
       ]
     },
     {
@@ -35,10 +25,10 @@
       "status": "shipped",
       "introducedIn": "2.0.0",
       "files": [
-        "app/src/main/java/com/example/opencode/OpenCodeProtocolModels.kt",
-        "app/src/main/java/com/example/opencode/OpenCodeJsonParser.kt",
-        "app/src/main/java/com/example/opencode/OpenCodeApiClient.kt",
-        "app/src/main/java/com/example/opencode/OpenCodeSseClient.kt"
+        "app/src/main/java/dev/ocodex/opencode/OpenCodeProtocolModels.kt",
+        "app/src/main/java/dev/ocodex/opencode/OpenCodeJsonParser.kt",
+        "app/src/main/java/dev/ocodex/opencode/OpenCodeApiClient.kt",
+        "app/src/main/java/dev/ocodex/opencode/OpenCodeSseClient.kt"
       ],
       "updatedIn": "3.0.0"
     },
@@ -48,8 +38,8 @@
       "status": "shipped",
       "introducedIn": "2.0.0",
       "files": [
-        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
-        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
+        "app/src/main/java/dev/ocodex/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/dev/ocodex/ui/OpencodeXViewModel.kt"
       ],
       "updatedIn": "2.1.0"
     },
@@ -59,13 +49,13 @@
       "status": "replaced_in_2.1.0",
       "introducedIn": "2.0.0",
       "files": [
-        "app/src/main/java/com/example/ui/theme/Color.kt",
-        "app/src/main/java/com/example/ui/theme/Type.kt",
-        "app/src/main/java/com/example/ui/theme/Theme.kt",
-        "app/src/main/java/com/example/ui/logbook/LogbookScreen.kt",
-        "app/src/main/java/com/example/ui/logbook/LogbookEntryCards.kt",
-        "app/src/main/java/com/example/ui/logbook/PermissionSlipCard.kt",
-        "app/src/main/java/com/example/ui/logbook/LogbookSheets.kt"
+        "app/src/main/java/dev/ocodex/ui/theme/Color.kt",
+        "app/src/main/java/dev/ocodex/ui/theme/Type.kt",
+        "app/src/main/java/dev/ocodex/ui/theme/Theme.kt",
+        "app/src/main/java/dev/ocodex/ui/logbook/LogbookScreen.kt",
+        "app/src/main/java/dev/ocodex/ui/logbook/LogbookEntryCards.kt",
+        "app/src/main/java/dev/ocodex/ui/logbook/PermissionSlipCard.kt",
+        "app/src/main/java/dev/ocodex/ui/logbook/LogbookSheets.kt"
       ]
     },
     {
@@ -74,8 +64,8 @@
       "status": "shipped",
       "introducedIn": "2.0.0",
       "files": [
-        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
-        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
+        "app/src/main/java/dev/ocodex/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/dev/ocodex/ui/OpencodeXViewModel.kt"
       ],
       "updatedIn": "2.1.0"
     },
@@ -86,9 +76,9 @@
       "introducedIn": "1.1.0",
       "updatedIn": "3.0.0",
       "files": [
-        "app/src/test/java/com/example/OpencodeXEngineTest.kt",
-        "app/src/test/java/com/example/OpenCodeProtocolParserTest.kt",
-        "app/src/test/java/com/example/ExampleRobolectricTest.kt"
+        "app/src/test/java/dev/ocodex/OpencodeXEngineTest.kt",
+        "app/src/test/java/dev/ocodex/OpenCodeProtocolParserTest.kt",
+        "app/src/test/java/dev/ocodex/ExampleRobolectricTest.kt"
       ]
     },
     {
@@ -97,13 +87,13 @@
       "status": "shipped",
       "introducedIn": "2.1.0",
       "files": [
-        "app/src/main/java/com/example/ui/theme/Color.kt",
-        "app/src/main/java/com/example/ui/theme/Type.kt",
-        "app/src/main/java/com/example/ui/theme/Theme.kt",
-        "app/src/main/java/com/example/ui/chat/OpencodeChatScreen.kt",
-        "app/src/main/java/com/example/ui/chat/ChatMessageComponents.kt",
-        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
-        "app/src/main/java/com/example/MainActivity.kt"
+        "app/src/main/java/dev/ocodex/ui/theme/Color.kt",
+        "app/src/main/java/dev/ocodex/ui/theme/Type.kt",
+        "app/src/main/java/dev/ocodex/ui/theme/Theme.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/OpencodeChatScreen.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/ChatMessageComponents.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/dev/ocodex/MainActivity.kt"
       ]
     },
     {
@@ -112,10 +102,10 @@
       "status": "shipped",
       "introducedIn": "2.1.0",
       "files": [
-        "app/src/main/java/com/example/engine/RuntimeSetupManager.kt",
-        "app/src/main/java/com/example/engine/RuntimeConfigStore.kt",
-        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
-        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
+        "app/src/main/java/dev/ocodex/engine/RuntimeSetupManager.kt",
+        "app/src/main/java/dev/ocodex/engine/RuntimeConfigStore.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/dev/ocodex/ui/OpencodeXViewModel.kt"
       ],
       "updatedIn": "3.0.0"
     },
@@ -125,9 +115,9 @@
       "status": "shipped",
       "introducedIn": "2.1.0",
       "files": [
-        "app/src/main/java/com/example/ui/chat/OpencodeChatScreen.kt",
-        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
-        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
+        "app/src/main/java/dev/ocodex/ui/chat/OpencodeChatScreen.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/dev/ocodex/ui/OpencodeXViewModel.kt"
       ]
     },
     {
@@ -137,8 +127,8 @@
       "introducedIn": "3.0.0",
       "files": [
         "app/build.gradle.kts",
-        "app/src/main/java/com/example/engine/TermuxBootstrapManager.kt",
-        "app/src/main/java/com/example/engine/RuntimeEnvironment.kt"
+        "app/src/main/java/dev/ocodex/engine/TermuxBootstrapManager.kt",
+        "app/src/main/java/dev/ocodex/engine/RuntimeEnvironment.kt"
       ]
     },
     {
@@ -166,10 +156,73 @@
       "status": "shipped",
       "introducedIn": "3.0.0",
       "files": [
-        "app/src/main/java/com/example/engine/TermuxBootstrapManager.kt",
-        "app/src/main/java/com/example/engine/RuntimeSetupManager.kt",
-        "app/src/main/java/com/example/engine/OpenCodeEngineManager.kt",
-        "app/src/test/java/com/example/OpencodeXEngineTest.kt"
+        "app/src/main/java/dev/ocodex/engine/TermuxBootstrapManager.kt",
+        "app/src/main/java/dev/ocodex/engine/RuntimeSetupManager.kt",
+        "app/src/main/java/dev/ocodex/engine/OpenCodeEngineManager.kt",
+        "app/src/test/java/dev/ocodex/OpencodeXEngineTest.kt"
+      ]
+    },
+    {
+      "id": "deep-dark-studio-ui",
+      "name": "Deep Dark Studio Chat UI (emerald accent, full agent detail)",
+      "status": "shipped",
+      "introducedIn": "4.0.0",
+      "files": [
+        "app/src/main/java/dev/ocodex/ui/theme/Color.kt",
+        "app/src/main/java/dev/ocodex/ui/theme/Theme.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/ChatMessageComponents.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/OpencodeChatScreen.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/ChatOverlays.kt"
+      ]
+    },
+    {
+      "id": "files-tool-panel",
+      "name": "Files Slide-over Panel (browse/search/editor with save)",
+      "status": "shipped",
+      "introducedIn": "4.0.0",
+      "files": [
+        "app/src/main/java/dev/ocodex/ui/tools/FilesPanel.kt",
+        "app/src/main/java/dev/ocodex/ui/tools/ToolPanelScaffold.kt"
+      ]
+    },
+    {
+      "id": "git-tool-panel",
+      "name": "Git Slide-over Panel (clone/status/commit/log/diff)",
+      "status": "shipped",
+      "introducedIn": "4.0.0",
+      "files": [
+        "app/src/main/java/dev/ocodex/ui/tools/GitPanel.kt"
+      ]
+    },
+    {
+      "id": "file-image-ingest",
+      "name": "File & Image Ingest into workspace attachments (20 MB, dedup names, text inlining)",
+      "status": "shipped",
+      "introducedIn": "4.0.0",
+      "files": [
+        "app/src/main/java/dev/ocodex/ui/OpencodeXViewModel.kt"
+      ]
+    },
+    {
+      "id": "bridge-fs-git-endpoints",
+      "name": "Go Bridge v4 jail-resolved filesystem + git endpoints & engine log tail",
+      "status": "shipped",
+      "introducedIn": "4.0.0",
+      "files": [
+        "opencodex_bridge/main.go",
+        "opencodex_bridge/pkg/workspace/fs_ops.go",
+        "opencodex_bridge/pkg/workspace/git_ops.go",
+        "opencodex_bridge/pkg/workspace/fs_ops_test.go",
+        "app/src/main/java/dev/ocodex/opencode/BridgeWorkspaceClient.kt"
+      ]
+    },
+    {
+      "id": "dev-ocodex-kotlin-namespace",
+      "name": "Kotlin namespace renamed com.example -> dev.ocodex",
+      "status": "shipped",
+      "introducedIn": "4.0.0",
+      "files": [
+        "app/build.gradle.kts"
       ]
     }
   ],
