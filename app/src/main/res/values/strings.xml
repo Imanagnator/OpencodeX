@@ -1,3 +1,26 @@
 <resources>
     <string name="app_name">OpencodeX</string>
+    <string name="nav_workbench">Workbench</string>
+    <string name="nav_shell">Shell</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_engine">Engine</string>
+    <string name="action_start_engine">Start Local Engine</string>
+    <string name="action_stop_engine">Stop</string>
+    <string name="action_restart_engine">Restart</string>
+    <string name="action_reload">Reload</string>
+    <string name="action_run">Run</string>
+    <string name="action_save">Save</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_copy_logs">Copy Logs</string>
+    <string name="notification_channel_engine">OpencodeX Local Engine</string>
+    <string name="notification_channel_engine_desc">Keeps the local ARM64 OpenCode coding server running on-device.</string>
+    <string name="cd_app_logo">OpencodeX logo</string>
+    <string name="cd_engine_status">Engine status indicator</string>
+    <string name="cd_reload_webview">Reload workbench</string>
+    <string name="cd_webview_back">Navigate back in workbench</string>
+    <string name="cd_new_file">Create new file</string>
+    <string name="cd_new_folder">Create new folder</string>
+    <string name="cd_parent_dir">Go to parent folder</string>
+    <string name="cd_close_editor">Close file editor</string>
+    <string name="cd_delete_item">Delete item</string>
 </resources>

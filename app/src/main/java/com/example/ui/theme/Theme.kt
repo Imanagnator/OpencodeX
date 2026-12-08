@@ -1,52 +1,75 @@
 package com.example.ui.theme
 
-import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 
-private val DarkColorScheme =
-  darkColorScheme(primary = Purple80, secondary = PurpleGrey80, tertiary = Pink80)
+private val OpencodeXDarkScheme =
+    darkColorScheme(
+        primary = EmeraldPrimary,
+        onPrimary = EmeraldOnPrimary,
+        primaryContainer = EmeraldContainer,
+        onPrimaryContainer = EmeraldOnContainer,
+        secondary = CyanSecondary,
+        onSecondary = CyanOnSecondary,
+        secondaryContainer = CyanContainer,
+        onSecondaryContainer = CyanOnContainer,
+        tertiary = AmberTertiary,
+        onTertiary = AmberOnTertiary,
+        tertiaryContainer = AmberContainer,
+        onTertiaryContainer = AmberOnContainer,
+        error = CoralError,
+        onError = CoralOnError,
+        errorContainer = CoralContainer,
+        onErrorContainer = CoralOnContainer,
+        background = ObsidianBg,
+        onBackground = InkPrimary,
+        surface = CarbonSurface,
+        onSurface = InkPrimary,
+        surfaceVariant = CarbonSurfaceElevated,
+        onSurfaceVariant = InkSecondary,
+        surfaceContainerLowest = ObsidianBg,
+        surfaceContainerLow = CarbonSurface,
+        surfaceContainer = CarbonSurfaceElevated,
+        surfaceContainerHigh = CarbonSurfaceHigh,
+        outline = SlateOutline,
+        outlineVariant = SlateOutlineSubtle,
+    )
 
-private val LightColorScheme =
-  lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40,
-
-    /* Other default colors to override
-    background = Color(0xFFFFFBFE),
-    surface = Color(0xFFFFFBFE),
-    onPrimary = Color.White,
-    onSecondary = Color.White,
-    onTertiary = Color.White,
-    onBackground = Color(0xFF1C1B1F),
-    onSurface = Color(0xFF1C1B1F),
-    */
-  )
+private val OpencodeXLightScheme =
+    lightColorScheme(
+        primary = LightEmeraldPrimary,
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFD1FAE5),
+        onPrimaryContainer = Color(0xFF064E3B),
+        secondary = LightCyanSecondary,
+        onSecondary = Color.White,
+        secondaryContainer = Color(0xFFE0F2FE),
+        onSecondaryContainer = Color(0xFF0C4A6E),
+        tertiary = AmberTertiary,
+        onTertiary = Color.White,
+        error = CoralError,
+        onError = Color.White,
+        background = LightBg,
+        onBackground = LightInkPrimary,
+        surface = LightSurface,
+        onSurface = LightInkPrimary,
+        surfaceVariant = LightSurfaceElevated,
+        onSurfaceVariant = LightInkSecondary,
+        outline = LightOutline,
+    )
 
 @Composable
 fun MyApplicationTheme(
-  darkTheme: Boolean = isSystemInDarkTheme(),
-  // Dynamic color is available on Android 12+
-  dynamicColor: Boolean = true,
-  content: @Composable () -> Unit,
+    darkTheme: Boolean = true,
+    content: @Composable () -> Unit,
 ) {
-  val colorScheme =
-    when {
-      dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-        val context = LocalContext.current
-        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-      }
-
-      darkTheme -> DarkColorScheme
-      else -> LightColorScheme
-    }
-
-  MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
+  val colorScheme = if (darkTheme) OpencodeXDarkScheme else OpencodeXLightScheme
+  MaterialTheme(
+      colorScheme = colorScheme,
+      typography = Typography,
+      content = content,
+  )
 }

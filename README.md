@@ -4,14 +4,21 @@
 [![Release Build](https://github.com/Imanagnator/OpencodeX/actions/workflows/release.yml/badge.svg)](https://github.com/Imanagnator/OpencodeX/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**OpencodeX** is a modern Android application built with Kotlin, Jetpack Compose, and Material Design 3, maintained by **Tamal Mitra**.
+**OpencodeX** is a standalone Android mobile coding studio that bundles the real **OpenCode v2.4.6** ARM64 engine directly inside a single APK — **no PC, no Termux, no PRoot, and no root required**. Built with Kotlin, Jetpack Compose, and Material Design 3, maintained by **Tamal Mitra**.
 
 ---
 
 ## Key Highlights
 
-- **Modern Android Stack**: Kotlin, Jetpack Compose, Material 3, Gradle Kotlin DSL, and Version Catalogs (`gradle/libs.versions.toml`).
-- **Automated CI/CD**: GitHub Actions automatically runs unit tests and produces both **Debug** and **Release** APKs.
+- **Real Bundled ARM64 OpenCode Engine**: GitHub Actions automatically fetches, SHA-256 verifies, and packs native `arm64-v8a` binaries into every APK (`scripts/fetch_opencode_runtime.sh`):
+  - `libopencode_bin.so` — Official `anomalyco/opencode` (`v2.4.6` `linux-arm64-musl`)
+  - `libld_musl.so`, `libstdcxx.so`, `libgcc_s.so` — Alpine `v3.21` `aarch64` musl dynamic loader & C++ runtime
+  - `librg.so` — `ripgrep` `16.0.0` static ARM64 code search
+  - `libbusybox.so` — `busybox-static` ARM64 POSIX shell & Unix coreutils
+  - `libgit_bin.so` + musl shared libs — Native ARM64 `git` CLI
+  - `assets/runtime/cacert.pem` — Trusted TLS CA root certificates
+- **Zero-PRoot Android Execution**: Uses `useLegacyPackaging = true` + `extractNativeLibs = true` + SELinux W^X-safe library symlinks and a built-in loopback HTTP `CONNECT` DNS proxy (`LocalNetworkProxy`) so musl binaries resolve DNS cleanly through Android `netd`.
+- **Full Mobile Studio UI**: Embedded OpenCode Web Workbench, interactive on-device Shell, Workspace File Browser & Code Editor, and live Engine Inspector / Provider Key configuration.
 - **Deterministic Signing (No Random Keys)**:
   - **Debug APKs** always sign with the consistent project debug keystore (`debug.keystore.base64`).
   - **Release APKs** always sign with your single persistent upload keystore (`upload` alias) stored securely in GitHub Actions Secrets — never generated randomly.
@@ -27,22 +34,19 @@ OpencodeX/
 │   ├── ISSUE_TEMPLATE/         # Bug report & feature request templates
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── workflows/
-│       ├── android-ci.yml      # Tests + Debug & Release APK builds on push/PR
+│       ├── android-ci.yml      # Tests + Bundled ARM64 Debug & Release APK builds
 │       └── release.yml         # Automated GitHub Release publishing on v* tags
+├── scripts/
+│   └── fetch_opencode_runtime.sh # SHA-256 verified ARM64 native engine bundler
 ├── app/
-│   ├── src/main/               # Android application source & resources
-│   └── build.gradle.kts        # App module Gradle config (reads version.properties)
+│   ├── src/main/java/com/example/
+│   │   ├── engine/             # LocalNetworkProxy, RuntimeEnvironment, EngineManager, ForegroundService
+│   │   └── ui/                 # Obsidian Terminal M3 theme, ViewModel, Workbench/Shell/Files/Engine screens
+│   └── build.gradle.kts        # App module Gradle config (reads version.properties, preserves Bun binary)
 ├── docs/
 │   ├── KEYSTORE_SETUP.md       # First-time persistent release keystore setup guide
 │   └── VERSIONING.md           # Semantic versioning & release workflow guide
-├── gradle/
-│   ├── libs.versions.toml      # Centralized dependency version catalog
-│   └── wrapper/                # Gradle Wrapper (Gradle 9.3.1)
 ├── version.properties          # Single source of truth for versionName & versionCode
-├── CHANGELOG.md                # Release history
-├── CONTRIBUTING.md             # Contribution & Git workflow guidelines
-├── CODE_OF_CONDUCT.md          # Community standards
-├── SECURITY.md                 # Security & secret handling policy
 └── LICENSE                     # MIT License (Tamal Mitra)
 ```
 
