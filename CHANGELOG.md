@@ -8,8 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned
-- File attachment picker inside the parchment composer (`ActivityResultContracts.PickVisualMedia`).
-- Exportable session transcript snapshots.
+- Automatic background update notifications for new GitHub Release APKs.
+- Multi-file workspace browser inside the side drawer.
+
+## [2.1.0] - 2026-12-08
+
+### Changed
+- **Modern OpenCode AI Chat UI (`com.example.ui.chat.*`):**
+  - Replaced the v2.0.0 parchment Ship's Logbook layout with a sleek midnight dark (`#0A0B0F` with subtle top radial cobalt glow) and crisp light (`#F7F8FA`) native Jetpack Compose chat interface using `Plus Jakarta Sans` and `JetBrains Mono`.
+  - Added frosted `64dp` app bar with glowing-green `>_` terminal badge, interactive `model · Build/Plan` pill, slide-in Conversations & Workspace drawer (with real-time session search, workspace switcher, and Markdown transcript export), 2×2 starter prompt cards, cobalt-indigo gradient user bubbles, syntax-highlighted code blocks with 1-tap Copy, collapsible reasoning traces, expandable tool execution cards, quick-action chips, and floating `28dp` pill composer.
+  - Updated the custom adaptive launcher icon to the matching glowing-green `>_` terminal emblem on deep obsidian (`#10131C`).
+- **Settings & Theme Switching:** Added a 3-way Dark / Light / System theme toggle persisted across restarts, plus full access to local engine controls, live logs, remote server URL, optional provider keys, and workspace folders.
+
+### Added
+- **Real First-Install Setup & Download Flow (`RuntimeSetupManager` + `FirstRunSetupSheet`):**
+  - On first launch, presents a guided **Set up & download all** sheet with live progress bars that verifies bundled ARM64 native binaries, streams fresh Mozilla CA root certificates (`curl.se/ca/cacert.pem`), downloads OpenCode's live model registry (`models.dev/api.json`), configures the private Linux userspace/workspace, boots `opencode serve`, and saves `setupCompleted = true` so subsequent launches start automatically.
+  - When running an unbundled preview build without bundled ARM64 native libraries, queries the GitHub Releases API to provide a 1-tap download link for the latest full bundled ARM64 APK (~159 MB).
+- **Play-Compliant File Attachment:** Added native file attachment inside the composer using `ActivityResultContracts.OpenDocument` (zero storage permissions required).
+- **Expanded Engine & Setup Unit Tests:** Added Robolectric tests verifying `AppThemeMode` and `setupCompleted` persistence in `RuntimeConfigStore` and `RuntimeSetupManager.syncInitialState`.
 
 ## [2.0.0] - 2026-12-08
 

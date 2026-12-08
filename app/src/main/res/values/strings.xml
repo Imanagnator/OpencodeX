@@ -3,15 +3,15 @@
     <string name="notification_channel_engine">OpencodeX Local Engine</string>
     <string name="notification_channel_engine_desc">Keeps the local ARM64 OpenCode AI server running on-device.</string>
     <string name="action_stop_engine">Stop</string>
-    <string name="cd_app_emblem">OpencodeX compass emblem</string>
-    <string name="cd_open_voyages">Open sessions and workspace</string>
-    <string name="cd_open_instruments">Open agent and model settings</string>
-    <string name="cd_open_engine_room">Open local engine controls</string>
-    <string name="cd_send_entry">Send message to OpenCode</string>
-    <string name="cd_stop_generation">Interrupt active OpenCode run</string>
-    <string name="cd_new_session">Start a fresh OpenCode session</string>
-    <string name="cd_delete_session">Delete session</string>
-    <string name="cd_refresh">Refresh data</string>
-    <string name="cd_copy_logs">Copy engine logs</string>
-    <string name="cd_close_sheet">Close sheet</string>
+    <string name="cd_open_drawer">Open conversations drawer</string>
+    <string name="cd_new_chat">Start new chat</string>
+    <string name="cd_open_settings">Open settings</string>
+    <string name="cd_model_picker">Choose OpenCode model and agent</string>
+    <string name="cd_attach_file">Attach code or text file</string>
+    <string name="cd_send_message">Send message to OpenCode</string>
+    <string name="cd_stop_streaming">Stop generating</string>
+    <string name="cd_scroll_bottom">Scroll to latest message</string>
+    <string name="cd_copy_text">Copy to clipboard</string>
+    <string name="cd_delete_session">Delete conversation</string>
+    <string name="cd_close">Close</string>
 </resources>

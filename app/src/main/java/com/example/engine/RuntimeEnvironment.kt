@@ -104,7 +104,11 @@ object RuntimeEnvironment {
     return ws
   }
 
-  fun nativeLibDir(context: Context): File = File(context.applicationContext.applicationInfo.nativeLibraryDir)
+  fun nativeLibDir(context: Context): File {
+    val app = context.applicationContext
+    val raw = app.applicationInfo?.nativeLibraryDir
+    return if (!raw.isNullOrBlank()) File(raw) else File(app.filesDir, "native-lib-unavailable")
+  }
 
   fun configFile(context: Context): File {
     val dir = File(homeDir(context), ".config/opencode")

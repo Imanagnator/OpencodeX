@@ -40,6 +40,17 @@ data class EngineLogEntry(
     val message: String,
 )
 
+enum class AppThemeMode(val wireValue: String) {
+  DARK("dark"),
+  LIGHT("light"),
+  SYSTEM("system");
+
+  companion object {
+    fun fromWire(value: String?): AppThemeMode =
+        entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: DARK
+  }
+}
+
 data class ProviderConfig(
     val anthropicApiKey: String = "",
     val openAiApiKey: String = "",
@@ -47,6 +58,9 @@ data class ProviderConfig(
     val openRouterApiKey: String = "",
     val remoteServerUrl: String = "",
     val activeWorkspacePath: String = "",
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val setupCompleted: Boolean = false,
+    val setupCompletedAtMs: Long = 0L,
 )
 
 data class EngineSnapshot(

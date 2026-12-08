@@ -3,6 +3,6 @@
     <item
         android:width="72dp"
         android:height="72dp"
-        android:drawable="@drawable/logbook_compass_icon_1796743354686"
+        android:drawable="@drawable/opencode_terminal_icon_1796747361571"
         android:gravity="center" />
 </layer-list>

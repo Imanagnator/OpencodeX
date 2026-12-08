@@ -1,5 +1,6 @@
 package com.example.ui.theme
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -10,144 +11,198 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.example.engine.AppThemeMode
 
-/**
- * Extended archival ink & paper tokens so every logbook rule, brass trim,
- * pine free-model stamp, and vermilion margin line adapts consistently.
- */
-data class LogbookPalette(
-    val paper: Color,
-    val paperBright: Color,
-    val vellum: Color,
-    val vellumDeep: Color,
-    val ink: Color,
-    val inkMuted: Color,
-    val inkFaded: Color,
-    val rule: Color,
-    val ruleSubtle: Color,
-    val brass: Color,
-    val brassWash: Color,
-    val pine: Color,
-    val pineWash: Color,
-    val vermilion: Color,
-    val vermilionWash: Color,
+data class OpencodePalette(
+    val isDark: Boolean,
+    val bg: Color,
+    val bgGlow: Color,
+    val surface: Color,
+    val surface2: Color,
+    val surface3: Color,
+    val surfaceHover: Color,
+    val border: Color,
+    val borderStrong: Color,
+    val text: Color,
+    val textDim: Color,
+    val muted: Color,
+    val faint: Color,
+    val accent: Color,
+    val accentSecondary: Color,
+    val accentSoft: Color,
+    val accentSoftStrong: Color,
+    val green: Color,
+    val amber: Color,
+    val red: Color,
+    val codeBg: Color,
+    val userBubbleStart: Color,
+    val userBubbleEnd: Color,
+    val userBorder: Color,
+    val userText: Color,
+    val logoBgStart: Color,
+    val logoBgEnd: Color,
+    val logoBorder: Color,
+    // Syntax highlight palette
+    val tokKeyword: Color,
+    val tokFunction: Color,
+    val tokString: Color,
+    val tokNumber: Color,
+    val tokComment: Color,
+    val tokType: Color,
 )
 
-val LightLogbookPalette =
-    LogbookPalette(
-        paper = Parchment,
-        paperBright = ParchmentBright,
-        vellum = PressedVellum,
-        vellumDeep = VellumDeep,
-        ink = IronGallInk,
-        inkMuted = SlateInk,
-        inkFaded = FadedInk,
-        rule = LedgerRule,
-        ruleSubtle = LedgerRuleSubtle,
-        brass = BrassOchre,
-        brassWash = BrassOchreWash,
-        pine = MaritimePine,
-        pineWash = MaritimePineWash,
-        vermilion = SignalVermilion,
-        vermilionWash = SignalVermilionWash,
+val DarkOpencodePalette =
+    OpencodePalette(
+        isDark = true,
+        bg = DarkBg,
+        bgGlow = DarkGlowTop,
+        surface = DarkSurface,
+        surface2 = DarkSurface2,
+        surface3 = DarkSurface3,
+        surfaceHover = DarkSurfaceHover,
+        border = DarkBorder,
+        borderStrong = DarkBorderStrong,
+        text = DarkText,
+        textDim = DarkTextDim,
+        muted = DarkMuted,
+        faint = DarkFaint,
+        accent = DarkAccent,
+        accentSecondary = DarkAccentSecondary,
+        accentSoft = DarkAccentSoft,
+        accentSoftStrong = DarkAccentSoftStrong,
+        green = DarkGreen,
+        amber = DarkAmber,
+        red = DarkRed,
+        codeBg = DarkCodeBg,
+        userBubbleStart = DarkUserBubbleStart,
+        userBubbleEnd = DarkUserBubbleEnd,
+        userBorder = DarkUserBorder,
+        userText = DarkUserText,
+        logoBgStart = DarkLogoBgStart,
+        logoBgEnd = DarkLogoBgEnd,
+        logoBorder = DarkLogoBorder,
+        tokKeyword = Color(0xFFC792EA),
+        tokFunction = Color(0xFF82AAFF),
+        tokString = Color(0xFF7EE787),
+        tokNumber = Color(0xFFF78C6C),
+        tokComment = Color(0xFF5A6577),
+        tokType = Color(0xFFFFCB6B),
     )
 
-val DarkLogbookPalette =
-    LogbookPalette(
-        paper = NightSlate,
-        paperBright = NightVellum,
-        vellum = NightVellum,
-        vellumDeep = NightCard,
-        ink = NightParchmentInk,
-        inkMuted = NightMutedInk,
-        inkFaded = Color(0xFF7C8790),
-        rule = NightRule,
-        ruleSubtle = Color(0xFF2D3740),
-        brass = NightBrass,
-        brassWash = Color(0xFF332A1C),
-        pine = NightPine,
-        pineWash = Color(0xFF1D3330),
-        vermilion = NightVermilion,
-        vermilionWash = Color(0xFF3A2220),
+val LightOpencodePalette =
+    OpencodePalette(
+        isDark = false,
+        bg = LightBg,
+        bgGlow = LightGlowTop,
+        surface = LightSurface,
+        surface2 = LightSurface2,
+        surface3 = LightSurface3,
+        surfaceHover = LightSurfaceHover,
+        border = LightBorder,
+        borderStrong = LightBorderStrong,
+        text = LightText,
+        textDim = LightTextDim,
+        muted = LightMuted,
+        faint = LightFaint,
+        accent = LightAccent,
+        accentSecondary = LightAccentSecondary,
+        accentSoft = LightAccentSoft,
+        accentSoftStrong = LightAccentSoftStrong,
+        green = LightGreen,
+        amber = LightAmber,
+        red = LightRed,
+        codeBg = LightCodeBg,
+        userBubbleStart = LightUserBubbleStart,
+        userBubbleEnd = LightUserBubbleEnd,
+        userBorder = LightUserBorder,
+        userText = LightUserText,
+        logoBgStart = DarkLogoBgStart,
+        logoBgEnd = DarkLogoBgEnd,
+        logoBorder = DarkLogoBorder,
+        tokKeyword = Color(0xFF7C3AED),
+        tokFunction = Color(0xFF2563EB),
+        tokString = Color(0xFF15803D),
+        tokNumber = Color(0xFFC2410C),
+        tokComment = Color(0xFF94A3B8),
+        tokType = Color(0xFFB45309),
     )
 
-val LocalLogbookPalette = staticCompositionLocalOf { LightLogbookPalette }
+val LocalOpencodePalette = staticCompositionLocalOf { DarkOpencodePalette }
 
-private val LogbookLightScheme =
-    lightColorScheme(
-        primary = BrassOchre,
-        onPrimary = ParchmentBright,
-        primaryContainer = BrassOchreWash,
-        onPrimaryContainer = IronGallInk,
-        secondary = MaritimePine,
-        onSecondary = ParchmentBright,
-        secondaryContainer = MaritimePineWash,
-        onSecondaryContainer = IronGallInk,
-        tertiary = IronGallInk,
-        onTertiary = ParchmentBright,
-        background = Parchment,
-        onBackground = IronGallInk,
-        surface = Parchment,
-        onSurface = IronGallInk,
-        surfaceVariant = PressedVellum,
-        onSurfaceVariant = SlateInk,
-        outline = LedgerRule,
-        outlineVariant = LedgerRuleSubtle,
-        error = SignalVermilion,
-        onError = ParchmentBright,
-        errorContainer = SignalVermilionWash,
-        onErrorContainer = IronGallInk,
-    )
-
-private val LogbookDarkScheme =
+private val OpencodeDarkScheme =
     darkColorScheme(
-        primary = NightBrass,
-        onPrimary = NightSlate,
-        primaryContainer = Color(0xFF332A1C),
-        onPrimaryContainer = NightParchmentInk,
-        secondary = NightPine,
-        onSecondary = NightSlate,
-        secondaryContainer = Color(0xFF1D3330),
-        onSecondaryContainer = NightParchmentInk,
-        tertiary = NightParchmentInk,
-        onTertiary = NightSlate,
-        background = NightSlate,
-        onBackground = NightParchmentInk,
-        surface = NightSlate,
-        onSurface = NightParchmentInk,
-        surfaceVariant = NightVellum,
-        onSurfaceVariant = NightMutedInk,
-        outline = NightRule,
-        outlineVariant = Color(0xFF2D3740),
-        error = NightVermilion,
-        onError = NightSlate,
-        errorContainer = Color(0xFF3A2220),
-        onErrorContainer = NightParchmentInk,
+        primary = DarkAccent,
+        onPrimary = Color.White,
+        primaryContainer = DarkAccentSoftStrong,
+        onPrimaryContainer = DarkText,
+        secondary = DarkGreen,
+        onSecondary = DarkBg,
+        secondaryContainer = DarkSurface3,
+        onSecondaryContainer = DarkText,
+        tertiary = DarkAccentSecondary,
+        background = DarkBg,
+        onBackground = DarkText,
+        surface = DarkSurface,
+        onSurface = DarkText,
+        surfaceVariant = DarkSurface2,
+        onSurfaceVariant = DarkTextDim,
+        outline = DarkBorderStrong,
+        outlineVariant = DarkBorder,
+        error = DarkRed,
+        onError = Color.White,
     )
 
-// Sharp-cut ruled folio corners (consistent 2dp-4dp archival shape language)
-val LogbookShapes =
+private val OpencodeLightScheme =
+    lightColorScheme(
+        primary = LightAccent,
+        onPrimary = Color.White,
+        primaryContainer = LightAccentSoftStrong,
+        onPrimaryContainer = LightText,
+        secondary = LightGreen,
+        onSecondary = Color.White,
+        secondaryContainer = LightSurface3,
+        onSecondaryContainer = LightText,
+        tertiary = LightAccentSecondary,
+        background = LightBg,
+        onBackground = LightText,
+        surface = LightSurface,
+        onSurface = LightText,
+        surfaceVariant = LightSurface2,
+        onSurfaceVariant = LightTextDim,
+        outline = LightBorderStrong,
+        outlineVariant = LightBorder,
+        error = LightRed,
+        onError = Color.White,
+    )
+
+val OpencodeShapes =
     Shapes(
-        extraSmall = RoundedCornerShape(2.dp),
-        small = RoundedCornerShape(3.dp),
-        medium = RoundedCornerShape(4.dp),
-        large = RoundedCornerShape(4.dp),
-        extraLarge = RoundedCornerShape(6.dp),
+        extraSmall = RoundedCornerShape(8.dp),
+        small = RoundedCornerShape(10.dp),
+        medium = RoundedCornerShape(14.dp),
+        large = RoundedCornerShape(18.dp),
+        extraLarge = RoundedCornerShape(26.dp),
     )
 
 @Composable
 fun OpencodeXTheme(
-    darkTheme: Boolean = false,
+    themeMode: AppThemeMode = AppThemeMode.DARK,
     content: @Composable () -> Unit,
 ) {
-  val palette = if (darkTheme) DarkLogbookPalette else LightLogbookPalette
-  val scheme = if (darkTheme) LogbookDarkScheme else LogbookLightScheme
+  val useDark =
+      when (themeMode) {
+        AppThemeMode.DARK -> true
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+      }
+  val palette = if (useDark) DarkOpencodePalette else LightOpencodePalette
+  val scheme = if (useDark) OpencodeDarkScheme else OpencodeLightScheme
 
-  CompositionLocalProvider(LocalLogbookPalette provides palette) {
+  CompositionLocalProvider(LocalOpencodePalette provides palette) {
     MaterialTheme(
         colorScheme = scheme,
-        typography = LogbookTypography,
-        shapes = LogbookShapes,
+        typography = OpencodeTypography,
+        shapes = OpencodeShapes,
         content = content,
     )
   }

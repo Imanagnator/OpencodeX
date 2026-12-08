@@ -10,9 +10,10 @@
 
 ## Key Highlights
 
-- **Pure Native OpenCode AI Client (`com.example.opencode.*`)**: Talks directly to the bundled local **OpenCode v2.4.6** HTTP + SSE server (`127.0.0.1:4096`) for sessions, live streaming replies, Build/Plan agents, inline tool runs, file diffs, and swipeable permission approvals.
+- **Pure Native OpenCode AI Client (`com.example.opencode.*`)**: Talks directly to the bundled local **OpenCode v2.4.6** HTTP + SSE server (`127.0.0.1:4096`) for sessions, live streaming replies, Build/Plan agents, inline tool runs, file diffs, and permission approvals.
 - **OpenCode Login-Free System Preserved**: Highlights OpenCode's built-in **Free models (no login or API key needed)** right at the top of the model picker, with optional provider API keys via `/api/credential`.
-- **Archival Ship's Logbook UI (`com.example.ui.logbook.*`)**: Designed as one continuous ruled scrolling ledger (`Newsreader` + `Source Sans 3` + `IBM Plex Mono` for code excerpts) with contextual folio sheets, pull-down brass instrument strip, swipe-to-approve permission slips, long-press tool inspection, and content-responsive composer.
+- **Modern Dark & Light Chat UI (`com.example.ui.chat.*`)**: Built with `Plus Jakarta Sans` + `JetBrains Mono`, frosted app bar with glowing `>_` badge and interactive model/mode pill, slide-in Conversations & Workspace drawer (with search & Markdown export), 2×2 starter cards, syntax-highlighted code blocks with Copy, Play-compliant `OpenDocument` file attach, and Dark/Light/System theme toggle.
+- **Guided First-Install Setup & Download (`RuntimeSetupManager`)**: First launch runs a real setup & download flow with live progress (Mozilla CA certificates from `curl.se`, live OpenCode `models.dev` catalog, private workspace provisioning, and local server startup) and remembers completion so subsequent launches boot automatically.
 - **Real Bundled ARM64 OpenCode Engine**: GitHub Actions automatically fetches, SHA-256 verifies, and packs native `arm64-v8a` binaries into every APK (`scripts/fetch_opencode_runtime.sh`):
   - `libopencode_bin.so` — Official `anomalyco/opencode` (`v2.4.6` `linux-arm64-musl`)
   - `libld_musl.so`, `libstdcxx.so`, `libgcc_s.so` — Alpine `v3.21` `aarch64` musl dynamic loader & C++ runtime
@@ -42,9 +43,9 @@ OpencodeX/
 │   └── fetch_opencode_runtime.sh # SHA-256 verified ARM64 native engine bundler
 ├── app/
 │   ├── src/main/java/com/example/
-│   │   ├── engine/             # LocalNetworkProxy, RuntimeEnvironment, EngineManager, ForegroundService
+│   │   ├── engine/             # LocalNetworkProxy, RuntimeEnvironment, RuntimeSetupManager, EngineManager
 │   │   ├── opencode/           # Native OpenCode v2.4.6 REST API client, SSE event stream, JSON parser
-│   │   └── ui/                 # Archival Ship's Logbook theme, ViewModel, ledger & contextual sheets
+│   │   └── ui/                 # Midnight/Light OpenCode chat UI, ViewModel, drawer & setup/settings sheets
 │   └── build.gradle.kts        # App module Gradle config (reads version.properties, preserves Bun binary)
 ├── docs/
 │   ├── KEYSTORE_SETUP.md       # First-time persistent release keystore setup guide

@@ -4,9 +4,12 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.engine.AppThemeMode
 import com.example.engine.EngineSnapshot
 import com.example.engine.EngineState
 import com.example.engine.OpenCodeEngineManager
@@ -14,6 +17,8 @@ import com.example.engine.OpenCodeForegroundService
 import com.example.engine.ProviderConfig
 import com.example.engine.RuntimeConfigStore
 import com.example.engine.RuntimeEnvironment
+import com.example.engine.RuntimeSetupManager
+import com.example.engine.SetupSnapshot
 import com.example.opencode.OpenCodeAgent
 import com.example.opencode.OpenCodeApiClient
 import com.example.opencode.OpenCodeAssistantPart
@@ -31,6 +36,7 @@ import com.example.opencode.OpenCodeSseEvent
 import com.example.opencode.PermissionDecision
 import com.example.opencode.ToolRunStatus
 import java.io.File
+import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -42,11 +48,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class ActiveSheet {
+enum class ActiveOverlay {
   NONE,
-  VOYAGES,
-  INSTRUMENTS,
-  ENGINE_ROOM,
+  MODEL_PICKER,
+  SETTINGS,
+  FIRST_RUN_SETUP,
 }
 
 data class WorkspaceFolder(
@@ -56,15 +62,18 @@ data class WorkspaceFolder(
     val isGitRepo: Boolean,
 )
 
-data class LogbookUiState(
+data class ChatUiState(
     val engine: EngineSnapshot = EngineSnapshot(),
+    val setup: SetupSnapshot = SetupSnapshot(),
     val serverInfo: OpenCodeServerInfo? = null,
     val isServerConnected: Boolean = false,
     val isSseLive: Boolean = false,
     val isSyncing: Boolean = false,
     val isSending: Boolean = false,
     val isSessionBusy: Boolean = false,
-    val activeSheet: ActiveSheet = ActiveSheet.NONE,
+    val drawerOpen: Boolean = false,
+    val activeOverlay: ActiveOverlay = ActiveOverlay.NONE,
+    val searchQuery: String = "",
     val sessions: List<OpenCodeSession> = emptyList(),
     val activeSessionId: String? = null,
     val messages: List<OpenCodeMessage> = emptyList(),
@@ -80,11 +89,18 @@ data class LogbookUiState(
     val activeWorkspacePath: String = "",
     val composerText: String = "",
     val providerConfig: ProviderConfig = ProviderConfig(),
-    val noticeMessage: String? = null,
-    val errorMessage: String? = null,
+    val toastMessage: String? = null,
+    val toastIsError: Boolean = false,
 ) {
   val activeSession: OpenCodeSession?
     get() = sessions.firstOrNull { it.id == activeSessionId }
+
+  val filteredSessions: List<OpenCodeSession>
+    get() {
+      val q = searchQuery.trim().lowercase()
+      if (q.isEmpty()) return sessions
+      return sessions.filter { it.title.lowercase().contains(q) }
+    }
 
   val selectedModel: OpenCodeModel?
     get() {
@@ -96,9 +112,6 @@ data class LogbookUiState(
   val selectedAgent: OpenCodeAgent?
     get() = agents.firstOrNull { it.id == selectedAgentId } ?: agents.firstOrNull()
 
-  val freeModels: List<OpenCodeModel>
-    get() = models.filter { it.isFree }
-
   val activeEndpointUrl: String
     get() {
       val remote = providerConfig.remoteServerUrl.trim()
@@ -108,30 +121,43 @@ data class LogbookUiState(
         else -> "http://127.0.0.1:${BuildConfig.OPENCODE_PORT}"
       }
     }
+
+  val showFirstRunSetupBanner: Boolean
+    get() = !providerConfig.setupCompleted || (!isServerConnected && engine.state !is EngineState.Starting)
 }
 
 class OpencodeXViewModel(application: Application) : AndroidViewModel(application) {
   private val appContext = application.applicationContext
   private val configStore = RuntimeConfigStore(appContext)
 
-  private val _uiState = MutableStateFlow(LogbookUiState())
-  val uiState: StateFlow<LogbookUiState> = _uiState.asStateFlow()
+  private val _uiState = MutableStateFlow(ChatUiState())
+  val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
   private val apiClient = OpenCodeApiClient { _uiState.value.activeEndpointUrl }
   private val sseClient = OpenCodeSseClient { _uiState.value.activeEndpointUrl }
 
   private var sseJob: Job? = null
+  private var toastClearJob: Job? = null
   private var lastConnectedEndpoint: String? = null
 
   init {
     val saved = configStore.load()
     OpenCodeEngineManager.refreshDiagnostics(appContext)
+    RuntimeSetupManager.syncInitialState(appContext)
     val defaultWs = RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath
     val activeWs = saved.activeWorkspacePath.takeIf { File(it).isDirectory } ?: defaultWs
+
     _uiState.update {
       it.copy(
           providerConfig = saved,
           activeWorkspacePath = activeWs,
+          // Open First-Run Setup automatically on fresh install so the user can download & configure everything once
+          activeOverlay =
+              if (!saved.setupCompleted && saved.remoteServerUrl.isBlank()) {
+                ActiveOverlay.FIRST_RUN_SETUP
+              } else {
+                ActiveOverlay.NONE
+              },
       )
     }
     refreshWorkspaceFolders()
@@ -149,39 +175,110 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       }
     }
 
+    viewModelScope.launch {
+      RuntimeSetupManager.snapshot.collectLatest { setupSnap ->
+        _uiState.update { it.copy(setup = setupSnap) }
+      }
+    }
+
+    // If setup already completed previously (or remote server configured), auto-boot immediately!
     val diag = OpenCodeEngineManager.snapshot.value.diagnostics
     if (saved.remoteServerUrl.isNotBlank()) {
       connectToOpenCodeServer(saved.remoteServerUrl.trimEnd('/'))
-    } else if (diag?.canStartNativeEngine == true &&
+    } else if (saved.setupCompleted &&
+        diag?.canStartNativeEngine == true &&
         OpenCodeEngineManager.snapshot.value.state is EngineState.Stopped) {
       startLocalEngine()
     }
   }
 
-  fun openSheet(sheet: ActiveSheet) {
-    _uiState.update { it.copy(activeSheet = sheet) }
-    if (sheet == ActiveSheet.VOYAGES) {
+  // ---- Navigation & Overlays ----
+
+  fun setDrawerOpen(open: Boolean) {
+    _uiState.update { it.copy(drawerOpen = open) }
+    if (open) {
       refreshWorkspaceFolders()
       if (_uiState.value.isServerConnected) {
         viewModelScope.launch { reloadSessions() }
       }
-    } else if (sheet == ActiveSheet.INSTRUMENTS && _uiState.value.isServerConnected) {
-      viewModelScope.launch { reloadCatalog() }
-    } else if (sheet == ActiveSheet.ENGINE_ROOM) {
-      OpenCodeEngineManager.refreshDiagnostics(appContext)
     }
   }
 
-  fun closeSheet() {
-    _uiState.update { it.copy(activeSheet = ActiveSheet.NONE) }
+  fun openOverlay(overlay: ActiveOverlay) {
+    _uiState.update { it.copy(activeOverlay = overlay, drawerOpen = false) }
+    when (overlay) {
+      ActiveOverlay.MODEL_PICKER -> {
+        if (_uiState.value.isServerConnected) {
+          viewModelScope.launch { reloadCatalog() }
+        }
+      }
+      ActiveOverlay.SETTINGS -> {
+        OpenCodeEngineManager.refreshDiagnostics(appContext)
+        refreshWorkspaceFolders()
+        if (_uiState.value.isServerConnected) {
+          viewModelScope.launch { reloadCatalog() }
+        }
+      }
+      ActiveOverlay.FIRST_RUN_SETUP -> {
+        RuntimeSetupManager.syncInitialState(appContext)
+      }
+      ActiveOverlay.NONE -> Unit
+    }
   }
 
-  fun clearNotice() {
-    _uiState.update { it.copy(noticeMessage = null, errorMessage = null) }
+  fun closeOverlay() {
+    _uiState.update { it.copy(activeOverlay = ActiveOverlay.NONE) }
+  }
+
+  fun updateSearchQuery(query: String) {
+    _uiState.update { it.copy(searchQuery = query) }
   }
 
   fun updateComposer(text: String) {
     _uiState.update { it.copy(composerText = text) }
+  }
+
+  fun appendComposerTemplate(template: String) {
+    _uiState.update { current ->
+      val trimmed = current.composerText.trimEnd()
+      val next = if (trimmed.isEmpty()) template else "$trimmed\n\n$template"
+      current.copy(composerText = next)
+    }
+  }
+
+  fun setThemeMode(mode: AppThemeMode) {
+    configStore.setThemeMode(mode)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(themeMode = mode)) }
+  }
+
+  // ---- First-Run Setup & Downloads ----
+
+  fun runFirstTimeSetupAndDownload() {
+    if (_uiState.value.setup.isRunning) return
+    viewModelScope.launch {
+      val ok = RuntimeSetupManager.runFullSetup(appContext)
+      val reloaded = configStore.load()
+      _uiState.update { it.copy(providerConfig = reloaded) }
+      OpenCodeEngineManager.refreshDiagnostics(appContext)
+      refreshWorkspaceFolders()
+      if (ok) {
+        connectToOpenCodeServer(_uiState.value.activeEndpointUrl, force = true)
+        showToast("Setup complete — OpenCode is ready")
+      }
+    }
+  }
+
+  fun checkLatestBundledApk() {
+    viewModelScope.launch {
+      showToast("Checking GitHub Releases…")
+      val rel = RuntimeSetupManager.fetchLatestBundledRelease()
+      if (rel != null) {
+        _uiState.update { it.copy(setup = it.setup.copy(latestRelease = rel)) }
+        showToast("Found ${rel.tagName} (${String.format("%.1f", rel.sizeBytes / (1024.0 * 1024.0))} MB)")
+      } else {
+        showToast("Could not reach GitHub Releases right now", isError = true)
+      }
+    }
   }
 
   // ---- Engine Lifecycle ----
@@ -205,22 +302,32 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     OpenCodeEngineManager.clearLogs()
   }
 
+  fun copyToClipboard(label: String, text: String, toastLabel: String = "Copied") {
+    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    showToast(toastLabel)
+  }
+
   fun copyEngineLogs() {
     val logs = _uiState.value.engine.logs.joinToString("\n") { "[${it.level}] ${it.message}" }
-    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("OpencodeX Engine Logs", logs.ifEmpty { "(no logs)" }))
-    postNotice("Engine logs copied to clipboard")
+    copyToClipboard("OpencodeX Engine Logs", logs.ifEmpty { "(no logs)" }, "Engine logs copied")
   }
 
   fun saveRemoteUrl(remoteUrl: String) {
     val clean = remoteUrl.trim().trimEnd('/')
+    if (clean.isNotEmpty() && !clean.startsWith("http://") && !clean.startsWith("https://")) {
+      showToast("Server URL must start with http:// or https://", isError = true)
+      return
+    }
     val updated = _uiState.value.providerConfig.copy(remoteServerUrl = clean)
     configStore.save(updated)
     OpenCodeEngineManager.refreshDiagnostics(appContext)
     _uiState.update { it.copy(providerConfig = updated) }
     if (clean.isNotBlank()) {
+      configStore.markSetupCompleted(true)
+      _uiState.update { it.copy(providerConfig = it.providerConfig.copy(setupCompleted = true)) }
       connectToOpenCodeServer(clean, force = true)
-      postNotice("Connected target updated to $clean")
+      showToast("Connected to $clean")
     } else {
       val local = (_uiState.value.engine.state as? EngineState.Running)?.url
       if (local != null) {
@@ -229,8 +336,96 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         disconnectSse()
         _uiState.update { it.copy(isServerConnected = false, isSseLive = false) }
       }
-      postNotice("Switched back to local on-device engine")
+      showToast("Switched back to local on-device engine")
     }
+  }
+
+  fun resetAllLocalSettings() {
+    stopLocalEngine()
+    configStore.resetAll()
+    val defaultWs = RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath
+    _uiState.update {
+      it.copy(
+          providerConfig = ProviderConfig(),
+          activeWorkspacePath = defaultWs,
+          activeSessionId = null,
+          messages = emptyList(),
+          sessionDiffs = emptyList(),
+          activeOverlay = ActiveOverlay.FIRST_RUN_SETUP,
+      )
+    }
+    RuntimeSetupManager.syncInitialState(appContext)
+    showToast("Settings reset")
+  }
+
+  // ---- File Attachment (Play-compliant OpenDocument URI reader) ----
+
+  fun attachDocumentUri(uri: Uri) {
+    viewModelScope.launch {
+      val attached =
+          withContext(Dispatchers.IO) {
+            runCatching {
+              val cr = appContext.contentResolver
+              var displayName = "attachment.txt"
+              cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                  ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                      val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                      if (nameIdx >= 0) {
+                        displayName = cursor.getString(nameIdx) ?: displayName
+                      }
+                      val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                      if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val size = cursor.getLong(sizeIdx)
+                        if (size > 512 * 1024L) {
+                          throw IllegalArgumentException("File too large (max 512 KB)")
+                        }
+                      }
+                    }
+                  }
+              val rawBytes =
+                  cr.openInputStream(uri)?.use { it.readBytes() }
+                      ?: throw IllegalStateException("Could not read file")
+              if (rawBytes.size > 512 * 1024) {
+                throw IllegalArgumentException("File too large (max 512 KB)")
+              }
+              val text = String(rawBytes, StandardCharsets.UTF_8)
+              val trimmed =
+                  if (text.length > 20_000) text.take(20_000) + "\n… (truncated)" else text
+              val ext = displayName.substringAfterLast('.', "").lowercase()
+              Pair(displayName, "File: $displayName\n```$ext\n$trimmed\n```")
+            }
+          }
+      attached
+          .onSuccess { (name, block) ->
+            appendComposerTemplate(block)
+            showToast("Attached $name")
+          }
+          .onFailure { e ->
+            showToast(e.message ?: "Failed to read file", isError = true)
+          }
+    }
+  }
+
+  fun exportActiveSessionMarkdown(): String? {
+    val session = _uiState.value.activeSession ?: return null
+    val msgs = _uiState.value.messages
+    if (msgs.isEmpty()) return null
+    val body =
+        msgs.joinToString("\n\n---\n\n") { m ->
+          when (m) {
+            is OpenCodeMessage.UserMessage -> "### User\n\n${m.text}"
+            is OpenCodeMessage.AssistantMessage -> {
+              val txt =
+                  m.parts
+                      .filterIsInstance<OpenCodeAssistantPart.TextPart>()
+                      .joinToString("\n\n") { it.text }
+              "### OpenCode (${m.agentId})\n\n$txt"
+            }
+            is OpenCodeMessage.LedgerNote -> "_${m.summary}_"
+          }
+        }
+    return "# ${session.title}\n\n$body\n"
   }
 
   // ---- Server Connection & Sync ----
@@ -243,7 +438,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (!force && lastConnectedEndpoint == endpoint && _uiState.value.isServerConnected) return
     lastConnectedEndpoint = endpoint
     viewModelScope.launch {
-      _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
+      _uiState.update { it.copy(isSyncing = true) }
       try {
         val info = apiClient.getServerInfo()
         _uiState.update { it.copy(serverInfo = info, isServerConnected = true) }
@@ -252,11 +447,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         reloadPendingPermissions()
         startSseLoop()
       } catch (e: Exception) {
-        _uiState.update {
-          it.copy(
-              isServerConnected = false,
-              errorMessage = "Could not reach OpenCode server: ${e.message ?: "connection refused"}",
-          )
+        _uiState.update { it.copy(isServerConnected = false) }
+        if (force) {
+          showToast("Could not connect: ${e.message ?: "connection refused"}", isError = true)
         }
       } finally {
         _uiState.update { it.copy(isSyncing = false) }
@@ -341,9 +534,16 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   // ---- Sessions & Prompts ----
 
-  fun startNewSession() {
+  fun startNewChat() {
     if (!_uiState.value.isServerConnected) {
-      postError("Start the local engine first to open a new session.")
+      _uiState.update {
+        it.copy(
+            activeSessionId = null,
+            messages = emptyList(),
+            sessionDiffs = emptyList(),
+            drawerOpen = false,
+        )
+      }
       return
     }
     viewModelScope.launch {
@@ -362,12 +562,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               messages = emptyList(),
               sessionDiffs = emptyList(),
               isSessionBusy = false,
-              activeSheet = ActiveSheet.NONE,
+              drawerOpen = false,
           )
         }
-        postNotice("New session opened")
+        showToast("New chat started")
       } catch (e: Exception) {
-        postError("Could not create session: ${e.message ?: "unknown error"}")
+        showToast("Could not create chat: ${e.message ?: "unknown error"}", isError = true)
       }
     }
   }
@@ -380,7 +580,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           selectedAgentId = chosen?.agentId ?: it.selectedAgentId,
           selectedModelRef = chosen?.modelRef ?: it.selectedModelRef,
           isSessionBusy = chosen?.isBusy ?: false,
-          activeSheet = ActiveSheet.NONE,
+          drawerOpen = false,
       )
     }
     viewModelScope.launch {
@@ -405,27 +605,31 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               isSessionBusy = false,
           )
         }
-        if (nextActive != null && nextActive != _uiState.value.activeSessionId) {
-          reloadMessages(nextActive)
-        } else if (nextActive != null) {
+        if (nextActive != null) {
           reloadMessages(nextActive)
         }
-        postNotice("Session removed")
+        showToast("Conversation deleted")
       } catch (e: Exception) {
-        postError("Could not delete session: ${e.message ?: "unknown error"}")
+        showToast("Could not delete: ${e.message ?: "unknown error"}", isError = true)
       }
     }
   }
 
-  fun sendPrompt() {
-    val text = _uiState.value.composerText.trim()
+  fun sendPrompt(overrideText: String? = null) {
+    val text = (overrideText ?: _uiState.value.composerText).trim()
     if (text.isEmpty() || _uiState.value.isSending) return
     if (!_uiState.value.isServerConnected) {
-      postError("OpenCode engine is not running yet.")
+      openOverlay(ActiveOverlay.FIRST_RUN_SETUP)
+      showToast("Set up and start OpenCode first", isError = true)
       return
     }
     viewModelScope.launch {
-      _uiState.update { it.copy(isSending = true, composerText = "", errorMessage = null) }
+      _uiState.update {
+        it.copy(
+            isSending = true,
+            composerText = if (overrideText == null) "" else it.composerText,
+        )
+      }
       try {
         val state = _uiState.value
         val sessionId =
@@ -446,7 +650,6 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     .id
 
-        // Optimistic user watch entry while OpenCode queues and streams the real reply
         val optimistic =
             OpenCodeMessage.UserMessage(
                 id = "pending_${System.currentTimeMillis()}",
@@ -461,12 +664,14 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           )
         }
         apiClient.sendPrompt(sessionId, text, _uiState.value.activeWorkspacePath)
-        // Reconcile messages shortly after enqueue in case SSE missed the initial user message
         delay(350)
         reloadMessages(sessionId)
       } catch (e: Exception) {
-        _uiState.update { it.copy(composerText = text, isSessionBusy = false) }
-        postError("Failed to send entry: ${e.message ?: "unknown error"}")
+        if (overrideText == null) {
+          _uiState.update { it.copy(composerText = text) }
+        }
+        _uiState.update { it.copy(isSessionBusy = false) }
+        showToast("Request failed: ${e.message ?: "unknown error"}", isError = true)
       } finally {
         _uiState.update { it.copy(isSending = false) }
       }
@@ -479,9 +684,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       try {
         apiClient.interruptSession(sid)
         _uiState.update { it.copy(isSessionBusy = false) }
-        postNotice("Run interrupted")
+        showToast("Stopped")
       } catch (e: Exception) {
-        postError("Could not interrupt: ${e.message ?: "unknown error"}")
+        showToast("Could not stop: ${e.message ?: "unknown error"}", isError = true)
       }
     }
   }
@@ -492,29 +697,34 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (!_uiState.value.isServerConnected) return
     viewModelScope.launch {
       runCatching { apiClient.selectAgent(sid, agentId) }
-          .onFailure { e -> postError("Agent switch failed: ${e.message}") }
+          .onSuccess { showToast("Switched to ${agentId.replaceFirstChar { c -> c.uppercase() }} mode") }
+          .onFailure { e -> showToast("Mode switch failed: ${e.message}", isError = true) }
     }
+  }
+
+  fun toggleBuildPlanAgent() {
+    val next = if (_uiState.value.selectedAgentId.equals("build", ignoreCase = true)) "plan" else "build"
+    selectAgent(next)
   }
 
   fun selectModel(model: OpenCodeModel) {
     val ref = model.toRef()
-    _uiState.update { it.copy(selectedModelRef = ref) }
+    _uiState.update { it.copy(selectedModelRef = ref, activeOverlay = ActiveOverlay.NONE) }
     val sid = _uiState.value.activeSessionId
     if (sid != null && _uiState.value.isServerConnected) {
       viewModelScope.launch {
         runCatching { apiClient.selectModel(sid, ref) }
-            .onSuccess { postNotice("Model set to ${model.name}") }
-            .onFailure { e -> postError("Model switch failed: ${e.message}") }
+            .onSuccess { showToast("Model: ${model.name}") }
+            .onFailure { e -> showToast("Model switch failed: ${e.message}", isError = true) }
       }
     } else {
-      postNotice("Model set to ${model.name}")
+      showToast("Model: ${model.name}")
     }
   }
 
   // ---- Permissions ----
 
   fun replyPermission(request: OpenCodePermissionRequest, decision: PermissionDecision) {
-    // Optimistically clear slip so swipe feels instantaneous
     _uiState.update { current ->
       current.copy(pendingPermissions = current.pendingPermissions.filterNot { it.id == request.id })
     }
@@ -524,24 +734,24 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         val label =
             when (decision) {
               PermissionDecision.ONCE -> "Approved once"
-              PermissionDecision.ALWAYS -> "Always allowed for this project"
+              PermissionDecision.ALWAYS -> "Always allowed"
               PermissionDecision.REJECT -> "Declined"
             }
-        postNotice(label)
+        showToast(label)
       } catch (e: Exception) {
         reloadPendingPermissions()
-        postError("Permission reply failed: ${e.message ?: "unknown error"}")
+        showToast("Permission reply failed: ${e.message ?: "unknown error"}", isError = true)
       }
     }
   }
 
-  // ---- Optional Provider API Keys (OpenCode's Free models need NONE) ----
+  // ---- Optional Provider API Keys ----
 
   fun addProviderApiKey(integrationId: String, apiKey: String, label: String) {
     val cleanProvider = integrationId.trim().lowercase()
     val cleanKey = apiKey.trim()
     if (cleanProvider.isBlank() || cleanKey.isBlank()) {
-      postError("Enter both a provider ID (e.g. anthropic, openai) and an API key.")
+      showToast("Enter both provider ID and API key", isError = true)
       return
     }
     viewModelScope.launch {
@@ -553,7 +763,6 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               label = label.ifBlank { cleanProvider },
           )
         }
-        // Also persist common keys in RuntimeConfigStore so local env stays hydrated on restart
         val cur = _uiState.value.providerConfig
         val next =
             when (cleanProvider) {
@@ -565,12 +774,10 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
             }
         configStore.save(next)
         _uiState.update { it.copy(providerConfig = next) }
-        if (_uiState.value.isServerConnected) {
-          reloadCatalog()
-        }
-        postNotice("Saved API key for $cleanProvider")
+        if (_uiState.value.isServerConnected) reloadCatalog()
+        showToast("Saved key for $cleanProvider")
       } catch (e: Exception) {
-        postError("Could not save key: ${e.message ?: "unknown error"}")
+        showToast("Could not save key: ${e.message ?: "unknown error"}", isError = true)
       }
     }
   }
@@ -580,9 +787,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       try {
         apiClient.deleteCredential(credentialId)
         reloadCatalog()
-        postNotice("Credential removed")
+        showToast("Credential removed")
       } catch (e: Exception) {
-        postError("Could not remove credential: ${e.message ?: "unknown error"}")
+        showToast("Remove failed: ${e.message ?: "unknown error"}", isError = true)
       }
     }
   }
@@ -619,7 +826,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   fun createWorkspaceFolder(folderName: String) {
     val clean = folderName.trim().replace(Regex("[^A-Za-z0-9._-]"), "-")
     if (clean.isEmpty()) {
-      postError("Enter a folder name.")
+      showToast("Enter a folder name", isError = true)
       return
     }
     viewModelScope.launch {
@@ -632,7 +839,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           }
       selectWorkspaceFolder(dir.absolutePath)
       refreshWorkspaceFolders()
-      postNotice("Created project folder $clean")
+      showToast("Created workspace $clean")
     }
   }
 
@@ -656,7 +863,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  // ---- Real-Time SSE Event Handling ----
+  // ---- Real-Time SSE Streaming ----
 
   private fun startSseLoop() {
     sseJob?.cancel()
@@ -717,7 +924,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       is OpenCodeSseEvent.ExecutionFailed -> {
         if (event.sessionID == _uiState.value.activeSessionId) {
           _uiState.update { it.copy(isSessionBusy = false) }
-          postError(event.errorMessage)
+          showToast(event.errorMessage, isError = true)
           viewModelScope.launch { reloadMessages(event.sessionID) }
         }
       }
@@ -729,12 +936,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       }
       is OpenCodeSseEvent.StepStarted -> {
         if (event.sessionID != _uiState.value.activeSessionId) return
-        ensureAssistantMessage(
-            sessionId = event.sessionID,
-            assistantId = event.assistantMessageID,
-            agentId = event.agentId,
-            modelRef = event.modelRef,
-        )
+        ensureAssistantMessage(event.sessionID, event.assistantMessageID, event.agentId, event.modelRef)
       }
       is OpenCodeSseEvent.StepEnded -> {
         if (event.sessionID != _uiState.value.activeSessionId) return
@@ -753,10 +955,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         ensureAssistantMessage(event.sessionID, event.assistantMessageID)
         updateAssistantMessage(event.assistantMessageID) { msg ->
           val parts = msg.parts.toMutableList()
-          val idx =
-              parts.indexOfFirst {
-                it is OpenCodeAssistantPart.TextPart && it.ordinal == event.ordinal
-              }
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.TextPart && it.ordinal == event.ordinal }
           if (idx >= 0) {
             val prev = parts[idx] as OpenCodeAssistantPart.TextPart
             parts[idx] = prev.copy(text = prev.text + event.delta)
@@ -771,10 +970,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         ensureAssistantMessage(event.sessionID, event.assistantMessageID)
         updateAssistantMessage(event.assistantMessageID) { msg ->
           val parts = msg.parts.toMutableList()
-          val idx =
-              parts.indexOfFirst {
-                it is OpenCodeAssistantPart.TextPart && it.ordinal == event.ordinal
-              }
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.TextPart && it.ordinal == event.ordinal }
           val updated = OpenCodeAssistantPart.TextPart(event.ordinal, event.text)
           if (idx >= 0) parts[idx] = updated else parts += updated
           msg.copy(parts = parts)
@@ -785,20 +981,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         ensureAssistantMessage(event.sessionID, event.assistantMessageID)
         updateAssistantMessage(event.assistantMessageID) { msg ->
           val parts = msg.parts.toMutableList()
-          val idx =
-              parts.indexOfFirst {
-                it is OpenCodeAssistantPart.ReasoningPart && it.ordinal == event.ordinal
-              }
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.ReasoningPart && it.ordinal == event.ordinal }
           if (idx >= 0) {
             val prev = parts[idx] as OpenCodeAssistantPart.ReasoningPart
             parts[idx] = prev.copy(text = prev.text + event.delta)
           } else {
-            parts +=
-                OpenCodeAssistantPart.ReasoningPart(
-                    ordinal = event.ordinal,
-                    text = event.delta,
-                    createdMs = System.currentTimeMillis(),
-                )
+            parts += OpenCodeAssistantPart.ReasoningPart(event.ordinal, event.delta, System.currentTimeMillis())
           }
           msg.copy(parts = parts)
         }
@@ -808,16 +996,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         ensureAssistantMessage(event.sessionID, event.assistantMessageID)
         updateAssistantMessage(event.assistantMessageID) { msg ->
           val parts = msg.parts.toMutableList()
-          val idx =
-              parts.indexOfFirst {
-                it is OpenCodeAssistantPart.ReasoningPart && it.ordinal == event.ordinal
-              }
-          val updated =
-              OpenCodeAssistantPart.ReasoningPart(
-                  ordinal = event.ordinal,
-                  text = event.text,
-                  completedMs = System.currentTimeMillis(),
-              )
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.ReasoningPart && it.ordinal == event.ordinal }
+          val updated = OpenCodeAssistantPart.ReasoningPart(event.ordinal, event.text, completedMs = System.currentTimeMillis())
           if (idx >= 0) parts[idx] = updated else parts += updated
           msg.copy(parts = parts)
         }
@@ -893,9 +1073,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       }
       is OpenCodeSseEvent.PermissionReplied -> {
         _uiState.update { state ->
-          state.copy(
-              pendingPermissions = state.pendingPermissions.filterNot { it.id == event.requestID }
-          )
+          state.copy(pendingPermissions = state.pendingPermissions.filterNot { it.id == event.requestID })
         }
       }
       is OpenCodeSseEvent.CatalogUpdated -> {
@@ -946,12 +1124,14 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  private fun postNotice(msg: String) {
-    _uiState.update { it.copy(noticeMessage = msg, errorMessage = null) }
-  }
-
-  private fun postError(msg: String) {
-    _uiState.update { it.copy(errorMessage = msg) }
+  fun showToast(message: String, isError: Boolean = false) {
+    _uiState.update { it.copy(toastMessage = message, toastIsError = isError) }
+    toastClearJob?.cancel()
+    toastClearJob =
+        viewModelScope.launch {
+          delay(2_800)
+          _uiState.update { it.copy(toastMessage = null, toastIsError = false) }
+        }
   }
 
   override fun onCleared() {
