@@ -128,7 +128,7 @@ PACKAGES=(
   ca-certificates-bundle
   git
   libcurl
-  expat
+  libexpat
   pcre2
   zlib
   libssl3
