@@ -2,14 +2,17 @@
   "project": "OpencodeX",
   "owner": "Tamal Mitra",
   "repository": "https://github.com/Imanagnator/OpencodeX",
-  "current_version": "1.0.0",
-  "version_code": 1,
+  "current_version": "1.1.0",
+  "version_code": 2,
   "last_updated": "2026-12-08",
   "invariants": [
     "NEVER generate random signing keys for Debug or Release builds",
     "NEVER modify signingConfigs in app/build.gradle.kts or debug.keystore.base64",
+    "NEVER strip jniLibs/**/*.so (destroys Bun appended JS payload inside libopencode_bin.so)",
+    "ALWAYS keep useLegacyPackaging=true and extractNativeLibs=true for SELinux W^X execve",
+    "ALWAYS symlink musl shared libs from home/lib to nativeLibraryDir (never copy executable .so to files/)",
     "NEVER change applicationId (com.aistudio.opencodex.tm84kq) or namespace (com.example)",
-    "NEVER commit secrets, PATs, .env, or keystore binaries (.jks/.keystore)",
+    "NEVER commit secrets, PATs, .env, keystores, or 260MB jniLibs binaries to git",
     "ALWAYS wait 20-30 seconds between consecutive git pushes",
     "NEVER remove or downgrade any active feature in this ledger"
   ],
@@ -19,67 +22,88 @@
       "name": "Android App Identity & Semantic Versioning",
       "status": "active",
       "since": "1.0.0",
-      "files": [
-        "version.properties",
-        "app/build.gradle.kts",
-        "settings.gradle.kts",
-        "metadata.json",
-        "app/src/main/res/values/strings.xml"
-      ],
-      "notes": "Single source of truth for versionName and versionCode via version.properties."
+      "files": ["version.properties", "app/build.gradle.kts", "settings.gradle.kts", "metadata.json", "app/src/main/res/values/strings.xml"]
     },
     {
       "id": "INFRA-002",
-      "name": "GitHub Actions Android CI Workflow",
+      "name": "GitHub Actions Bundled ARM64 CI & Release Workflows",
       "status": "active",
       "since": "1.0.0",
-      "files": [".github/workflows/android-ci.yml"],
-      "notes": "Runs unit tests, deterministic Debug APK build, and persistent-key Release APK build (with compile fallback + setup guide when secrets not yet added)."
+      "updated": "1.1.0",
+      "files": [".github/workflows/android-ci.yml", ".github/workflows/release.yml", "scripts/fetch_opencode_runtime.sh"],
+      "notes": "Fetches, SHA-256 verifies, caches, and packs OpenCode v2.4.6 + musl + ripgrep 16.0.0 + busybox + git into ARM64 Debug and Release APKs."
     },
     {
       "id": "INFRA-003",
-      "name": "GitHub Actions Release Publishing Workflow",
+      "name": "Professional Repo Documentation, License & Templates",
       "status": "active",
       "since": "1.0.0",
-      "files": [".github/workflows/release.yml"],
-      "notes": "Triggered on v*.*.* tags or workflow_dispatch; strictly requires persistent keystore secrets; publishes GitHub Release with Debug APK, Release APK, and SHA-256 checksums."
+      "files": ["README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md", "docs/KEYSTORE_SETUP.md", "docs/VERSIONING.md"]
     },
     {
       "id": "INFRA-004",
-      "name": "Professional Repository Documentation & Templates",
-      "status": "active",
-      "since": "1.0.0",
-      "files": [
-        "README.md",
-        "LICENSE",
-        "CHANGELOG.md",
-        "CONTRIBUTING.md",
-        "CODE_OF_CONDUCT.md",
-        "SECURITY.md",
-        "docs/KEYSTORE_SETUP.md",
-        "docs/VERSIONING.md",
-        ".github/ISSUE_TEMPLATE/bug_report.md",
-        ".github/ISSUE_TEMPLATE/feature_request.md",
-        ".github/ISSUE_TEMPLATE/config.yml",
-        ".github/PULL_REQUEST_TEMPLATE.md",
-        ".gitignore",
-        ".gitattributes"
-      ],
-      "notes": "MIT License owned by Tamal Mitra; hardened .gitignore blocks keystores, PAT assets, and build outputs."
-    },
-    {
-      "id": "INFRA-005",
       "name": "Isolated Project Memory Branch (opencodex-memory)",
       "status": "active",
       "since": "1.0.0",
-      "files": [
-        "PROJECT_MEMORY.md",
-        "FEATURE_LEDGER.json",
-        "ROADMAP.md",
-        "DECISIONS_LOG.md"
-      ],
-      "notes": "Orphan branch isolated from main for persistent specs, feature tracking, and roadmap continuity."
+      "files": ["PROJECT_MEMORY.md", "FEATURE_LEDGER.json", "ROADMAP.md", "DECISIONS_LOG.md"]
     }
   ],
-  "app_features": []
+  "app_features": [
+    {
+      "id": "FEAT-001",
+      "name": "Loopback HTTP CONNECT DNS Proxy for musl Binaries",
+      "status": "active",
+      "since": "1.1.0",
+      "files": ["app/src/main/java/com/example/engine/LocalNetworkProxy.kt", "app/src/main/res/xml/network_security_config.xml"]
+    },
+    {
+      "id": "FEAT-002",
+      "name": "SELinux-Safe Native ARM64 Runtime Environment & Diagnostics",
+      "status": "active",
+      "since": "1.1.0",
+      "files": ["app/src/main/java/com/example/engine/RuntimeEnvironment.kt", "app/src/main/java/com/example/engine/RuntimeConfigStore.kt", "app/src/main/java/com/example/engine/EngineModels.kt"]
+    },
+    {
+      "id": "FEAT-003",
+      "name": "Local OpenCode Daemon Manager & Foreground Service",
+      "status": "active",
+      "since": "1.1.0",
+      "files": ["app/src/main/java/com/example/engine/OpenCodeEngineManager.kt", "app/src/main/java/com/example/engine/OpenCodeForegroundService.kt"]
+    },
+    {
+      "id": "FEAT-004",
+      "name": "Embedded OpenCode WebView Workbench & Engine Launchpad",
+      "status": "active",
+      "since": "1.1.0",
+      "files": ["app/src/main/java/com/example/ui/screens/WorkbenchScreen.kt"]
+    },
+    {
+      "id": "FEAT-005",
+      "name": "On-Device Native Interactive Shell (BusyBox, rg, git, opencode)",
+      "status": "active",
+      "since": "1.1.0",
+      "files": ["app/src/main/java/com/example/ui/screens/ShellScreen.kt"]
+    },
+    {
+      "id": "FEAT-006",
+      "name": "On-Device Workspace File Browser & Monospace Code Editor",
+      "status": "active",
+      "since": "1.1.0",
+      "files": ["app/src/main/java/com/example/ui/screens/WorkspaceScreen.kt"]
+    },
+    {
+      "id": "FEAT-007",
+      "name": "Engine Control, Binary Inspector, Provider Key & opencode.json Editor",
+      "status": "active",
+      "since": "1.1.0",
+      "files": ["app/src/main/java/com/example/ui/screens/EngineScreen.kt", "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"]
+    },
+    {
+      "id": "FEAT-008",
+      "name": "Obsidian Terminal Theme, Custom Adaptive Icon & Bundled Developer Fonts",
+      "status": "active",
+      "since": "1.1.0",
+      "files": ["app/src/main/java/com/example/ui/theme/Color.kt", "app/src/main/java/com/example/ui/theme/Theme.kt", "app/src/main/java/com/example/ui/theme/Type.kt", "app/src/main/res/drawable/ic_launcher_foreground.xml"]
+    }
+  ]
 }
