@@ -1,15 +1,15 @@
 {
   "project": "OpencodeX",
-  "version": "2.0.0",
-  "versionCode": 4,
-  "tag": "v2.0.0",
-  "commit": "8945acb",
+  "version": "3.0.0",
+  "versionCode": 5,
+  "tag": "v3.0.0",
+  "commit": "dfc51d6",
   "updatedAt": "2026-12-08",
   "features": [
     {
       "id": "bundled-arm64-engine",
       "name": "Bundled Native ARM64 OpenCode v2.4.6 Engine",
-      "status": "shipped",
+      "status": "superseded_by_3.0.0_go_bridge_and_bionic_downloader",
       "introducedIn": "1.1.0",
       "files": [
         "scripts/fetch_opencode_runtime.sh",
@@ -21,7 +21,7 @@
       "name": "Zero-PRoot Android Runtime & Loopback DNS Proxy",
       "status": "shipped",
       "introducedIn": "1.1.0",
-      "updatedIn": "2.0.0",
+      "updatedIn": "3.0.0",
       "files": [
         "app/src/main/java/com/example/engine/LocalNetworkProxy.kt",
         "app/src/main/java/com/example/engine/RuntimeEnvironment.kt",
@@ -39,7 +39,8 @@
         "app/src/main/java/com/example/opencode/OpenCodeJsonParser.kt",
         "app/src/main/java/com/example/opencode/OpenCodeApiClient.kt",
         "app/src/main/java/com/example/opencode/OpenCodeSseClient.kt"
-      ]
+      ],
+      "updatedIn": "3.0.0"
     },
     {
       "id": "login-free-models",
@@ -83,7 +84,7 @@
       "name": "Unit & Robolectric Tests for Engine + OpenCode v2.4.6 Protocol",
       "status": "shipped",
       "introducedIn": "1.1.0",
-      "updatedIn": "2.1.0",
+      "updatedIn": "3.0.0",
       "files": [
         "app/src/test/java/com/example/OpencodeXEngineTest.kt",
         "app/src/test/java/com/example/OpenCodeProtocolParserTest.kt",
@@ -115,7 +116,8 @@
         "app/src/main/java/com/example/engine/RuntimeConfigStore.kt",
         "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
         "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
-      ]
+      ],
+      "updatedIn": "3.0.0"
     },
     {
       "id": "open-document-file-attach",
@@ -127,8 +129,50 @@
         "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
         "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
       ]
+    },
+    {
+      "id": "ten-char-relocation-dev-ocodex",
+      "name": "Exact 10-Char Application ID (dev.ocodex) & targetSdk 28 Native Execution",
+      "status": "shipped",
+      "introducedIn": "3.0.0",
+      "files": [
+        "app/build.gradle.kts",
+        "app/src/main/java/com/example/engine/TermuxBootstrapManager.kt",
+        "app/src/main/java/com/example/engine/RuntimeEnvironment.kt"
+      ]
+    },
+    {
+      "id": "antigem-style-go-bridge",
+      "name": "Pure-Go Static ARM64 Bridge (libbridge.so :1244, Bearer Auth, SSE Proxy, relocate-debs, patch-prefix)",
+      "status": "shipped",
+      "introducedIn": "3.0.0",
+      "files": [
+        "opencodex_bridge/go.mod",
+        "opencodex_bridge/main.go",
+        "opencodex_bridge/pkg/androiddns/dns_android.go",
+        "opencodex_bridge/pkg/androiddns/dns_other.go",
+        "opencodex_bridge/pkg/androidcerts/certs_android.go",
+        "opencodex_bridge/pkg/androidcerts/certs_other.go",
+        "opencodex_bridge/pkg/relocate/relocate.go",
+        "opencodex_bridge/pkg/relocate/relocate_test.go",
+        "opencodex_bridge/pkg/opencode/manager.go",
+        "opencodex_bridge/pkg/workspace/handlers.go",
+        "scripts/build_bridge.sh"
+      ]
+    },
+    {
+      "id": "termux-bootstrap-bionic-opencode-installer",
+      "name": "In-App Termux Bootstrap Patcher, APT/dpkg Relocation Hooks & Native Bionic OpenCode v2.4.6 Installer",
+      "status": "shipped",
+      "introducedIn": "3.0.0",
+      "files": [
+        "app/src/main/java/com/example/engine/TermuxBootstrapManager.kt",
+        "app/src/main/java/com/example/engine/RuntimeSetupManager.kt",
+        "app/src/main/java/com/example/engine/OpenCodeEngineManager.kt",
+        "app/src/test/java/com/example/OpencodeXEngineTest.kt"
+      ]
     }
   ],
   "lastUpdated": "2026-12-08",
-  "currentVersion": "2.1.0"
+  "currentVersion": "3.0.0"
 }

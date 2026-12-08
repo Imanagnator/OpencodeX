@@ -3,24 +3,29 @@
 ## Identity
 - **App Name:** OpencodeX
 - **Owner / Maintainer:** Tamal Mitra (`Imanagnator/OpencodeX`)
-- **Application ID:** `com.aistudio.opencodex.rmvkwq` (namespace `com.example`)
-- **Current Release:** `v2.1.0` (`versionCode = 4`, main HEAD `94d6b1a`, tag `v2.1.0`)
-- **Bundled Native Engine:** Official `anomalyco/opencode` `v2.4.6` (`linux-arm64-musl`) + Alpine `v3.21` musl loader/C++ runtime + `ripgrep 16.0.0` + `busybox-static` + native ARM64 `git` + Mozilla CA certs (`cacert.pem`).
+- **Application ID:** `dev.ocodex` (exact 10 ASCII characters matching `com.termux` for offset-safe ELF relocation; `namespace = "com.example"`)
+- **SDK Targets:** `minSdk = 26`, `targetSdk = 28` (allows native `execve()` in app `files/` without PRoot/root; distributed via GitHub Releases / F-Droid), `compileSdk = 36`
+- **Current Release:** `v3.0.0` (`versionCode = 5`, main HEAD `dfc51d6`, tag `v3.0.0`)
+- **Engine Architecture (Path B — AntiGem-Style):**
+  - Lean APK (~15–20 MB) bundling pure-Go static Android ARM64 bridge (`opencodex_bridge/` -> `jniLibs/arm64-v8a/libbridge.so`, `GOOS=android GOARCH=arm64 CGO_ENABLED=0`) listening on `127.0.0.1:1244` with per-boot random Bearer auth token.
+  - First-launch setup downloads official `termux/termux-packages` `bootstrap-aarch64.zip` (~31.6 MB), 10-byte-patches `com.termux` -> `dev.ocodex` in memory during extraction into `/data/data/dev.ocodex/files/usr`, installs APT/dpkg auto-relocation hooks (`patch-prefix`, `relocate-debs`, `99-ocodex-relocate`, `dpkg` wrapper + `dpkg.real`), and downloads + SHA-256 verifies native Android Bionic OpenCode `v2.4.6` (`opencode_2.4.6_aarch64.deb`, ~67.9 MB from `bd-loser/opencode-bionic`).
 
 ## Core Architecture
-- **Pure Native Android Client (`com.example.opencode.*`):** Zero WebView. Talks directly to local `opencode serve` (`127.0.0.1:4096`) over verified v2.4.6 REST endpoints (`/api/info`, `/api/session`, `/api/session/:id/prompt`, `/api/model`, `/api/agent`, `/api/permission/request`, `/api/credential`, `/api/session/:id/diff`) and real-time SSE (`/api/event`).
-- **Zero-PRoot Runtime (`com.example.engine.*`):**
-  - `LocalNetworkProxy`: In-app loopback HTTP `CONNECT` proxy resolving DNS via Android `netd`.
-  - `RuntimeEnvironment`: SELinux W^X-safe symlinks (`<home>/lib -> nativeLibraryDir`), null-safe `nativeLibDir`, CA certs, git config, workspace init, and `opencode.json` validator.
-  - `RuntimeSetupManager`: Real first-install 5-step setup & downloader (verifies bundled ARM64 binaries, streams fresh `curl.se/ca/cacert.pem` and `models.dev/api.json` with live progress, prepares workspace, boots local OpenCode server, persists `setupCompleted = true`, and queries GitHub Releases API to link the full bundled ARM64 APK if running an unbundled preview APK).
-  - `OpenCodeEngineManager` & `OpenCodeForegroundService`: Background server lifecycle, live logs, WakeLock, and notification controls.
-- **Modern Dark & Light OpenCode Chat UI (`com.example.ui.chat.*`):**
-  - Sleek midnight dark (`#0A0B0F` + top radial cobalt glow) and crisp light (`#F7F8FA`) theme with 3-way Dark / Light / System switcher persisted in `RuntimeConfigStore`.
-  - Bundled `Plus Jakarta Sans` & `JetBrains Mono` typography; glowing-green `>_` terminal launcher icon on `#10131C`.
-  - Frosted `64dp` app bar with `>_` badge and interactive `model · Build/Plan` pill, slide-in Conversations & Workspace drawer (with real-time search & Markdown export), 2x2 starter prompt cards, cobalt-indigo gradient user bubbles, syntax-highlighted code blocks + 1-tap Copy, collapsible reasoning traces, expandable tool runs, quick-action chips, and floating `28dp` pill composer with Play-compliant `OpenDocument` file attach.
+- **Pure-Go Android Bridge (`opencodex_bridge/`):**
+  - `pkg/androiddns` & `pkg/androidcerts`: Custom pure-Go DNS resolver reading `$PREFIX/etc/resolv.conf` (`8.8.8.8`/`1.1.1.1` fallback) + auto `SSL_CERT_FILE=$PREFIX/etc/tls/cert.pem`, with `!android` stubs for host unit tests.
+  - `pkg/relocate`: Built-in `relocate-debs` (rewrites `.deb` `ar` + `data.tar.*`/`control.tar.*` & recomputes `md5sums`, skipping zip/jar/apk CRCs) and `patch-prefix` (atomic directory + symlink patcher skipping `$HOME`).
+  - `pkg/opencode`: Launches native Bionic `$PREFIX/bin/opencode serve` on ephemeral loopback port, health probes, rolling logs, and zero-buffering SSE `httputil.ReverseProxy` (`/api/opencode/x/...` -> `/api/...`).
+  - `pkg/workspace`: Authenticated `/api/bridge/files`, `/api/bridge/exec`, `/api/bridge/git/status`.
+- **Android Bootstrap & Engine Layer (`com.example.engine.*`):**
+  - `TermuxBootstrapManager`: In-memory 10-byte `com.termux` -> `dev.ocodex` extractor, `0755` chmod, `SYMLINKS.txt` creation, `resolv.conf`, APT/dpkg hook installer, and native Bionic `.deb` installer.
+  - `RuntimeSetupManager`: 5-step first-install downloader (`verify_bridge`, `download_bootstrap`, `install_apt_hooks`, `download_opencode_bionic`, `boot_engine`) with live MB/percentage progress.
+  - `OpenCodeEngineManager` & `OpenCodeForegroundService`: Generates random 24-byte hex Bearer token, boots `libbridge.so serve --port=1244`, monitors bridge + OpenCode child readiness.
+- **Pure Native OpenCode Client & Chat UI (`com.example.opencode.*`, `com.example.ui.chat.*`):**
+  - Authenticated REST + SSE client (`Authorization: Bearer <token>`, `/api/opencode/x/...` local bridge prefix or `/api/...` remote server).
+  - Sleek midnight dark (`#0A0B0F` + cobalt glow) & crisp light (`#F7F8FA`) UI, login-free Free models prioritized, Build/Plan agents, diffs, permission approvals, private workspace switcher, `OpenDocument` file attach, and Markdown export.
 
 ## Key Constraints & Guardrails
+- `applicationId` MUST stay exactly 10 ASCII characters (`dev.ocodex`) and `targetSdk = 28` for native Termux bootstrap relocation and `execve()` in `files/usr`.
 - Preserve OpenCode's **login-free Free models** at the top of the model selector.
-- Never download or execute ELF binaries at runtime in app data storage (blocked by Android 10-16 SELinux W^X and Google Play DCL policy) — native binaries stay bundled via GitHub Actions `fetch_opencode_runtime.sh`.
-- Never commit PATs, keystores, `.aistudio/`, `jniLibs/`, or `public/assets/aistudio/`.
+- Never commit PATs, keystores, `.aistudio/`, `jniLibs/`, `bridge-manifest.json`, or `public/assets/aistudio/`.
 - Deterministic signing only (never generate random keys).
