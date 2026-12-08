@@ -1,7 +1,7 @@
 {
   "project": "OpencodeX",
   "version": "2.0.0",
-  "versionCode": 3,
+  "versionCode": 4,
   "tag": "v2.0.0",
   "commit": "8945acb",
   "updatedAt": "2026-12-08",
@@ -11,7 +11,10 @@
       "name": "Bundled Native ARM64 OpenCode v2.4.6 Engine",
       "status": "shipped",
       "introducedIn": "1.1.0",
-      "files": ["scripts/fetch_opencode_runtime.sh", "app/build.gradle.kts"]
+      "files": [
+        "scripts/fetch_opencode_runtime.sh",
+        "app/build.gradle.kts"
+      ]
     },
     {
       "id": "zero-proot-runtime",
@@ -44,14 +47,15 @@
       "status": "shipped",
       "introducedIn": "2.0.0",
       "files": [
-        "app/src/main/java/com/example/ui/logbook/LogbookSheets.kt",
+        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
         "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
-      ]
+      ],
+      "updatedIn": "2.1.0"
     },
     {
       "id": "ships-logbook-ui",
       "name": "Concept-Driven Archival Ship's Logbook Native Compose UI",
-      "status": "shipped",
+      "status": "replaced_in_2.1.0",
       "introducedIn": "2.0.0",
       "files": [
         "app/src/main/java/com/example/ui/theme/Color.kt",
@@ -69,21 +73,62 @@
       "status": "shipped",
       "introducedIn": "2.0.0",
       "files": [
-        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt",
-        "app/src/main/java/com/example/ui/logbook/LogbookSheets.kt"
-      ]
+        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
+      ],
+      "updatedIn": "2.1.0"
     },
     {
       "id": "protocol-unit-tests",
       "name": "Unit & Robolectric Tests for Engine + OpenCode v2.4.6 Protocol",
       "status": "shipped",
       "introducedIn": "1.1.0",
-      "updatedIn": "2.0.0",
+      "updatedIn": "2.1.0",
       "files": [
         "app/src/test/java/com/example/OpencodeXEngineTest.kt",
         "app/src/test/java/com/example/OpenCodeProtocolParserTest.kt",
         "app/src/test/java/com/example/ExampleRobolectricTest.kt"
       ]
+    },
+    {
+      "id": "modern-opencode-chat-ui",
+      "name": "Sleek Midnight Dark & Crisp Light Native OpenCode Chat UI",
+      "status": "shipped",
+      "introducedIn": "2.1.0",
+      "files": [
+        "app/src/main/java/com/example/ui/theme/Color.kt",
+        "app/src/main/java/com/example/ui/theme/Type.kt",
+        "app/src/main/java/com/example/ui/theme/Theme.kt",
+        "app/src/main/java/com/example/ui/chat/OpencodeChatScreen.kt",
+        "app/src/main/java/com/example/ui/chat/ChatMessageComponents.kt",
+        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/com/example/MainActivity.kt"
+      ]
+    },
+    {
+      "id": "first-run-setup-downloader",
+      "name": "Real First-Install Setup & Live Asset Downloader (CA Certs, models.dev, Workspace, Engine Boot)",
+      "status": "shipped",
+      "introducedIn": "2.1.0",
+      "files": [
+        "app/src/main/java/com/example/engine/RuntimeSetupManager.kt",
+        "app/src/main/java/com/example/engine/RuntimeConfigStore.kt",
+        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
+      ]
+    },
+    {
+      "id": "open-document-file-attach",
+      "name": "Play-Compliant File Attachment via OpenDocument & Markdown Session Export",
+      "status": "shipped",
+      "introducedIn": "2.1.0",
+      "files": [
+        "app/src/main/java/com/example/ui/chat/OpencodeChatScreen.kt",
+        "app/src/main/java/com/example/ui/chat/ChatOverlays.kt",
+        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
+      ]
     }
-  ]
+  ],
+  "lastUpdated": "2026-12-08",
+  "currentVersion": "2.1.0"
 }

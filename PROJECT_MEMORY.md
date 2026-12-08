@@ -1,45 +1,26 @@
-# OpencodeX — Project Memory & Continuity Ledger
+# OpencodeX — Project Memory
 
-- **Owner:** Tamal Mitra (`Imanagnator/OpencodeX`)
-- **Latest Production Commit (`main`):** `8945acb`
-- **Latest Annotated Release Tag:** `v2.0.0` (`VERSION_CODE=3`)
-- **Bundled Engine Version:** Official `anomalyco/opencode` `v2.4.6` (`linux-arm64-musl`)
-- **Android Application ID:** `com.aistudio.opencodex.tm84kq` (`namespace = "com.example"`)
+## Identity
+- **App Name:** OpencodeX
+- **Owner / Maintainer:** Tamal Mitra (`Imanagnator/OpencodeX`)
+- **Application ID:** `com.aistudio.opencodex.rmvkwq` (namespace `com.example`)
+- **Current Release:** `v2.1.0` (`versionCode = 4`, main HEAD `94d6b1a`, tag `v2.1.0`)
+- **Bundled Native Engine:** Official `anomalyco/opencode` `v2.4.6` (`linux-arm64-musl`) + Alpine `v3.21` musl loader/C++ runtime + `ripgrep 16.0.0` + `busybox-static` + native ARM64 `git` + Mozilla CA certs (`cacert.pem`).
 
-## Product Identity (Locked)
-- **What OpencodeX IS:** An independent, unofficial **Pure Native Android** app that runs the real **OpenCode AI (`v2.4.6`)** coding agent directly on-device inside a single APK — zero PC, zero Termux, zero PRoot, zero root, zero WebView.
-- **OpenCode Login-Free System:** Preserved natively! Free OpenCode models from `GET /api/model` are prioritized and badged "Free — no login needed" at the top of the model selector. Optional user provider API keys are supported via `POST /api/credential`.
-- **Workspace:** Strictly inside the app's private workspace (`/files/home/workspace`) with folder creation and switching.
+## Core Architecture
+- **Pure Native Android Client (`com.example.opencode.*`):** Zero WebView. Talks directly to local `opencode serve` (`127.0.0.1:4096`) over verified v2.4.6 REST endpoints (`/api/info`, `/api/session`, `/api/session/:id/prompt`, `/api/model`, `/api/agent`, `/api/permission/request`, `/api/credential`, `/api/session/:id/diff`) and real-time SSE (`/api/event`).
+- **Zero-PRoot Runtime (`com.example.engine.*`):**
+  - `LocalNetworkProxy`: In-app loopback HTTP `CONNECT` proxy resolving DNS via Android `netd`.
+  - `RuntimeEnvironment`: SELinux W^X-safe symlinks (`<home>/lib -> nativeLibraryDir`), null-safe `nativeLibDir`, CA certs, git config, workspace init, and `opencode.json` validator.
+  - `RuntimeSetupManager`: Real first-install 5-step setup & downloader (verifies bundled ARM64 binaries, streams fresh `curl.se/ca/cacert.pem` and `models.dev/api.json` with live progress, prepares workspace, boots local OpenCode server, persists `setupCompleted = true`, and queries GitHub Releases API to link the full bundled ARM64 APK if running an unbundled preview APK).
+  - `OpenCodeEngineManager` & `OpenCodeForegroundService`: Background server lifecycle, live logs, WakeLock, and notification controls.
+- **Modern Dark & Light OpenCode Chat UI (`com.example.ui.chat.*`):**
+  - Sleek midnight dark (`#0A0B0F` + top radial cobalt glow) and crisp light (`#F7F8FA`) theme with 3-way Dark / Light / System switcher persisted in `RuntimeConfigStore`.
+  - Bundled `Plus Jakarta Sans` & `JetBrains Mono` typography; glowing-green `>_` terminal launcher icon on `#10131C`.
+  - Frosted `64dp` app bar with `>_` badge and interactive `model · Build/Plan` pill, slide-in Conversations & Workspace drawer (with real-time search & Markdown export), 2x2 starter prompt cards, cobalt-indigo gradient user bubbles, syntax-highlighted code blocks + 1-tap Copy, collapsible reasoning traces, expandable tool runs, quick-action chips, and floating `28dp` pill composer with Play-compliant `OpenDocument` file attach.
 
-## UI Design Identity (v2.0.0 — Concept-Driven Ship's Logbook)
-- **Concept:** A ship's logbook + quiet and archival.
-- **Personality:** Archival, Steadfast, Tactile.
-- **Layout Archetype:** One continuous scrolling ledger with contextual bottom sheets (NO bottom tab bar, NO stat card grid, NO sidebar+grid).
-- **Palette:** Warm Parchment (`#F5F1E6`), Pressed Vellum (`#EDE6D6`), Deep Iron-Gall Ink (`#1C242B`), Brass Sextant Ochre (`#9A6B2F`), Maritime Pine (`#26534C`), Signal Vermilion (`#B43E2F`).
-- **Typography:** `Newsreader` (display serif), `Source Sans 3` (body & plain-language controls), `IBM Plex Mono` (code/diff excerpts only — never uppercase monospace tags).
-- **Signature Details:** Continuous vertical double-ink margin rule (`drawLogbookMarginRule`) with watch hour column (`56.dp`) + hand-drafted `Canvas` Compass Rose empty state + matching brass-and-ink compass adaptive launcher icon.
-- **Custom Tactile Interactions:**
-  1. Pull-down masthead drag gesture revealing the Brass Instrument Strip (Build/Plan toggle, model, workspace, Engine Room).
-  2. Swipe-right to allow once / swipe-left to decline on inline Permission Slips (`PermissionSlipCard`).
-  3. Long-press on any tool maneuver entry to reveal raw JSON parameters and full output inline (`ToolManeuverSlip`).
-  4. Content-responsive parchment composer expanding smoothly with line counter.
-
-## Architecture & Module Map
-- `com.example.engine.*`:
-  - `LocalNetworkProxy`: Loopback `127.0.0.1` HTTP `CONNECT` DNS proxy for musl binaries through Android `netd`.
-  - `RuntimeEnvironment`: SELinux W^X-compliant symlinked musl library loader (`<home>/lib -> nativeLibraryDir`), CA certs, git config, `opencode.json`.
-  - `OpenCodeEngineManager`: Spawns `libld_musl.so --library-path ... libopencode_bin.so serve --hostname 127.0.0.1 --port 4096`, probes `GET /api/info` (fallback `/global/health`, `/`), streams logs.
-  - `OpenCodeForegroundService`: `dataSync` foreground service with WakeLock and Stop notification action.
-- `com.example.opencode.*`:
-  - `OpenCodeProtocolModels`: Strongly-typed models mirroring `anomalyco/opencode@v2.4.6`.
-  - `OpenCodeJsonParser`: Defensive parser for REST payloads and SSE events.
-  - `OpenCodeApiClient`: Direct HTTP client for `/api/info`, `/api/session`, `/api/session/:id/{message,prompt,agent,model,interrupt,diff}`, `/api/agent`, `/api/model`, `/api/model/default`, `/api/provider`, `/api/permission/request`, `/api/session/:id/permission/:reqId/reply`, `/api/credential`.
-  - `OpenCodeSseClient`: Live Server-Sent Events stream from `/api/event` with backoff reconnect.
-- `com.example.ui.*`:
-  - `OpencodeXViewModel`, `ui/theme/{Color,Type,Theme}.kt`, `ui/logbook/{LogbookScreen,LogbookEntryCards,PermissionSlipCard,LogbookSheets}.kt`.
-
-## Strict Guardrails
-- NEVER touch `signingConfigs` in `app/build.gradle.kts` or `debug.keystore.base64`.
-- NEVER generate a random release signing key.
-- NEVER commit PATs, keystores, `.env`, `.aistudio/`, or `app/src/main/jniLibs/`.
-- ALWAYS wait 20–30 seconds between consecutive `git push` commands.
+## Key Constraints & Guardrails
+- Preserve OpenCode's **login-free Free models** at the top of the model selector.
+- Never download or execute ELF binaries at runtime in app data storage (blocked by Android 10-16 SELinux W^X and Google Play DCL policy) — native binaries stay bundled via GitHub Actions `fetch_opencode_runtime.sh`.
+- Never commit PATs, keystores, `.aistudio/`, `jniLibs/`, or `public/assets/aistudio/`.
+- Deterministic signing only (never generate random keys).

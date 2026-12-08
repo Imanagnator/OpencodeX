@@ -31,3 +31,11 @@
 - **Rationale:** OpenCode is an AI coding agent (normally CLI-only), not a web IDE. Direct native protocol integration eliminates WebView overhead, preserves OpenCode's login-free Free models natively, and enables a distinctive, non-generic mobile UX ("Ship's Logbook" archival scrolling ledger with pull-down brass strip, swipeable permission slips, and long-press tool inspection).
 - **Release Workflow Decision:** Updated `.github/workflows/release.yml` to always build and attach the deterministic bundled ARM64 Debug APK on `v*` tag pushes while adding the signed Release APK automatically whenever persistent keystore secrets are present — never generating a random key.
 - **Security Hardening:** Added `.aistudio/` to `.gitignore` after the pre-commit secret scanner caught untracked session artifacts before any commit.
+
+## ADR-006: Modern Dark/Light OpenCode Chat UI & First-Install Setup Downloader (v2.1.0)
+- **Date:** 2026-12-08
+- **Context:** The user rejected the v2.0.0 parchment Ship's Logbook aesthetic, uploaded a sleek midnight-dark/light AI chat UI reference, and requested a real first-install setup & download flow so the app prepares everything on first launch and boots automatically thereafter.
+- **Decision:**
+  - Replaced `ui/logbook/*` with `ui/chat/*` (`OpencodeChatScreen`, `ChatMessageComponents`, `ChatOverlays`) styled with midnight `#0A0B0F` + top radial cobalt glow, crisp `#F7F8FA` light mode, 3-way Dark/Light/System toggle, `Plus Jakarta Sans` + `JetBrains Mono`, and glowing-green `>_` terminal launcher icon.
+  - Implemented `RuntimeSetupManager` to execute a real 5-step first-install setup (verify bundled ARM64 binaries, live HTTPS download of `curl.se/ca/cacert.pem` and `models.dev/api.json`, prepare Linux workspace/symlinks, boot local OpenCode server, persist `setupCompleted = true`).
+  - Kept native ARM64 executables bundled inside the GitHub Actions APK (rather than runtime-downloaded) to strictly comply with Android 10-16 SELinux W^X and Google Play DCL policies; when running an unbundled preview APK, `RuntimeSetupManager` queries GitHub Releases API to provide a 1-tap full ARM64 APK download button.
