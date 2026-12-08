@@ -204,7 +204,7 @@ class BridgeWorkspaceClient(
         )
       }
 
-  suspend fun gitClone(url: String, name: String, timeoutMs: Int = 600_000): GitCloneResult =
+  suspend fun gitClone(url: String, name: String = "", timeoutMs: Int = 600_000): GitCloneResult =
       withContext(Dispatchers.IO) {
         val payload =
             JSONObject().put("url", url).put("name", name).put("timeoutMs", timeoutMs)

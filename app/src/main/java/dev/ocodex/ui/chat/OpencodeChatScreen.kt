@@ -237,7 +237,7 @@ fun OpencodeChatScreen(
         }
 
         // Scroll-to-bottom pill
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = showScrollToBottom,
             enter = fadeIn(),
             exit = fadeOut(),
@@ -270,7 +270,7 @@ fun OpencodeChatScreen(
         }
 
         // Toast
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = !state.toastMessage.isNullOrBlank(),
             enter = fadeIn(),
             exit = fadeOut(),

@@ -425,8 +425,9 @@ private fun AssistantBubble(
     // Footer stats (mono, tiny)
     val footerBits = buildList {
       message.costUsd?.let { add("$" + String.format(java.util.Locale.US, "%.4f", it)) }
-      if (!isStreamingMessage && message.completedAtMs > 0 && message.createdAtMs > 0) {
-        val secs = (message.completedAtMs - message.createdAtMs) / 1000
+      val completed = message.completedAtMs
+      if (!isStreamingMessage && completed != null && completed > 0 && message.createdAtMs > 0) {
+        val secs = (completed - message.createdAtMs) / 1000
         if (secs > 0) add("${secs}s")
       }
     }
