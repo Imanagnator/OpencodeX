@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +21,32 @@ import (
 const (
 	startTimeout  = 45 * time.Second
 	maxLogEntries = 400
+	// startRetryThrottle stops ServeProxy from spawning a doomed `opencode serve`
+	// child on every incoming request while boot keeps failing (v4.0.0 spawned one
+	// dead process per chat poll — the repeated CLI help+error storm in device logs).
+	startRetryThrottle = 3 * time.Second
 )
+
+// allowedLogLevels mirrors the exact --log-level enum accepted by the OpenCode CLI
+// (2.4.x: "all" | "trace" | "debug" | "info" | "warn" | "warning" | "error" | "fatal" | "none").
+// Any other value OR casing (e.g. "INFO") makes `opencode serve` exit immediately
+// with "Invalid value for flag --log-level".
+var allowedLogLevels = []string{"all", "trace", "debug", "info", "warn", "warning", "error", "fatal", "none"}
+
+// serveLogLevel is the log level passed to `opencode serve`; it must stay lowercase — see allowedLogLevels.
+const serveLogLevel = "info"
+
+// buildServeArgs pins the exact `opencode serve` invocation contract so unit tests
+// can guard the flag spelling against the real OpenCode CLI.
+func buildServeArgs(port int) []string {
+	return []string{
+		"serve",
+		"--hostname", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--print-logs",
+		"--log-level", serveLogLevel,
+	}
+}
 
 // Status describes the current state of the managed native OpenCode server process.
 type Status struct {
@@ -48,6 +74,8 @@ type Manager struct {
 	port        int
 	startedAtMs int64
 	lastErr     string
+	lastFailAt  time.Time // guards ServeProxy against spawn storms after a failed boot
+	stopGen     uint64    // bumped by Stop() to abort in-flight Start attempts
 	logs        []string
 	proxy       *httputil.ReverseProxy
 	starting    bool
@@ -207,6 +235,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.starting = true
 	m.lastErr = ""
+	startGen := m.stopGen
 	m.mu.Unlock()
 
 	defer func() {
@@ -234,7 +263,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.mu.Unlock()
 	}
 
-	cmd := exec.Command(bin, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprintf("%d", port), "--print-logs", "--log-level", "INFO")
+	cmd := exec.Command(bin, buildServeArgs(port)...)
 	cmd.Dir = m.WorkspaceDir
 	cmd.Env = m.buildEnv()
 
@@ -257,14 +286,6 @@ func (m *Manager) Start(ctx context.Context) error {
 	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, proxyErr error) {
 		http.Error(w, fmt.Sprintf(`{"error":"opencode upstream unavailable: %s"}`, proxyErr.Error()), http.StatusBadGateway)
 	}
-
-	m.mu.Lock()
-	m.cmd = cmd
-	m.exited = exited
-	m.port = port
-	m.startedAtMs = time.Now().UnixMilli()
-	m.proxy = rp
-	m.mu.Unlock()
 
 	m.appendLog(fmt.Sprintf("Started native Bionic OpenCode (%s) on 127.0.0.1:%d", filepath.Base(bin), port))
 
@@ -289,14 +310,51 @@ func (m *Manager) Start(ctx context.Context) error {
 	defer cancel()
 	if err := m.waitHealthy(waitCtx, port, exited); err != nil {
 		m.setLastError(err.Error())
-		m.Stop()
+		// The child is NOT published to m.cmd before health passes, so m.Stop()
+		// cannot see it — kill it directly to avoid orphaned `opencode serve` procs.
+		killAndWait(cmd, exited)
 		return err
 	}
+
+	m.mu.Lock()
+	if m.stopGen != startGen {
+		// Stop()/Restart() ran while health was pending: abort instead of publishing
+		// a process the caller already asked to stop.
+		m.mu.Unlock()
+		killAndWait(cmd, exited)
+		return errors.New("opencode start aborted by stop request")
+	}
+	// Publish ONLY after the server is verified healthy. Publishing earlier made
+	// /api/bridge/health report running=true for a process that was still dying —
+	// the root cause of the v4.0.0 false "OpenCode ready" app state.
+	m.cmd = cmd
+	m.exited = exited
+	m.port = port
+	m.startedAtMs = time.Now().UnixMilli()
+	m.proxy = rp
+	m.lastFailAt = time.Time{}
+	m.mu.Unlock()
 	return nil
+}
+
+// killAndWait force-terminates a spawned-but-unhealthy `opencode serve` child and
+// reaps it so no zombie process leaks.
+func killAndWait(cmd *exec.Cmd, exited <-chan struct{}) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Kill()
+	if exited != nil {
+		select {
+		case <-exited:
+		case <-time.After(3 * time.Second):
+		}
+	}
 }
 
 func (m *Manager) Stop() {
 	m.mu.Lock()
+	m.stopGen++ // aborts any in-flight Start that has not published yet
 	cmd := m.cmd
 	exited := m.exited
 	m.cmd = nil
@@ -304,15 +362,7 @@ func (m *Manager) Stop() {
 	m.port = 0
 	m.mu.Unlock()
 
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-		if exited != nil {
-			select {
-			case <-exited:
-			case <-time.After(3 * time.Second):
-			}
-		}
-	}
+	killAndWait(cmd, exited)
 }
 
 func (m *Manager) Restart(ctx context.Context) error {
@@ -328,6 +378,17 @@ func (m *Manager) ServeProxy(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 
 	if !running || rp == nil {
+		m.mu.Lock()
+		throttled := !m.lastFailAt.IsZero() && time.Since(m.lastFailAt) < startRetryThrottle
+		lastErr := m.lastErr
+		m.mu.Unlock()
+		if throttled {
+			// A start attempt just failed: never spawn another doomed child per request.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprintf(w, `{"error":%q}`, "opencode upstream is down (start throttled): "+lastErr)
+			return
+		}
 		if err := m.Start(r.Context()); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -354,12 +415,15 @@ func (m *Manager) ServeProxy(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) setLastError(msg string) {
 	m.mu.Lock()
 	m.lastErr = msg
+	m.lastFailAt = time.Now()
 	m.mu.Unlock()
 	m.appendLog("ERROR: " + msg)
 }
 
 func (m *Manager) probeVersion(bin string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	// `--version` prints near-instantly; keep the probe short so the whole Start()
+	// stays inside the app's 50s boot budget (45s health wait + probe).
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--version")
 	cmd.Dir = m.WorkspaceDir

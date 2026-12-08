@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.0.1] - 2026-12-09
+
+### Fixed
+- **Engine never booted: `opencode serve` rejected `--log-level INFO`.** The Go bridge spawned the native OpenCode server with an uppercase log level, but the OpenCode 2.4.x CLI only accepts `all|trace|debug|info|warn|warning|error|fatal|none` (lowercase) and exited instantly with `Invalid value for flag --log-level`. The bridge now passes a lowercase `info` level via a pinned, unit-tested `buildServeArgs()` flag contract.
+- **False "OpenCode ready" state.** The bridge published `running=true` + port to `/api/bridge/health` the moment the child process spawned — before any health check — so the app's boot poll caught the dying window and declared `Bridge + OpenCode (:port) ready` for a dead engine. Server state is now published only after `/api/info` (or `/global/health`) answers, and a failed boot leaves `running=false, port=0` with the real error in `lastError`.
+- **Spawn-storm log flooding.** Every chat API request hitting the relay while the engine was down triggered another doomed `opencode serve` child (repeated CLI help + error blocks in device logs, wasted CPU). The relay now throttles automatic re-spawns to one attempt per 3 s after a failure (explicit `/api/bridge/opencode/start` stays unrestricted).
+- **Orphaned engine processes.** A failed or aborted boot could leak the spawned child: failure paths now kill and reap the child directly, and `Stop()`/`Restart()` during the boot window aborts the in-flight start instead of racing it. The `--version` probe budget was tightened (12 s → 4 s) so the whole boot stays inside the app's 50 s timeout.
+- **Regression tests added** (`pkg/opencode/manager_test.go`): flag contract pinned against the real CLI enum, failed boot must not publish running state, healthy boot must publish a live serving port (verified over HTTP) and stop cleanly, and a cancelled boot must kill the child promptly.
+
 ## [4.0.0] - 2026-12-09
 
 ### Changed
