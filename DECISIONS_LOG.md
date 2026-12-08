@@ -25,3 +25,9 @@
 - **Date:** 2026-12-08
 - **Context:** The real OpenCode ARM64 binary alone is ~251 MB — committing it directly would exceed GitHub's 100 MB file limit and bloat Git history.
 - **Decision:** Keep `app/src/main/jniLibs/arm64-v8a/` git-ignored and run `scripts/fetch_opencode_runtime.sh` inside GitHub Actions (with `actions/cache@v4` on `.runtime-cache` and SHA-256 verification) so every built Debug & Release APK bundles the full native engine cleanly.
+
+## 2026-12-08 — v2.0.0: Pure Native OpenCode Client & Ship's Logbook Redesign
+- **Decision:** Remove the v1.1.0 WebView and 4-tab dark/neon "coding studio" layout completely; replace with a 100% native Jetpack Compose client communicating directly with OpenCode v2.4.6's verified `/api/*` REST and `/api/event` SSE protocol.
+- **Rationale:** OpenCode is an AI coding agent (normally CLI-only), not a web IDE. Direct native protocol integration eliminates WebView overhead, preserves OpenCode's login-free Free models natively, and enables a distinctive, non-generic mobile UX ("Ship's Logbook" archival scrolling ledger with pull-down brass strip, swipeable permission slips, and long-press tool inspection).
+- **Release Workflow Decision:** Updated `.github/workflows/release.yml` to always build and attach the deterministic bundled ARM64 Debug APK on `v*` tag pushes while adding the signed Release APK automatically whenever persistent keystore secrets are present — never generating a random key.
+- **Security Hardening:** Added `.aistudio/` to `.gitignore` after the pre-commit secret scanner caught untracked session artifacts before any commit.

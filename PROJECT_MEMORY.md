@@ -1,51 +1,45 @@
-# OpencodeX — Master Project Memory & Continuity Ledger
+# OpencodeX — Project Memory & Continuity Ledger
 
-> **Purpose:** Single source of truth for every minor and major specification, feature, architectural invariant, and workflow rule in **OpencodeX**. Read before every major change and update after every completed task so no feature is ever downgraded or forgotten.
+- **Owner:** Tamal Mitra (`Imanagnator/OpencodeX`)
+- **Latest Production Commit (`main`):** `8945acb`
+- **Latest Annotated Release Tag:** `v2.0.0` (`VERSION_CODE=3`)
+- **Bundled Engine Version:** Official `anomalyco/opencode` `v2.4.6` (`linux-arm64-musl`)
+- **Android Application ID:** `com.aistudio.opencodex.tm84kq` (`namespace = "com.example"`)
 
-## 1. Ownership & Repository Metadata
-- **Owner / Author:** Tamal Mitra
-- **GitHub Repository:** `https://github.com/Imanagnator/OpencodeX`
-- **Main Branch:** `main`
-- **Project Memory Branch:** `opencodex-memory` (isolated orphan branch; never merged into `main`)
-- **Push Cooldown Rule:** Always wait **20–30 seconds** between consecutive `git push` commands.
-- **Post-Task Sync Rule:** Push verified progress to `main` (and update `opencodex-memory` whenever specs/features/architecture change) after completing each task.
-- **Visibility Note:** `Imanagnator/OpencodeX` is currently Public. Switching repo visibility to Private in GitHub Settings is required for true access restriction. Never store tokens, passwords, or keystores in this branch.
+## Product Identity (Locked)
+- **What OpencodeX IS:** An independent, unofficial **Pure Native Android** app that runs the real **OpenCode AI (`v2.4.6`)** coding agent directly on-device inside a single APK — zero PC, zero Termux, zero PRoot, zero root, zero WebView.
+- **OpenCode Login-Free System:** Preserved natively! Free OpenCode models from `GET /api/model` are prioritized and badged "Free — no login needed" at the top of the model selector. Optional user provider API keys are supported via `POST /api/credential`.
+- **Workspace:** Strictly inside the app's private workspace (`/files/home/workspace`) with folder creation and switching.
 
-## 2. Android Application Identity & Constraints
-- **App Name:** `OpencodeX` (`metadata.json`, `app/src/main/res/values/strings.xml`, `settings.gradle.kts`)
-- **Application ID:** `com.aistudio.opencodex.tm84kq` (NEVER change once set)
-- **Namespace:** `com.example` (NEVER rename package directory structure)
-- **SDK Configuration:** `minSdk = 24`, `targetSdk = 36`, `compileSdk = 36.1`
-- **Current Version:** `1.1.0` (`VERSION_CODE=2`, managed in `version.properties`)
-- **Toolchain:** Kotlin `2.4.21`, AGP `9.1.1`, Gradle `9.3.1`, JDK `21` (Temurin), Jetpack Compose + Material 3
-- **Critical Packaging Rules (`app/build.gradle.kts`):**
-  - `packaging.jniLibs.useLegacyPackaging = true` + `android:extractNativeLibs="true"` (mandatory so Android extracts ARM64 binaries to executable `nativeLibraryDir` under SELinux W^X)
-  - `packaging.jniLibs.keepDebugSymbols += setOf("**/*.so")` (CRITICAL: never strip `libopencode_bin.so`, as stripping destroys Bun's appended JS payload!)
+## UI Design Identity (v2.0.0 — Concept-Driven Ship's Logbook)
+- **Concept:** A ship's logbook + quiet and archival.
+- **Personality:** Archival, Steadfast, Tactile.
+- **Layout Archetype:** One continuous scrolling ledger with contextual bottom sheets (NO bottom tab bar, NO stat card grid, NO sidebar+grid).
+- **Palette:** Warm Parchment (`#F5F1E6`), Pressed Vellum (`#EDE6D6`), Deep Iron-Gall Ink (`#1C242B`), Brass Sextant Ochre (`#9A6B2F`), Maritime Pine (`#26534C`), Signal Vermilion (`#B43E2F`).
+- **Typography:** `Newsreader` (display serif), `Source Sans 3` (body & plain-language controls), `IBM Plex Mono` (code/diff excerpts only — never uppercase monospace tags).
+- **Signature Details:** Continuous vertical double-ink margin rule (`drawLogbookMarginRule`) with watch hour column (`56.dp`) + hand-drafted `Canvas` Compass Rose empty state + matching brass-and-ink compass adaptive launcher icon.
+- **Custom Tactile Interactions:**
+  1. Pull-down masthead drag gesture revealing the Brass Instrument Strip (Build/Plan toggle, model, workspace, Engine Room).
+  2. Swipe-right to allow once / swipe-left to decline on inline Permission Slips (`PermissionSlipCard`).
+  3. Long-press on any tool maneuver entry to reveal raw JSON parameters and full output inline (`ToolManeuverSlip`).
+  4. Content-responsive parchment composer expanding smoothly with line counter.
 
-## 3. Standalone Bundled ARM64 OpenCode Engine (`scripts/fetch_opencode_runtime.sh`)
-Fetched, SHA-256 verified, cached, and bundled automatically during GitHub Actions builds (git-ignored from repo history):
-- `libopencode_bin.so`: Official `anomalyco/opencode` `v2.4.6` (`opencode-linux-arm64-musl.tar.gz`)
-- `libld_musl.so`: Alpine `v3.21` `aarch64` `ld-musl-aarch64.so.1`
-- `libstdcxx.so` & `libgcc_s.so`: Alpine `v3.21` `aarch64` C++ & GCC runtime
-- `librg.so`: Official `BurntSushi/ripgrep` `16.0.0` (`aarch64-unknown-linux-musl`)
-- `libbusybox.so`: Alpine `v3.21` `aarch64` `busybox-static` (POSIX sh + 50+ Unix applets)
-- `libgit_bin.so` + 14 Alpine musl shared libs (`liboc_*.so`): Native ARM64 `git` CLI with full TLS/curl/pcre2/zlib closure
-- `assets/runtime/cacert.pem`: Alpine `ca-certificates-bundle` PEM root store (with `AndroidCAStore` fallback)
-- `assets/runtime/soname-map.json` & `runtime-manifest.json`: Symlink mapping & verified SHA-256 manifest
+## Architecture & Module Map
+- `com.example.engine.*`:
+  - `LocalNetworkProxy`: Loopback `127.0.0.1` HTTP `CONNECT` DNS proxy for musl binaries through Android `netd`.
+  - `RuntimeEnvironment`: SELinux W^X-compliant symlinked musl library loader (`<home>/lib -> nativeLibraryDir`), CA certs, git config, `opencode.json`.
+  - `OpenCodeEngineManager`: Spawns `libld_musl.so --library-path ... libopencode_bin.so serve --hostname 127.0.0.1 --port 4096`, probes `GET /api/info` (fallback `/global/health`, `/`), streams logs.
+  - `OpenCodeForegroundService`: `dataSync` foreground service with WakeLock and Stop notification action.
+- `com.example.opencode.*`:
+  - `OpenCodeProtocolModels`: Strongly-typed models mirroring `anomalyco/opencode@v2.4.6`.
+  - `OpenCodeJsonParser`: Defensive parser for REST payloads and SSE events.
+  - `OpenCodeApiClient`: Direct HTTP client for `/api/info`, `/api/session`, `/api/session/:id/{message,prompt,agent,model,interrupt,diff}`, `/api/agent`, `/api/model`, `/api/model/default`, `/api/provider`, `/api/permission/request`, `/api/session/:id/permission/:reqId/reply`, `/api/credential`.
+  - `OpenCodeSseClient`: Live Server-Sent Events stream from `/api/event` with backoff reconnect.
+- `com.example.ui.*`:
+  - `OpencodeXViewModel`, `ui/theme/{Color,Type,Theme}.kt`, `ui/logbook/{LogbookScreen,LogbookEntryCards,PermissionSlipCard,LogbookSheets}.kt`.
 
-## 4. On-Device Execution Architecture (Zero PC, Zero Termux, Zero PRoot, Zero Root)
-- **`LocalNetworkProxy.kt`**: Loopback-only `127.0.0.1` HTTP `CONNECT` & HTTP proxy resolving DNS via Android `netd` so musl binaries reach external APIs without `/etc/resolv.conf`.
-- **`RuntimeEnvironment.kt`**: Creates SELinux W^X-compliant symlinks `<home>/lib/<soname> -> <nativeLibDir>/<file>` (keeping executable inode inside `nativeLibraryDir`), BusyBox/rg symlinks in `.native-bin`, CA cert extraction, `.gitconfig`, `opencode.json`, and workspace `.git` initialization.
-- **`OpenCodeEngineManager.kt`**: Spawns `libld_musl.so --library-path <home>/lib:<nd> libopencode_bin.so serve --hostname 127.0.0.1 --port 4096 --print-logs --log-level INFO`, polls `/global/health`, streams 500-line log ring buffer, and executes interactive shell commands with `git`/`opencode` musl wrappers.
-- **`OpenCodeForegroundService.kt`**: `dataSync` Foreground Service with WakeLock and persistent notification + Stop action.
-
-## 5. Mobile Studio UI (4-Tab Adaptive Compose App)
-- **Theme & Branding:** Obsidian Terminal dark-first M3 theme (`#0B0E14`, Emerald `#10B981`, Cyan `#38BDF8`), bundled `Space Grotesk` + `Inter` + `JetBrains Mono` fonts, custom adaptive chevron-X launcher icon.
-- **Tab 1 — Workbench (`WorkbenchScreen.kt`)**: Full-screen embedded OpenCode WebView connected to `http://127.0.0.1:4096` (or optional remote URL) + Engine Launchpad.
-- **Tab 2 — Shell (`ShellScreen.kt`)**: Real on-device interactive shell with quick command chips, exit codes, and execution timing.
-- **Tab 3 — Files (`WorkspaceScreen.kt`)**: Real on-device workspace file manager, folder/file creator, active project switcher, and inline monospace code editor.
-- **Tab 4 — Engine (`EngineScreen.kt`)**: Start/Restart/Stop controls, native ARM64 binary inspector, private AI provider key storage (Anthropic, OpenAI, Gemini, OpenRouter), validated `opencode.json` editor, and live log console.
-
-## 6. Signing & Non-Downgrade Invariants
-- **NO RANDOM KEYS EVER.** Debug uses `debug.keystore.base64`; Release strictly uses Tamal Mitra's persistent `upload` keystore via GitHub Secrets (`RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`).
-- Never delete, simplify, or downgrade any active feature in `FEATURE_LEDGER.json`.
+## Strict Guardrails
+- NEVER touch `signingConfigs` in `app/build.gradle.kts` or `debug.keystore.base64`.
+- NEVER generate a random release signing key.
+- NEVER commit PATs, keystores, `.env`, `.aistudio/`, or `app/src/main/jniLibs/`.
+- ALWAYS wait 20–30 seconds between consecutive `git push` commands.

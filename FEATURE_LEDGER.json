@@ -1,109 +1,89 @@
 {
   "project": "OpencodeX",
-  "owner": "Tamal Mitra",
-  "repository": "https://github.com/Imanagnator/OpencodeX",
-  "current_version": "1.1.0",
-  "version_code": 2,
-  "last_updated": "2026-12-08",
-  "invariants": [
-    "NEVER generate random signing keys for Debug or Release builds",
-    "NEVER modify signingConfigs in app/build.gradle.kts or debug.keystore.base64",
-    "NEVER strip jniLibs/**/*.so (destroys Bun appended JS payload inside libopencode_bin.so)",
-    "ALWAYS keep useLegacyPackaging=true and extractNativeLibs=true for SELinux W^X execve",
-    "ALWAYS symlink musl shared libs from home/lib to nativeLibraryDir (never copy executable .so to files/)",
-    "NEVER change applicationId (com.aistudio.opencodex.tm84kq) or namespace (com.example)",
-    "NEVER commit secrets, PATs, .env, keystores, or 260MB jniLibs binaries to git",
-    "ALWAYS wait 20-30 seconds between consecutive git pushes",
-    "NEVER remove or downgrade any active feature in this ledger"
-  ],
-  "infrastructure": [
+  "version": "2.0.0",
+  "versionCode": 3,
+  "tag": "v2.0.0",
+  "commit": "8945acb",
+  "updatedAt": "2026-12-08",
+  "features": [
     {
-      "id": "INFRA-001",
-      "name": "Android App Identity & Semantic Versioning",
-      "status": "active",
-      "since": "1.0.0",
-      "files": ["version.properties", "app/build.gradle.kts", "settings.gradle.kts", "metadata.json", "app/src/main/res/values/strings.xml"]
+      "id": "bundled-arm64-engine",
+      "name": "Bundled Native ARM64 OpenCode v2.4.6 Engine",
+      "status": "shipped",
+      "introducedIn": "1.1.0",
+      "files": ["scripts/fetch_opencode_runtime.sh", "app/build.gradle.kts"]
     },
     {
-      "id": "INFRA-002",
-      "name": "GitHub Actions Bundled ARM64 CI & Release Workflows",
-      "status": "active",
-      "since": "1.0.0",
-      "updated": "1.1.0",
-      "files": [".github/workflows/android-ci.yml", ".github/workflows/release.yml", "scripts/fetch_opencode_runtime.sh"],
-      "notes": "Fetches, SHA-256 verifies, caches, and packs OpenCode v2.4.6 + musl + ripgrep 16.0.0 + busybox + git into ARM64 Debug and Release APKs."
+      "id": "zero-proot-runtime",
+      "name": "Zero-PRoot Android Runtime & Loopback DNS Proxy",
+      "status": "shipped",
+      "introducedIn": "1.1.0",
+      "updatedIn": "2.0.0",
+      "files": [
+        "app/src/main/java/com/example/engine/LocalNetworkProxy.kt",
+        "app/src/main/java/com/example/engine/RuntimeEnvironment.kt",
+        "app/src/main/java/com/example/engine/OpenCodeEngineManager.kt",
+        "app/src/main/java/com/example/engine/OpenCodeForegroundService.kt"
+      ]
     },
     {
-      "id": "INFRA-003",
-      "name": "Professional Repo Documentation, License & Templates",
-      "status": "active",
-      "since": "1.0.0",
-      "files": ["README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md", "docs/KEYSTORE_SETUP.md", "docs/VERSIONING.md"]
+      "id": "native-opencode-api-sse",
+      "name": "Pure Native OpenCode v2.4.6 REST & SSE Client",
+      "status": "shipped",
+      "introducedIn": "2.0.0",
+      "files": [
+        "app/src/main/java/com/example/opencode/OpenCodeProtocolModels.kt",
+        "app/src/main/java/com/example/opencode/OpenCodeJsonParser.kt",
+        "app/src/main/java/com/example/opencode/OpenCodeApiClient.kt",
+        "app/src/main/java/com/example/opencode/OpenCodeSseClient.kt"
+      ]
     },
     {
-      "id": "INFRA-004",
-      "name": "Isolated Project Memory Branch (opencodex-memory)",
-      "status": "active",
-      "since": "1.0.0",
-      "files": ["PROJECT_MEMORY.md", "FEATURE_LEDGER.json", "ROADMAP.md", "DECISIONS_LOG.md"]
-    }
-  ],
-  "app_features": [
-    {
-      "id": "FEAT-001",
-      "name": "Loopback HTTP CONNECT DNS Proxy for musl Binaries",
-      "status": "active",
-      "since": "1.1.0",
-      "files": ["app/src/main/java/com/example/engine/LocalNetworkProxy.kt", "app/src/main/res/xml/network_security_config.xml"]
+      "id": "login-free-models",
+      "name": "OpenCode Login-Free Free Models Priority Selector + Optional API Keys",
+      "status": "shipped",
+      "introducedIn": "2.0.0",
+      "files": [
+        "app/src/main/java/com/example/ui/logbook/LogbookSheets.kt",
+        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"
+      ]
     },
     {
-      "id": "FEAT-002",
-      "name": "SELinux-Safe Native ARM64 Runtime Environment & Diagnostics",
-      "status": "active",
-      "since": "1.1.0",
-      "files": ["app/src/main/java/com/example/engine/RuntimeEnvironment.kt", "app/src/main/java/com/example/engine/RuntimeConfigStore.kt", "app/src/main/java/com/example/engine/EngineModels.kt"]
+      "id": "ships-logbook-ui",
+      "name": "Concept-Driven Archival Ship's Logbook Native Compose UI",
+      "status": "shipped",
+      "introducedIn": "2.0.0",
+      "files": [
+        "app/src/main/java/com/example/ui/theme/Color.kt",
+        "app/src/main/java/com/example/ui/theme/Type.kt",
+        "app/src/main/java/com/example/ui/theme/Theme.kt",
+        "app/src/main/java/com/example/ui/logbook/LogbookScreen.kt",
+        "app/src/main/java/com/example/ui/logbook/LogbookEntryCards.kt",
+        "app/src/main/java/com/example/ui/logbook/PermissionSlipCard.kt",
+        "app/src/main/java/com/example/ui/logbook/LogbookSheets.kt"
+      ]
     },
     {
-      "id": "FEAT-003",
-      "name": "Local OpenCode Daemon Manager & Foreground Service",
-      "status": "active",
-      "since": "1.1.0",
-      "files": ["app/src/main/java/com/example/engine/OpenCodeEngineManager.kt", "app/src/main/java/com/example/engine/OpenCodeForegroundService.kt"]
+      "id": "private-workspace-folders",
+      "name": "App-Private Workspace Folder Management",
+      "status": "shipped",
+      "introducedIn": "2.0.0",
+      "files": [
+        "app/src/main/java/com/example/ui/OpencodeXViewModel.kt",
+        "app/src/main/java/com/example/ui/logbook/LogbookSheets.kt"
+      ]
     },
     {
-      "id": "FEAT-004",
-      "name": "Embedded OpenCode WebView Workbench & Engine Launchpad",
-      "status": "active",
-      "since": "1.1.0",
-      "files": ["app/src/main/java/com/example/ui/screens/WorkbenchScreen.kt"]
-    },
-    {
-      "id": "FEAT-005",
-      "name": "On-Device Native Interactive Shell (BusyBox, rg, git, opencode)",
-      "status": "active",
-      "since": "1.1.0",
-      "files": ["app/src/main/java/com/example/ui/screens/ShellScreen.kt"]
-    },
-    {
-      "id": "FEAT-006",
-      "name": "On-Device Workspace File Browser & Monospace Code Editor",
-      "status": "active",
-      "since": "1.1.0",
-      "files": ["app/src/main/java/com/example/ui/screens/WorkspaceScreen.kt"]
-    },
-    {
-      "id": "FEAT-007",
-      "name": "Engine Control, Binary Inspector, Provider Key & opencode.json Editor",
-      "status": "active",
-      "since": "1.1.0",
-      "files": ["app/src/main/java/com/example/ui/screens/EngineScreen.kt", "app/src/main/java/com/example/ui/OpencodeXViewModel.kt"]
-    },
-    {
-      "id": "FEAT-008",
-      "name": "Obsidian Terminal Theme, Custom Adaptive Icon & Bundled Developer Fonts",
-      "status": "active",
-      "since": "1.1.0",
-      "files": ["app/src/main/java/com/example/ui/theme/Color.kt", "app/src/main/java/com/example/ui/theme/Theme.kt", "app/src/main/java/com/example/ui/theme/Type.kt", "app/src/main/res/drawable/ic_launcher_foreground.xml"]
+      "id": "protocol-unit-tests",
+      "name": "Unit & Robolectric Tests for Engine + OpenCode v2.4.6 Protocol",
+      "status": "shipped",
+      "introducedIn": "1.1.0",
+      "updatedIn": "2.0.0",
+      "files": [
+        "app/src/test/java/com/example/OpencodeXEngineTest.kt",
+        "app/src/test/java/com/example/OpenCodeProtocolParserTest.kt",
+        "app/src/test/java/com/example/ExampleRobolectricTest.kt"
+      ]
     }
   ]
 }
