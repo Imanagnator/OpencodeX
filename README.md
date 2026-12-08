@@ -4,12 +4,15 @@
 [![Release Build](https://github.com/Imanagnator/OpencodeX/actions/workflows/release.yml/badge.svg)](https://github.com/Imanagnator/OpencodeX/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**OpencodeX** is a standalone Android mobile coding studio that bundles the real **OpenCode v2.4.6** ARM64 engine directly inside a single APK — **no PC, no Termux, no PRoot, and no root required**. Built with Kotlin, Jetpack Compose, and Material Design 3, maintained by **Tamal Mitra**.
+**OpencodeX** is an independent, unofficial Pure Native Android app that bundles the real **OpenCode v2.4.6** ARM64 AI coding agent directly inside a single APK — **no PC, no Termux, no PRoot, no root, and no WebView required**. Built with Kotlin, Jetpack Compose, and Material Design 3, maintained by **Tamal Mitra**.
 
 ---
 
 ## Key Highlights
 
+- **Pure Native OpenCode AI Client (`com.example.opencode.*`)**: Talks directly to the bundled local **OpenCode v2.4.6** HTTP + SSE server (`127.0.0.1:4096`) for sessions, live streaming replies, Build/Plan agents, inline tool runs, file diffs, and swipeable permission approvals.
+- **OpenCode Login-Free System Preserved**: Highlights OpenCode's built-in **Free models (no login or API key needed)** right at the top of the model picker, with optional provider API keys via `/api/credential`.
+- **Archival Ship's Logbook UI (`com.example.ui.logbook.*`)**: Designed as one continuous ruled scrolling ledger (`Newsreader` + `Source Sans 3` + `IBM Plex Mono` for code excerpts) with contextual folio sheets, pull-down brass instrument strip, swipe-to-approve permission slips, long-press tool inspection, and content-responsive composer.
 - **Real Bundled ARM64 OpenCode Engine**: GitHub Actions automatically fetches, SHA-256 verifies, and packs native `arm64-v8a` binaries into every APK (`scripts/fetch_opencode_runtime.sh`):
   - `libopencode_bin.so` — Official `anomalyco/opencode` (`v2.4.6` `linux-arm64-musl`)
   - `libld_musl.so`, `libstdcxx.so`, `libgcc_s.so` — Alpine `v3.21` `aarch64` musl dynamic loader & C++ runtime
@@ -18,7 +21,6 @@
   - `libgit_bin.so` + musl shared libs — Native ARM64 `git` CLI
   - `assets/runtime/cacert.pem` — Trusted TLS CA root certificates
 - **Zero-PRoot Android Execution**: Uses `useLegacyPackaging = true` + `extractNativeLibs = true` + SELinux W^X-safe library symlinks and a built-in loopback HTTP `CONNECT` DNS proxy (`LocalNetworkProxy`) so musl binaries resolve DNS cleanly through Android `netd`.
-- **Full Mobile Studio UI**: Embedded OpenCode Web Workbench, interactive on-device Shell, Workspace File Browser & Code Editor, and live Engine Inspector / Provider Key configuration.
 - **Deterministic Signing (No Random Keys)**:
   - **Debug APKs** always sign with the consistent project debug keystore (`debug.keystore.base64`).
   - **Release APKs** always sign with your single persistent upload keystore (`upload` alias) stored securely in GitHub Actions Secrets — never generated randomly.
@@ -41,7 +43,8 @@ OpencodeX/
 ├── app/
 │   ├── src/main/java/com/example/
 │   │   ├── engine/             # LocalNetworkProxy, RuntimeEnvironment, EngineManager, ForegroundService
-│   │   └── ui/                 # Obsidian Terminal M3 theme, ViewModel, Workbench/Shell/Files/Engine screens
+│   │   ├── opencode/           # Native OpenCode v2.4.6 REST API client, SSE event stream, JSON parser
+│   │   └── ui/                 # Archival Ship's Logbook theme, ViewModel, ledger & contextual sheets
 │   └── build.gradle.kts        # App module Gradle config (reads version.properties, preserves Bun binary)
 ├── docs/
 │   ├── KEYSTORE_SETUP.md       # First-time persistent release keystore setup guide

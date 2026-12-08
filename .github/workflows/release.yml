@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g., v1.1.0). Leave blank to use version.properties."
+        description: "Release tag name (e.g., v2.0.0). Leave blank to use version.properties."
         required: false
         type: string
 
@@ -21,14 +21,18 @@ env:
 
 jobs:
   release:
-    name: Build & Publish Bundled ARM64 Debug + Release APKs
+    name: Build & Publish Bundled ARM64 APKs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release version and tag
+      - name: Resolve release version, tag, and signing availability
         id: meta
+        env:
+          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.STORE_PASSWORD != '' }}
+          HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
         run: |
           source version.properties
           APP_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
@@ -40,24 +44,20 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          echo "version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Verify persistent keystore secrets are present
-        env:
-          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
-          HAS_STORE_PASS: ${{ secrets.STORE_PASSWORD != '' }}
-          HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
-        run: |
-          if [ "$HAS_KEYSTORE" != "true" ] || [ "$HAS_STORE_PASS" != "true" ] || [ "$HAS_KEY_PASS" != "true" ]; then
-            echo "::error::Missing persistent release keystore secrets (RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD). Refusing to generate a random key. Follow docs/KEYSTORE_SETUP.md first."
-            exit 1
-          fi
           if [ ! -f debug.keystore.base64 ]; then
             echo "::error::Missing debug.keystore.base64. Refusing to generate a random debug key."
             exit 1
           fi
+          RELEASE_READY="false"
+          if [ "$HAS_KEYSTORE" = "true" ] && [ "$HAS_STORE_PASS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
+            RELEASE_READY="true"
+          else
+            echo "::notice::Persistent release keystore secrets not configured yet. Publishing deterministic Debug APK only (never generating a random release key). See docs/KEYSTORE_SETUP.md."
+          fi
+          echo "version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_ready=${RELEASE_READY}" >> "$GITHUB_OUTPUT"
 
       - name: Cache native ARM64 runtime downloads
         uses: actions/cache@v4
@@ -88,33 +88,41 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode deterministic debug and persistent release keystores
+      - name: Decode deterministic debug keystore (and persistent release keystore if configured)
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
         run: |
           base64 --decode debug.keystore.base64 > debug.keystore
-          echo "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > my-upload-key.jks
-          keytool -list -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload > /dev/null
+          if [ "${{ steps.meta.outputs.release_ready }}" = "true" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > my-upload-key.jks
+            keytool -list -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload > /dev/null
+          fi
 
-      - name: Run unit tests and build both Bundled ARM64 Debug and Release APKs
+      - name: Run unit tests and build Bundled ARM64 APK(s)
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+          if [ "${{ steps.meta.outputs.release_ready }}" = "true" ]; then
+            ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+          else
+            ./gradlew testDebugUnitTest assembleDebug --stacktrace
+          fi
 
       - name: Prepare release artifacts and checksums
         run: |
           mkdir -p dist/release-bundle
           TAG="${{ steps.meta.outputs.tag }}"
           DEBUG_APK="OpencodeX-${TAG}-arm64-debug.apk"
-          RELEASE_APK="OpencodeX-${TAG}-arm64-release.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "dist/release-bundle/${DEBUG_APK}"
-          cp app/build/outputs/apk/release/app-release.apk "dist/release-bundle/${RELEASE_APK}"
-          (cd dist/release-bundle && sha256sum "${DEBUG_APK}" "${RELEASE_APK}" > checksums-sha256.txt)
+          if [ "${{ steps.meta.outputs.release_ready }}" = "true" ]; then
+            RELEASE_APK="OpencodeX-${TAG}-arm64-release.apk"
+            cp app/build/outputs/apk/release/app-release.apk "dist/release-bundle/${RELEASE_APK}"
+          fi
+          (cd dist/release-bundle && sha256sum *.apk > checksums-sha256.txt)
           ls -lh dist/release-bundle/
 
       - name: Clean up decoded keystores
@@ -134,6 +142,13 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: OpencodeX ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
+          body: |
+            ### OpencodeX ${{ steps.meta.outputs.tag }} — Pure Native Android OpenCode AI
+
+            Bundled with official **OpenCode v${{ env.OPENCODE_VERSION }}** (`linux-arm64-musl`), `ld-musl`, `git`, `ripgrep`, `busybox`, and CA roots inside one standalone ARM64 APK (no PC, no Termux, no PRoot, no root, no WebView).
+
+            - **Signed Debug APK (`OpencodeX-${{ steps.meta.outputs.tag }}-arm64-debug.apk`)**: Signed with the repository's deterministic debug key so future updates install cleanly over older versions.
+            - **Signed Release APK**: ${{ steps.meta.outputs.release_ready == 'true' && 'Included and signed with your persistent upload keystore.' || 'Not attached yet because persistent release keystore secrets (`RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) have not been configured in Repository Settings → Secrets. Follow `docs/KEYSTORE_SETUP.md` to enable Release APKs.' }}
           files: |
             dist/release-bundle/*.apk
             dist/release-bundle/checksums-sha256.txt

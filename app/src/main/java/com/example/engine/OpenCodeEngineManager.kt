@@ -365,7 +365,8 @@ object OpenCodeEngineManager {
     val deadline = System.currentTimeMillis() + timeoutMs
     while (System.currentTimeMillis() < deadline) {
       if (intentionalStop || !proc.isAlive) return false
-      if (probeEndpoint("http://127.0.0.1:$port/global/health") ||
+      if (probeEndpoint("http://127.0.0.1:$port/api/info") ||
+          probeEndpoint("http://127.0.0.1:$port/global/health") ||
           probeEndpoint("http://127.0.0.1:$port/")) {
         return true
       }

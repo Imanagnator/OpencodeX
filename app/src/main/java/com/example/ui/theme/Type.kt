@@ -8,84 +8,121 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
 
-val SpaceGroteskFontFamily = FontFamily(Font(R.font.space_grotesk, FontWeight.Normal))
+val NewsreaderFamily =
+    FontFamily(
+        Font(R.font.newsreader, FontWeight.Normal),
+        Font(R.font.newsreader, FontWeight.Medium),
+        Font(R.font.newsreader, FontWeight.SemiBold),
+        Font(R.font.newsreader, FontWeight.Bold),
+    )
 
-val InterFontFamily = FontFamily(Font(R.font.inter, FontWeight.Normal))
+val SourceSansFamily =
+    FontFamily(
+        Font(R.font.source_sans_3, FontWeight.Normal),
+        Font(R.font.source_sans_3, FontWeight.Medium),
+        Font(R.font.source_sans_3, FontWeight.SemiBold),
+        Font(R.font.source_sans_3, FontWeight.Bold),
+    )
 
-val JetBrainsMonoFontFamily = FontFamily(Font(R.font.jetbrains_mono, FontWeight.Normal))
+val IbmPlexMonoFamily =
+    FontFamily(
+        Font(R.font.ibm_plex_mono, FontWeight.Normal),
+        Font(R.font.ibm_plex_mono, FontWeight.Medium),
+    )
 
-val Typography =
+val LogbookTypography =
     Typography(
         displaySmall =
             TextStyle(
-                fontFamily = SpaceGroteskFontFamily,
-                fontWeight = FontWeight.Bold,
+                fontFamily = NewsreaderFamily,
+                fontWeight = FontWeight.SemiBold,
                 fontSize = 30.sp,
                 lineHeight = 36.sp,
-                letterSpacing = (-0.5).sp,
+                letterSpacing = (-0.3).sp,
             ),
         headlineMedium =
             TextStyle(
-                fontFamily = SpaceGroteskFontFamily,
+                fontFamily = NewsreaderFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 22.sp,
-                lineHeight = 28.sp,
-                letterSpacing = (-0.25).sp,
+                fontSize = 24.sp,
+                lineHeight = 30.sp,
+            ),
+        headlineSmall =
+            TextStyle(
+                fontFamily = NewsreaderFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 20.sp,
+                lineHeight = 26.sp,
             ),
         titleLarge =
             TextStyle(
-                fontFamily = SpaceGroteskFontFamily,
+                fontFamily = NewsreaderFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 18.sp,
-                lineHeight = 24.sp,
+                fontSize = 19.sp,
+                lineHeight = 25.sp,
             ),
         titleMedium =
             TextStyle(
-                fontFamily = SpaceGroteskFontFamily,
-                fontWeight = FontWeight.Medium,
-                fontSize = 15.sp,
+                fontFamily = NewsreaderFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 16.sp,
+                lineHeight = 22.sp,
+            ),
+        titleSmall =
+            TextStyle(
+                fontFamily = SourceSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
                 lineHeight = 20.sp,
             ),
         bodyLarge =
             TextStyle(
-                fontFamily = InterFontFamily,
+                fontFamily = SourceSansFamily,
                 fontWeight = FontWeight.Normal,
-                fontSize = 15.sp,
-                lineHeight = 22.sp,
+                fontSize = 16.sp,
+                lineHeight = 24.sp,
             ),
         bodyMedium =
             TextStyle(
-                fontFamily = InterFontFamily,
+                fontFamily = SourceSansFamily,
                 fontWeight = FontWeight.Normal,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
+                fontSize = 14.sp,
+                lineHeight = 21.sp,
             ),
         bodySmall =
             TextStyle(
-                fontFamily = InterFontFamily,
+                fontFamily = SourceSansFamily,
                 fontWeight = FontWeight.Normal,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
             ),
         labelLarge =
             TextStyle(
-                fontFamily = InterFontFamily,
+                fontFamily = SourceSansFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 13.sp,
+                fontSize = 14.sp,
                 lineHeight = 18.sp,
             ),
         labelMedium =
             TextStyle(
-                fontFamily = JetBrainsMonoFontFamily,
+                fontFamily = SourceSansFamily,
                 fontWeight = FontWeight.Medium,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
             ),
         labelSmall =
             TextStyle(
-                fontFamily = JetBrainsMonoFontFamily,
-                fontWeight = FontWeight.Normal,
-                fontSize = 10.sp,
+                fontFamily = SourceSansFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 11.sp,
                 lineHeight = 14.sp,
             ),
+    )
+
+val CodeExcerptStyle =
+    TextStyle(
+        fontFamily = IbmPlexMonoFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.5.sp,
+        lineHeight = 18.5.sp,
     )
