@@ -50,7 +50,7 @@ class OpenCodeForegroundService : Service() {
       }
       else -> {
         ensureNotificationChannel()
-        promoteForeground("Starting OpencodeX engine on port ${BuildConfig.OPENCODE_PORT}...")
+        promoteForeground("Starting Go bridge on 127.0.0.1:${BuildConfig.BRIDGE_PORT}…")
         acquireWakeLock()
         Thread(
                 {
@@ -78,7 +78,7 @@ class OpenCodeForegroundService : Service() {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       nm?.notify(
           NOTIFICATION_ID,
-          buildNotification("Engine running at 127.0.0.1:${BuildConfig.OPENCODE_PORT}"),
+          buildNotification("Bridge (:1244) & OpenCode running"),
       )
     } else {
       releaseWakeLock()
@@ -166,11 +166,11 @@ class OpenCodeForegroundService : Service() {
   }
 
   companion object {
-    const val ACTION_START = "com.aistudio.opencodex.ACTION_START"
-    const val ACTION_STOP = "com.aistudio.opencodex.ACTION_STOP"
-    const val ACTION_RESTART = "com.aistudio.opencodex.ACTION_RESTART"
+    const val ACTION_START = "dev.ocodex.ACTION_START"
+    const val ACTION_STOP = "dev.ocodex.ACTION_STOP"
+    const val ACTION_RESTART = "dev.ocodex.ACTION_RESTART"
     private const val CHANNEL_ID = "opencodex_local_engine"
-    private const val NOTIFICATION_ID = 4096
+    private const val NOTIFICATION_ID = 1244
 
     fun start(context: Context) {
       val intent = Intent(context, OpenCodeForegroundService::class.java).setAction(ACTION_START)

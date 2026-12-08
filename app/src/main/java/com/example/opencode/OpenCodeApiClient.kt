@@ -22,6 +22,8 @@ class OpenCodeApiException(
  */
 class OpenCodeApiClient(
     private val baseUrlProvider: () -> String,
+    private val authTokenProvider: () -> String? = { null },
+    private val useBridgePrefixProvider: () -> Boolean = { false },
 ) {
 
   private fun baseUrl(): String = baseUrlProvider().trimEnd('/')
@@ -33,9 +35,15 @@ class OpenCodeApiClient(
   }
 
   private fun buildUrl(path: String, vararg queryPairs: String): String {
+    val routedPath =
+        if (useBridgePrefixProvider() && path.startsWith("/api/")) {
+          "/api/opencode/x/" + path.removePrefix("/api/")
+        } else {
+          path
+        }
     val nonEmpty = queryPairs.filter { it.isNotBlank() }
     val qs = if (nonEmpty.isEmpty()) "" else "?" + nonEmpty.joinToString("&")
-    return "${baseUrl()}$path$qs"
+    return "${baseUrl()}$routedPath$qs"
   }
 
   suspend fun getServerInfo(): OpenCodeServerInfo =
@@ -226,6 +234,10 @@ class OpenCodeApiClient(
             readTimeout = 20_000
             useCaches = false
             setRequestProperty("Accept", "application/json")
+            val token = authTokenProvider()?.trim().orEmpty()
+            if (token.isNotEmpty()) {
+              setRequestProperty("Authorization", "Bearer $token")
+            }
             if (jsonBody != null) {
               doOutput = true
               setRequestProperty("Content-Type", "application/json; charset=utf-8")

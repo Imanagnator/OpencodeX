@@ -3,7 +3,13 @@ package com.example.engine
 sealed interface EngineState {
   data object Stopped : EngineState
   data class Starting(val stage: String) : EngineState
-  data class Running(val url: String, val port: Int, val proxyPort: Int, val startedAtMs: Long) : EngineState
+  data class Running(
+      val url: String,
+      val port: Int,
+      val proxyPort: Int,
+      val startedAtMs: Long,
+      val authToken: String = "",
+  ) : EngineState
   data class Error(val message: String, val details: String = "") : EngineState
 }
 
@@ -30,6 +36,10 @@ data class RuntimeDiagnostics(
     val canStartNativeEngine: Boolean,
     val missingRequiredBinaries: List<String>,
     val totalBundledBytes: Long,
+    val prefixDir: String = "",
+    val isBridgePresent: Boolean = false,
+    val isBootstrapInstalled: Boolean = false,
+    val isOpenCodeInstalled: Boolean = false,
 )
 
 enum class LogLevel { INFO, WARN, ERROR, STDOUT }

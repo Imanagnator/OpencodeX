@@ -19,13 +19,16 @@ import kotlinx.coroutines.isActive
  */
 class OpenCodeSseClient(
     private val baseUrlProvider: () -> String,
+    private val authTokenProvider: () -> String? = { null },
+    private val useBridgePrefixProvider: () -> Boolean = { false },
 ) {
 
   fun observeEvents(): Flow<OpenCodeSseEvent> =
       flow {
             var backoffMs = 1_000L
             while (currentCoroutineContext().isActive) {
-              val urlStr = "${baseUrlProvider().trimEnd('/')}/api/event"
+              val eventPath = if (useBridgePrefixProvider()) "/api/opencode/x/event" else "/api/event"
+              val urlStr = "${baseUrlProvider().trimEnd('/')}$eventPath"
               var conn: HttpURLConnection? = null
               try {
                 conn =
@@ -36,6 +39,10 @@ class OpenCodeSseClient(
                       useCaches = false
                       setRequestProperty("Accept", "text/event-stream")
                       setRequestProperty("Cache-Control", "no-cache")
+                      val token = authTokenProvider()?.trim().orEmpty()
+                      if (token.isNotEmpty()) {
+                        setRequestProperty("Authorization", "Bearer $token")
+                      }
                     }
                 val code = conn.responseCode
                 if (code in 200..299) {

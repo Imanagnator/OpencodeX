@@ -1,0 +1,409 @@
+package opencode
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	startTimeout  = 45 * time.Second
+	maxLogEntries = 400
+)
+
+// Status describes the current state of the managed native OpenCode server process.
+type Status struct {
+	Running     bool     `json:"running"`
+	Installed   bool     `json:"installed"`
+	BinaryPath  string   `json:"binaryPath"`
+	Version     string   `json:"version"`
+	Port        int      `json:"port"`
+	StartedAtMs int64    `json:"startedAtMs"`
+	LastError   string   `json:"lastError,omitempty"`
+	Logs        []string `json:"logs,omitempty"`
+}
+
+// Manager owns the native Bionic `opencode serve` child process, monitors its health,
+// streams its logs, and reverse-proxies OpenCode HTTP + SSE traffic cleanly.
+type Manager struct {
+	PrefixDir    string
+	HomeDir      string
+	WorkspaceDir string
+	BinOverride  string
+
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	exited      chan struct{}
+	port        int
+	startedAtMs int64
+	lastErr     string
+	logs        []string
+	proxy       *httputil.ReverseProxy
+	starting    bool
+	version     string
+}
+
+func NewManager(prefixDir, homeDir, workspaceDir, binOverride string) *Manager {
+	return &Manager{
+		PrefixDir:    prefixDir,
+		HomeDir:      homeDir,
+		WorkspaceDir: workspaceDir,
+		BinOverride:  strings.TrimSpace(binOverride),
+	}
+}
+
+func (m *Manager) ResolveBinary() (string, error) {
+	candidates := []string{}
+	if m.BinOverride != "" {
+		candidates = append(candidates, m.BinOverride)
+	}
+	if envBin := strings.TrimSpace(os.Getenv("OPENCODE_BIN")); envBin != "" {
+		candidates = append(candidates, envBin)
+	}
+	if m.PrefixDir != "" {
+		candidates = append(candidates,
+			filepath.Join(m.PrefixDir, "bin", "opencode"),
+			filepath.Join(m.PrefixDir, "libexec", "opencode", "opencode.bin"),
+		)
+	}
+	if m.HomeDir != "" {
+		candidates = append(candidates,
+			filepath.Join(m.HomeDir, ".opencode", "bin", "opencode"),
+			filepath.Join(m.HomeDir, ".local", "bin", "opencode"),
+		)
+	}
+	if p, err := exec.LookPath("opencode"); err == nil {
+		candidates = append(candidates, p)
+	}
+
+	for _, c := range candidates {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+			return c, nil
+		}
+	}
+	return "", errors.New("opencode binary not installed in $PREFIX/bin/opencode yet")
+}
+
+func (m *Manager) buildEnv() []string {
+	tmpDir := filepath.Join(m.PrefixDir, "tmp")
+	_ = os.MkdirAll(tmpDir, 0o755)
+	_ = os.MkdirAll(m.HomeDir, 0o755)
+	_ = os.MkdirAll(m.WorkspaceDir, 0o755)
+
+	certPath := filepath.Join(m.PrefixDir, "etc", "tls", "cert.pem")
+	if _, err := os.Stat(certPath); err != nil {
+		alt := filepath.Join(m.HomeDir, ".oc-etc", "cacert.pem")
+		if _, err2 := os.Stat(alt); err2 == nil {
+			certPath = alt
+		}
+	}
+
+	envMap := make(map[string]string)
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			// Avoid leaking LD_PRELOAD from mismatched hosts into OpenCode
+			if k == "LD_PRELOAD" {
+				continue
+			}
+			envMap[k] = v
+		}
+	}
+
+	envMap["PREFIX"] = m.PrefixDir
+	envMap["HOME"] = m.HomeDir
+	envMap["PWD"] = m.WorkspaceDir
+	envMap["TMPDIR"] = tmpDir
+	envMap["BUN_TMPDIR"] = tmpDir
+	envMap["PATH"] = filepath.Join(m.PrefixDir, "bin") + ":/system/bin:/system/xbin"
+	envMap["LD_LIBRARY_PATH"] = filepath.Join(m.PrefixDir, "lib")
+	envMap["TERM"] = "xterm-256color"
+	envMap["LANG"] = "C.UTF-8"
+	envMap["NO_COLOR"] = "1"
+	envMap["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+	envMap["XDG_CONFIG_HOME"] = filepath.Join(m.HomeDir, ".config")
+	envMap["XDG_DATA_HOME"] = filepath.Join(m.HomeDir, ".local", "share")
+	envMap["XDG_CACHE_HOME"] = filepath.Join(m.HomeDir, ".cache")
+	envMap["XDG_STATE_HOME"] = filepath.Join(m.HomeDir, ".local", "state")
+	if certPath != "" {
+		envMap["SSL_CERT_FILE"] = certPath
+		envMap["CURL_CA_BUNDLE"] = certPath
+		envMap["NODE_EXTRA_CA_CERTS"] = certPath
+		envMap["GIT_SSL_CAINFO"] = certPath
+	}
+
+	out := make([]string, 0, len(envMap))
+	for k, v := range envMap {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func (m *Manager) appendLog(line string) {
+	clean := strings.TrimRight(line, "\r\n")
+	if clean == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logs = append(m.logs, clean)
+	if len(m.logs) > maxLogEntries {
+		m.logs = m.logs[len(m.logs)-maxLogEntries:]
+	}
+}
+
+func (m *Manager) runningLocked() bool {
+	if m.cmd == nil || m.exited == nil {
+		return false
+	}
+	select {
+	case <-m.exited:
+		return false
+	default:
+		return true
+	}
+}
+
+func (m *Manager) Status(includeLogs bool) Status {
+	bin, err := m.ResolveBinary()
+	installed := err == nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := Status{
+		Running:     m.runningLocked(),
+		Installed:   installed,
+		BinaryPath:  bin,
+		Version:     m.version,
+		Port:        m.port,
+		StartedAtMs: m.startedAtMs,
+		LastError:   m.lastErr,
+	}
+	if includeLogs {
+		st.Logs = append([]string(nil), m.logs...)
+	}
+	return st
+}
+
+// Start launches `opencode serve` on a free loopback port and waits until `/api/info` responds.
+func (m *Manager) Start(ctx context.Context) error {
+	m.mu.Lock()
+	if m.runningLocked() {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.starting {
+		m.mu.Unlock()
+		return errors.New("opencode server is already starting")
+	}
+	m.starting = true
+	m.lastErr = ""
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.starting = false
+		m.mu.Unlock()
+	}()
+
+	bin, err := m.ResolveBinary()
+	if err != nil {
+		m.setLastError(err.Error())
+		return err
+	}
+
+	port, err := pickFreePort()
+	if err != nil {
+		m.setLastError(err.Error())
+		return err
+	}
+
+	// Best-effort version probe (non-fatal)
+	if ver := m.probeVersion(bin); ver != "" {
+		m.mu.Lock()
+		m.version = ver
+		m.mu.Unlock()
+	}
+
+	cmd := exec.Command(bin, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprintf("%d", port), "--print-logs", "--log-level", "INFO")
+	cmd.Dir = m.WorkspaceDir
+	cmd.Env = m.buildEnv()
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		m.setLastError(err.Error())
+		return err
+	}
+	cmd.Stderr = cmd.Stdout
+
+	if err := cmd.Start(); err != nil {
+		m.setLastError(err.Error())
+		return fmt.Errorf("failed to start %s: %w", bin, err)
+	}
+
+	exited := make(chan struct{})
+	targetURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	rp.FlushInterval = -1 // zero-buffering for SSE streams!
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, proxyErr error) {
+		http.Error(w, fmt.Sprintf(`{"error":"opencode upstream unavailable: %s"}`, proxyErr.Error()), http.StatusBadGateway)
+	}
+
+	m.mu.Lock()
+	m.cmd = cmd
+	m.exited = exited
+	m.port = port
+	m.startedAtMs = time.Now().UnixMilli()
+	m.proxy = rp
+	m.mu.Unlock()
+
+	m.appendLog(fmt.Sprintf("Started native Bionic OpenCode (%s) on 127.0.0.1:%d", filepath.Base(bin), port))
+
+	go func() {
+		sc := bufio.NewScanner(stdoutPipe)
+		sc.Buffer(make([]byte, 32*1024), 512*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			fmt.Println("[opencode]", line)
+			m.appendLog(line)
+		}
+		waitErr := cmd.Wait()
+		if waitErr != nil {
+			m.appendLog(fmt.Sprintf("OpenCode process exited: %v", waitErr))
+		} else {
+			m.appendLog("OpenCode process exited cleanly")
+		}
+		close(exited)
+	}()
+
+	waitCtx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	if err := m.waitHealthy(waitCtx, port, exited); err != nil {
+		m.setLastError(err.Error())
+		m.Stop()
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	cmd := m.cmd
+	exited := m.exited
+	m.cmd = nil
+	m.proxy = nil
+	m.port = 0
+	m.mu.Unlock()
+
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		if exited != nil {
+			select {
+			case <-exited:
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}
+}
+
+func (m *Manager) Restart(ctx context.Context) error {
+	m.Stop()
+	return m.Start(ctx)
+}
+
+// ServeProxy relays incoming requests (rewriting `/api/opencode/x/...` -> `/api/...`) to `opencode serve`.
+func (m *Manager) ServeProxy(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	running := m.runningLocked()
+	rp := m.proxy
+	m.mu.Unlock()
+
+	if !running || rp == nil {
+		if err := m.Start(r.Context()); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprintf(w, `{"error":%q}`, err.Error())
+			return
+		}
+		m.mu.Lock()
+		rp = m.proxy
+		m.mu.Unlock()
+	}
+
+	reqCopy := r.Clone(r.Context())
+	if strings.HasPrefix(reqCopy.URL.Path, "/api/opencode/x/") {
+		reqCopy.URL.Path = "/api/" + strings.TrimPrefix(reqCopy.URL.Path, "/api/opencode/x/")
+		if reqCopy.URL.RawPath != "" && strings.HasPrefix(reqCopy.URL.RawPath, "/api/opencode/x/") {
+			reqCopy.URL.RawPath = "/api/" + strings.TrimPrefix(reqCopy.URL.RawPath, "/api/opencode/x/")
+		}
+	}
+	// Strip bridge auth header before forwarding to local loopback OpenCode server
+	reqCopy.Header.Del("Authorization")
+	rp.ServeHTTP(w, reqCopy)
+}
+
+func (m *Manager) setLastError(msg string) {
+	m.mu.Lock()
+	m.lastErr = msg
+	m.mu.Unlock()
+	m.appendLog("ERROR: " + msg)
+}
+
+func (m *Manager) probeVersion(bin string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd.Dir = m.WorkspaceDir
+	cmd.Env = m.buildEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "opencode"))
+}
+
+func (m *Manager) waitHealthy(ctx context.Context, port int, exited <-chan struct{}) error {
+	client := &http.Client{Timeout: 1200 * time.Millisecond}
+	urls := []string{
+		fmt.Sprintf("http://127.0.0.1:%d/api/info", port),
+		fmt.Sprintf("http://127.0.0.1:%d/global/health", port),
+	}
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("opencode serve did not become healthy on 127.0.0.1:%d within %s", port, startTimeout)
+		case <-exited:
+			return errors.New("opencode serve exited before becoming healthy")
+		case <-ticker.C:
+			for _, u := range urls {
+				resp, err := client.Get(u)
+				if err == nil {
+					_ = resp.Body.Close()
+					if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+						return nil
+					}
+				}
+			}
+		}
+	}
+}
+
+func pickFreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}

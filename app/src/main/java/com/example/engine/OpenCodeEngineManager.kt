@@ -8,6 +8,8 @@ import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,28 +17,33 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /**
- * Manages the lifecycle of the bundled ARM64 native `opencode serve` process,
- * health monitoring, live log streaming, and on-device shell execution.
+ * Manages the lifecycle of the AntiGem-style Go Bridge (`libbridge.so` on 127.0.0.1:1244),
+ * which in turn boots and supervises the native Android Bionic `opencode serve` process,
+ * relays HTTP + SSE traffic cleanly, and provides shell/git/file access inside `dev.ocodex`.
  */
 object OpenCodeEngineManager {
-  private const val TAG = "OpencodeXEngine"
+  private const val TAG = "OpencodeXBridge"
   private const val MAX_LOG_ENTRIES = 500
-  private const val HEALTH_TIMEOUT_MS = 45_000L
+  private const val BRIDGE_BOOT_TIMEOUT_MS = 15_000L
+  private const val OPENCODE_BOOT_TIMEOUT_MS = 50_000L
 
   private val processLock = Any()
-  private var engineProcess: Process? = null
+  private var bridgeProcess: Process? = null
   @Volatile private var intentionalStop = false
+  @Volatile private var currentAuthToken: String = ""
 
   private val _snapshot = MutableStateFlow(EngineSnapshot())
   val snapshot: StateFlow<EngineSnapshot> = _snapshot.asStateFlow()
 
+  fun currentBridgeToken(): String = currentAuthToken
+
   fun refreshDiagnostics(context: Context) {
     val diag = RuntimeEnvironment.inspect(context)
     val cfg = RuntimeConfigStore(context).load()
-    val activeWs =
-        cfg.activeWorkspacePath.ifBlank { diag.workspaceDir }
+    val activeWs = cfg.activeWorkspacePath.ifBlank { diag.workspaceDir }
     _snapshot.update {
       it.copy(
           diagnostics = diag,
@@ -50,7 +57,7 @@ object OpenCodeEngineManager {
     val clean = message.trimEnd()
     if (clean.isEmpty()) return
     _snapshot.update { current ->
-      val next = (current.logs + EngineLogEntry(System.currentTimeMillis(), level, clean))
+      val next = current.logs + EngineLogEntry(System.currentTimeMillis(), level, clean)
       val trimmed = if (next.size > MAX_LOG_ENTRIES) next.takeLast(MAX_LOG_ENTRIES) else next
       current.copy(logs = trimmed)
     }
@@ -61,13 +68,13 @@ object OpenCodeEngineManager {
   }
 
   /**
-   * Starts the local `opencode serve` daemon on 127.0.0.1:[port].
-   * Must be called from a background thread (typically [OpenCodeForegroundService]).
+   * Starts `libbridge.so serve` on `127.0.0.1:1244` with a random per-boot Bearer token,
+   * waits for the bridge health check, and starts native Bionic `opencode serve` via the bridge.
    */
-  fun startEngineBlocking(context: Context, port: Int = BuildConfig.OPENCODE_PORT): Boolean {
+  fun startEngineBlocking(context: Context, port: Int = BuildConfig.BRIDGE_PORT): Boolean {
     val app = context.applicationContext
     synchronized(processLock) {
-      if (engineProcess?.isAlive == true && _snapshot.value.state is EngineState.Running) {
+      if (bridgeProcess?.isAlive == true && _snapshot.value.state is EngineState.Running) {
         return true
       }
       intentionalStop = false
@@ -81,13 +88,13 @@ object OpenCodeEngineManager {
           diagnostics = diag,
           activeWorkspacePath = activeWs,
           remoteServerUrl = cfg.remoteServerUrl,
-          state = EngineState.Starting("Checking native ARM64 binaries..."),
+          state = EngineState.Starting("Checking Go bridge & Bionic OpenCode runtime…"),
       )
     }
 
     if (!diag.isArm64Device) {
       val msg =
-          "Unsupported CPU ABI (${diag.deviceAbis.joinToString()}). Native OpenCode engine requires arm64-v8a."
+          "Unsupported CPU ABI (${diag.deviceAbis.joinToString()}). Native OpenCode requires arm64-v8a."
       appendLog(LogLevel.ERROR, msg)
       _snapshot.update {
         it.copy(
@@ -101,69 +108,62 @@ object OpenCodeEngineManager {
       return false
     }
 
-    if (diag.missingRequiredBinaries.isNotEmpty()) {
-      val missing = diag.missingRequiredBinaries.joinToString(", ")
+    val bridgeBin = RuntimeEnvironment.bridgeBinary(app)
+    if (!bridgeBin.isFile) {
       val msg =
-          "Bundled native binaries not found in APK ($missing). Build via GitHub Actions to bundle the ~260 MB ARM64 OpenCode runtime."
+          "Go bridge binary (libbridge.so) is not bundled in this build. Install the ARM64 APK from GitHub Releases."
       appendLog(LogLevel.WARN, msg)
       _snapshot.update {
-        it.copy(
-            state =
-                EngineState.Error(
-                    message = "Native runtime binaries not bundled in this build",
-                    details = msg,
-                )
-        )
+        it.copy(state = EngineState.Error("Go bridge not bundled in this build", msg))
+      }
+      return false
+    }
+
+    if (!diag.isBootstrapInstalled || !diag.isOpenCodeInstalled) {
+      val msg =
+          "Linux bootstrap or native Bionic OpenCode is not installed yet. Open 'Set up OpencodeX' and tap 'Set up & download all'."
+      appendLog(LogLevel.WARN, msg)
+      _snapshot.update {
+        it.copy(state = EngineState.Error("First-time setup required", msg))
       }
       return false
     }
 
     return try {
-      _snapshot.update { it.copy(state = EngineState.Starting("Starting loopback DNS proxy...")) }
-      val proxyPort = LocalNetworkProxy.start()
-      appendLog(LogLevel.INFO, "Loopback DNS proxy ready on 127.0.0.1:$proxyPort")
-
-      _snapshot.update { it.copy(state = EngineState.Starting("Preparing Linux userspace & CA certs...")) }
-      val env = RuntimeEnvironment.prepareEnvironment(app, proxyPort, cfg)
-      val nd = RuntimeEnvironment.nativeLibDir(app)
-      val musl = File(nd, RuntimeEnvironment.BIN_LD_MUSL)
-      val opencodeBin = File(nd, RuntimeEnvironment.BIN_OPENCODE)
-      val muslLibPath = env["OPENCODEX_MUSL_LIB_PATH"] ?: nd.absolutePath
+      val env = RuntimeEnvironment.prepareEnvironment(app, proxyPort = 0, config = cfg)
+      val prefixDir = RuntimeEnvironment.prefixDir(app)
+      val homeDir = RuntimeEnvironment.homeDir(app)
       val workDir = File(activeWs).apply { mkdirs() }
+      val token = generateRandomTokenHex(24)
+      currentAuthToken = token
 
       val command =
           listOf(
-              musl.absolutePath,
-              "--library-path",
-              muslLibPath,
-              opencodeBin.absolutePath,
+              bridgeBin.absolutePath,
               "serve",
-              "--hostname",
-              "127.0.0.1",
-              "--port",
-              port.toString(),
-              "--print-logs",
-              "--log-level",
-              "INFO",
+              "--port=$port",
+              "--token=$token",
+              "--prefix=${prefixDir.absolutePath}",
+              "--home=${homeDir.absolutePath}",
+              "--workspace=${workDir.absolutePath}",
+              "--autostart=true",
           )
 
-      appendLog(LogLevel.INFO, "Launching OpenCode v${diag.bundledOpenCodeVersion} on 127.0.0.1:$port")
-      _snapshot.update { it.copy(state = EngineState.Starting("Booting opencode serve on port $port...")) }
+      appendLog(LogLevel.INFO, "Launching Go bridge (libbridge.so) on 127.0.0.1:$port")
+      _snapshot.update { it.copy(state = EngineState.Starting("Starting Go bridge on 127.0.0.1:$port…")) }
 
-      val pb =
-          ProcessBuilder(command)
-              .directory(workDir)
-              .redirectErrorStream(true)
+      val pb = ProcessBuilder(command).directory(workDir).redirectErrorStream(true)
       pb.environment().clear()
       pb.environment().putAll(env)
+      pb.environment()["BRIDGE_AUTH_TOKEN"] = token
 
       val proc = pb.start()
-      synchronized(processLock) { engineProcess = proc }
+      synchronized(processLock) { bridgeProcess = proc }
 
       Thread(
               {
                 try {
-                  BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                  BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { reader ->
                     var line: String?
                     while (reader.readLine().also { line = it } != null) {
                       val text = line ?: continue
@@ -181,14 +181,14 @@ object OpenCodeEngineManager {
                 } finally {
                   val exit = runCatching { proc.waitFor() }.getOrDefault(-1)
                   if (!intentionalStop) {
-                    appendLog(LogLevel.WARN, "OpenCode process exited unexpectedly (code=$exit)")
+                    appendLog(LogLevel.WARN, "Go bridge exited unexpectedly (code=$exit)")
                     _snapshot.update { current ->
                       if (current.state is EngineState.Running) {
                         current.copy(
                             state =
                                 EngineState.Error(
-                                    message = "Engine stopped unexpectedly (exit $exit)",
-                                    details = "Check the live logs in the Engine tab and tap Restart.",
+                                    message = "Local bridge stopped unexpectedly (exit $exit)",
+                                    details = "Check live logs in Settings and tap Restart.",
                                 )
                         )
                       } else {
@@ -198,52 +198,60 @@ object OpenCodeEngineManager {
                   }
                 }
               },
-              "opencodex-engine-stdout",
+              "opencodex-bridge-stdout",
           )
           .apply {
             isDaemon = true
             start()
           }
 
-      val healthy = waitForServerReady(port, proc, HEALTH_TIMEOUT_MS)
-      if (!healthy) {
+      if (!waitForBridgeHealth(port, proc, BRIDGE_BOOT_TIMEOUT_MS)) {
         val alive = proc.isAlive
         stopEngine()
         val detail =
-            if (alive) {
-              "Server did not respond on http://127.0.0.1:$port within ${HEALTH_TIMEOUT_MS / 1000}s."
-            } else {
-              "Process terminated before becoming healthy (exit=${runCatching { proc.exitValue() }.getOrDefault(-1)})."
-            }
+            if (alive) "Go bridge did not answer /api/bridge/health within ${BRIDGE_BOOT_TIMEOUT_MS / 1000}s."
+            else "Go bridge terminated early (exit=${runCatching { proc.exitValue() }.getOrDefault(-1)})."
         appendLog(LogLevel.ERROR, detail)
-        _snapshot.update {
-          it.copy(state = EngineState.Error("OpenCode engine failed to boot", detail))
-        }
+        _snapshot.update { it.copy(state = EngineState.Error("Go bridge failed to start", detail)) }
         return false
       }
 
-      val url = "http://127.0.0.1:$port"
-      appendLog(LogLevel.INFO, "OpenCode server healthy and listening at $url")
+      appendLog(LogLevel.INFO, "Go bridge live on 127.0.0.1:$port — starting native Bionic OpenCode…")
+      _snapshot.update { it.copy(state = EngineState.Starting("Starting native Bionic OpenCode via bridge…")) }
+
+      val ocPort = waitForOpenCodeViaBridge(port, token, proc, OPENCODE_BOOT_TIMEOUT_MS)
+      if (ocPort <= 0) {
+        val alive = proc.isAlive
+        stopEngine()
+        val detail =
+            if (alive) "Native Bionic OpenCode did not become ready within ${OPENCODE_BOOT_TIMEOUT_MS / 1000}s."
+            else "Bridge exited while booting OpenCode."
+        appendLog(LogLevel.ERROR, detail)
+        _snapshot.update { it.copy(state = EngineState.Error("OpenCode failed to boot", detail)) }
+        return false
+      }
+
+      val bridgeUrl = "http://127.0.0.1:$port"
+      appendLog(LogLevel.INFO, "Bridge ($bridgeUrl) + OpenCode (:$ocPort) ready")
       _snapshot.update {
         it.copy(
             state =
                 EngineState.Running(
-                    url = url,
+                    url = bridgeUrl,
                     port = port,
-                    proxyPort = proxyPort,
+                    proxyPort = ocPort,
                     startedAtMs = System.currentTimeMillis(),
+                    authToken = token,
                 )
         )
       }
       true
     } catch (e: Exception) {
-      Log.e(TAG, "Failed to start OpenCode engine", e)
+      Log.e(TAG, "Failed to start Go bridge", e)
       stopEngine()
       val msg = e.message ?: e.javaClass.simpleName
       appendLog(LogLevel.ERROR, "Start error: $msg")
-      _snapshot.update {
-        it.copy(state = EngineState.Error("Failed to start engine", msg))
-      }
+      _snapshot.update { it.copy(state = EngineState.Error("Failed to start engine", msg)) }
       false
     }
   }
@@ -252,8 +260,9 @@ object OpenCodeEngineManager {
     val proc: Process?
     synchronized(processLock) {
       intentionalStop = true
-      proc = engineProcess
-      engineProcess = null
+      proc = bridgeProcess
+      bridgeProcess = null
+      currentAuthToken = ""
     }
     if (proc != null) {
       try {
@@ -264,17 +273,15 @@ object OpenCodeEngineManager {
       } catch (_: Exception) {
       }
     }
-    LocalNetworkProxy.stop()
-    appendLog(LogLevel.INFO, "OpenCode engine stopped.")
+    appendLog(LogLevel.INFO, "Local Go bridge & OpenCode stopped.")
     _snapshot.update { it.copy(state = EngineState.Stopped) }
   }
 
-  fun isEngineAlive(): Boolean = synchronized(processLock) { engineProcess?.isAlive == true }
+  fun isEngineAlive(): Boolean = synchronized(processLock) { bridgeProcess?.isAlive == true }
 
   /**
-   * Executes a real shell command on-device inside the workspace directory using
-   * the bundled BusyBox shell (`libbusybox.so`) or Android `/system/bin/sh`.
-   * Automatically defines `git` and `opencode` shell wrappers invoking `libld_musl.so`.
+   * Executes a real shell command inside the relocated Termux `$PREFIX/bin/bash`
+   * (where `pkg`, `apt`, `dpkg`, `git`, and `opencode` run natively).
    */
   suspend fun runShellCommand(
       context: Context,
@@ -285,48 +292,22 @@ object OpenCodeEngineManager {
         val startMs = System.currentTimeMillis()
         val app = context.applicationContext
         val cfg = RuntimeConfigStore(app).load()
-        val proxyPort = LocalNetworkProxy.port()
-        val env = RuntimeEnvironment.prepareEnvironment(app, proxyPort, cfg)
-        val nd = RuntimeEnvironment.nativeLibDir(app)
-        val musl = File(nd, RuntimeEnvironment.BIN_LD_MUSL)
-        val gitBin = File(nd, RuntimeEnvironment.BIN_GIT)
-        val ocBin = File(nd, RuntimeEnvironment.BIN_OPENCODE)
-        val busybox = File(nd, RuntimeEnvironment.BIN_BUSYBOX)
-        val muslLibPath = env["OPENCODEX_MUSL_LIB_PATH"] ?: nd.absolutePath
-
+        val env = RuntimeEnvironment.prepareEnvironment(app, proxyPort = 0, config = cfg)
+        val usr = RuntimeEnvironment.prefixDir(app)
         val dir = File(workingDirPath).takeIf { it.isDirectory } ?: RuntimeEnvironment.defaultWorkspaceDir(app)
-
-        val preamble = buildString {
-          if (musl.isFile && gitBin.isFile) {
-            append(
-                "git() { '${musl.absolutePath}' --library-path '$muslLibPath' '${gitBin.absolutePath}' \"\$@\"; }; "
-            )
-          }
-          if (musl.isFile && ocBin.isFile) {
-            append(
-                "opencode() { '${musl.absolutePath}' --library-path '$muslLibPath' '${ocBin.absolutePath}' \"\$@\"; }; "
-            )
-          }
-        }
-
+        val bash = File(usr, "bin/bash").takeIf { it.isFile }
+            ?: File(usr, "bin/sh").takeIf { it.isFile }
         val shellCmd =
-            if (busybox.isFile) {
-              listOf(busybox.absolutePath, "sh", "-c", preamble + rawCommand)
-            } else {
-              listOf("/system/bin/sh", "-c", preamble + rawCommand)
-            }
+            if (bash != null) listOf(bash.absolutePath, "-c", rawCommand)
+            else listOf("/system/bin/sh", "-c", rawCommand)
 
         try {
-          val pb =
-              ProcessBuilder(shellCmd)
-                  .directory(dir)
-                  .redirectErrorStream(true)
+          val pb = ProcessBuilder(shellCmd).directory(dir).redirectErrorStream(true)
           pb.environment().clear()
           pb.environment().putAll(env)
-
           val proc = pb.start()
           val out = StringBuilder()
-          BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+          BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { reader ->
             var line: String?
             while (reader.readLine().also { line = it } != null && out.length < 128_000) {
               out.append(line).append('\n')
@@ -334,9 +315,8 @@ object OpenCodeEngineManager {
           }
           val finished = proc.waitFor(30, TimeUnit.SECONDS)
           val exitCode =
-              if (finished) {
-                proc.exitValue()
-              } else {
+              if (finished) proc.exitValue()
+              else {
                 proc.destroyForcibly()
                 out.append("\n[Timed out after 30s]")
                 124
@@ -361,17 +341,14 @@ object OpenCodeEngineManager {
         }
       }
 
-  private fun waitForServerReady(port: Int, proc: Process, timeoutMs: Long): Boolean {
+  private fun waitForBridgeHealth(port: Int, proc: Process, timeoutMs: Long): Boolean {
     val deadline = System.currentTimeMillis() + timeoutMs
     while (System.currentTimeMillis() < deadline) {
       if (intentionalStop || !proc.isAlive) return false
-      if (probeEndpoint("http://127.0.0.1:$port/api/info") ||
-          probeEndpoint("http://127.0.0.1:$port/global/health") ||
-          probeEndpoint("http://127.0.0.1:$port/")) {
-        return true
-      }
+      val health = getJson("http://127.0.0.1:$port/api/bridge/health", token = null)
+      if (health?.optBoolean("ok", false) == true) return true
       try {
-        Thread.sleep(350)
+        Thread.sleep(250)
       } catch (_: InterruptedException) {
         Thread.currentThread().interrupt()
         return false
@@ -380,22 +357,75 @@ object OpenCodeEngineManager {
     return false
   }
 
-  private fun probeEndpoint(urlStr: String): Boolean {
+  private fun waitForOpenCodeViaBridge(port: Int, token: String, proc: Process, timeoutMs: Long): Int {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    var triggerAttempted = false
+    while (System.currentTimeMillis() < deadline) {
+      if (intentionalStop || !proc.isAlive) return 0
+      val health = getJson("http://127.0.0.1:$port/api/bridge/health", token = null)
+      val oc = health?.optJSONObject("opencode")
+      if (oc?.optBoolean("running", false) == true && oc.optInt("port", 0) > 0) {
+        return oc.optInt("port", BuildConfig.OPENCODE_PORT)
+      }
+      if (!triggerAttempted) {
+        triggerAttempted = true
+        postEmpty("http://127.0.0.1:$port/api/bridge/opencode/start", token)
+      }
+      try {
+        Thread.sleep(450)
+      } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        return 0
+      }
+    }
+    return 0
+  }
+
+  private fun getJson(urlStr: String, token: String?): JSONObject? {
     var conn: HttpURLConnection? = null
     return try {
       conn =
           (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 800
-            readTimeout = 1_200
-            useCaches = false
             requestMethod = "GET"
+            connectTimeout = 1_000
+            readTimeout = 2_000
+            useCaches = false
+            if (!token.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $token")
           }
-      val code = conn.responseCode
-      code in 200..499
+      if (conn.responseCode !in 200..299) return null
+      val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+      JSONObject(body)
+    } catch (_: Exception) {
+      null
+    } finally {
+      conn?.disconnect()
+    }
+  }
+
+  private fun postEmpty(urlStr: String, token: String): Boolean {
+    var conn: HttpURLConnection? = null
+    return try {
+      conn =
+          (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 2_000
+            readTimeout = 45_000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+          }
+      conn.outputStream.use { it.write("{}".toByteArray(StandardCharsets.UTF_8)) }
+      conn.responseCode in 200..299
     } catch (_: Exception) {
       false
     } finally {
       conn?.disconnect()
     }
+  }
+
+  private fun generateRandomTokenHex(numBytes: Int): String {
+    val bytes = ByteArray(numBytes)
+    SecureRandom().nextBytes(bytes)
+    return bytes.joinToString("") { "%02x".format(it) }
   }
 }

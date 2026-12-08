@@ -8,8 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned
-- Automatic background update notifications for new GitHub Release APKs.
-- Multi-file workspace browser inside the side drawer.
+- Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
+- Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
+
+## [3.0.0] - 2026-12-08
+
+### Breaking Changes
+- **Exact 10-Character Package ID (`dev.ocodex`):** Changed `applicationId` from `com.aistudio.opencodex.tm84kq` to `dev.ocodex` (10 ASCII bytes, matching `com.termux`) so byte-patching preserves ELF binary offsets cleanly. Existing v2.x users should uninstall v2.x before installing v3.0.0.
+- **`targetSdk = 28` (`minSdk = 26`, `compileSdk = 36`):** Allows direct `execve()` of native ARM64 Bionic binaries inside `/data/data/dev.ocodex/files/usr/` on Android 10–16 without PRoot, root, or a separate Termux app (distributed via GitHub Releases / F-Droid).
+
+### Added
+- **AntiGem-Style Pure-Go Bridge (`opencodex_bridge/` → `jniLibs/arm64-v8a/libbridge.so`):**
+  - Compiled statically with `GOOS=android GOARCH=arm64 CGO_ENABLED=0` (~8 MB, zero external Go dependencies), shrinking the APK from ~159 MB to ~15 MB!
+  - Runs on `127.0.0.1:1244` with a random per-boot Bearer token, custom Android pure-Go DNS resolver (`pkg/androiddns`), automatic `SSL_CERT_FILE` wiring (`pkg/androidcerts`), OpenCode child process supervision + zero-buffering SSE reverse proxy (`/api/opencode/x/...` → `/api/...`), and workspace/git/exec endpoints.
+  - Built-in parallel `.deb` relocator (`libbridge.so relocate-debs`) and fast directory patcher (`libbridge.so patch-prefix`) that rewrites `com.termux` → `dev.ocodex` across paths, ELF binaries, symlinks, maintainer scripts, and `md5sums`.
+- **Real First-Install Termux Bootstrap & Native Bionic OpenCode Setup (`TermuxBootstrapManager` + `RuntimeSetupManager`):**
+  - Downloads `bootstrap-aarch64.zip` (~31.6 MB) from `termux/termux-packages` Releases, patches `com.termux` → `dev.ocodex` byte-for-byte in memory during extraction, sets `0755` permissions, and builds all symlinks from `SYMLINKS.txt`.
+  - Installs `$PREFIX/bin/patch-prefix`, `$PREFIX/libexec/ocodex/relocate-debs`, `$PREFIX/etc/apt/apt.conf.d/99-ocodex-relocate`, and the `$PREFIX/bin/dpkg` wrapper (`dpkg.real`) so future `pkg install` / `apt install` commands auto-patch automatically.
+  - Downloads & SHA-256 verifies native Android Bionic **OpenCode v2.4.6** (`opencode_2.4.6_aarch64.deb`, ~67.9 MB from `bd-loser/opencode-bionic`), relocates it for `dev.ocodex`, installs it into `$PREFIX`, and starts the Go bridge + OpenCode automatically.
+- **Automated Go & Robolectric Tests:** Added Go unit tests (`opencodex_bridge/pkg/relocate/relocate_test.go`) and Android Robolectric tests for 10-byte patching, bootstrap extraction, symlinks, and APT/dpkg hook generation.
 
 ## [2.1.0] - 2026-12-08
 

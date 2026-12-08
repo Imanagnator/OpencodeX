@@ -118,8 +118,18 @@ data class ChatUiState(
       if (remote.isNotBlank()) return remote.trimEnd('/')
       return when (val st = engine.state) {
         is EngineState.Running -> st.url
-        else -> "http://127.0.0.1:${BuildConfig.OPENCODE_PORT}"
+        else -> "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}"
       }
+    }
+
+  val isUsingLocalBridge: Boolean
+    get() = providerConfig.remoteServerUrl.trim().isBlank()
+
+  val activeBridgeToken: String?
+    get() {
+      if (!isUsingLocalBridge) return null
+      val fromState = (engine.state as? EngineState.Running)?.authToken.orEmpty()
+      return fromState.ifBlank { OpenCodeEngineManager.currentBridgeToken() }.ifBlank { null }
     }
 
   val showFirstRunSetupBanner: Boolean
@@ -133,8 +143,18 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private val _uiState = MutableStateFlow(ChatUiState())
   val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
-  private val apiClient = OpenCodeApiClient { _uiState.value.activeEndpointUrl }
-  private val sseClient = OpenCodeSseClient { _uiState.value.activeEndpointUrl }
+  private val apiClient =
+      OpenCodeApiClient(
+          baseUrlProvider = { _uiState.value.activeEndpointUrl },
+          authTokenProvider = { _uiState.value.activeBridgeToken },
+          useBridgePrefixProvider = { _uiState.value.isUsingLocalBridge },
+      )
+  private val sseClient =
+      OpenCodeSseClient(
+          baseUrlProvider = { _uiState.value.activeEndpointUrl },
+          authTokenProvider = { _uiState.value.activeBridgeToken },
+          useBridgePrefixProvider = { _uiState.value.isUsingLocalBridge },
+      )
 
   private var sseJob: Job? = null
   private var toastClearJob: Job? = null

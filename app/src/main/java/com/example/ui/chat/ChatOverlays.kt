@@ -534,13 +534,13 @@ fun FirstRunSetupSheet(
               verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             Text(
-                text = "Full ARM64 APK required for on-device execution",
+                text = "ARM64 GitHub Release APK required for local Go Bridge",
                 style = MaterialTheme.typography.titleSmall,
                 color = palette.amber,
             )
             Text(
                 text =
-                    "Android blocks executing binaries downloaded into app data at runtime. Install the full GitHub Actions ARM64 APK (~159 MB) which bundles OpenCode v2.4.6 safely inside the APK, or connect to a remote OpenCode server in Settings.",
+                    "This preview build does not contain the compiled ARM64 Go bridge (libbridge.so). Install the lean ARM64 APK (~15 MB) from GitHub Releases — on first launch it downloads & patches Termux Linux (~32 MB) and native Bionic OpenCode v2.4.6 (~68 MB) automatically.",
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textDim,
             )
@@ -984,16 +984,16 @@ fun SettingsSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           Text(
-              text = "Local OpenCode Engine",
+              text = "Local Go Bridge & OpenCode Engine",
               style = MaterialTheme.typography.titleSmall,
               color = palette.text,
           )
           val statusDesc =
               when (val st = state.engine.state) {
-                is EngineState.Running -> "Running on 127.0.0.1:${st.port} (DNS proxy :${st.proxyPort})"
+                is EngineState.Running -> "Bridge 127.0.0.1:${st.port} -> Bionic OpenCode :${st.proxyPort}"
                 is EngineState.Starting -> st.stage
                 is EngineState.Error -> "${st.message} — ${st.details}"
-                EngineState.Stopped -> "Local engine is stopped."
+                EngineState.Stopped -> "Local bridge & OpenCode are stopped."
               }
           Text(
               text = statusDesc,

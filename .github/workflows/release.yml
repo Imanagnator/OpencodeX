@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g., v2.0.0). Leave blank to use version.properties."
+        description: "Release tag name (e.g., v3.0.0). Leave blank to use version.properties."
         required: false
         type: string
 
@@ -15,13 +15,12 @@ permissions:
   contents: write
 
 env:
+  GO_VERSION: "1.23"
   OPENCODE_VERSION: "2.4.6"
-  RIPGREP_VERSION: "16.0.0"
-  ALPINE_BRANCH: "v3.21"
 
 jobs:
   release:
-    name: Build & Publish Bundled ARM64 APKs
+    name: Build & Publish ARM64 Go Bridge APKs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -59,16 +58,15 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "release_ready=${RELEASE_READY}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache native ARM64 runtime downloads
-        uses: actions/cache@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
-          path: .runtime-cache
-          key: opencodex-arm64-runtime-${{ env.OPENCODE_VERSION }}-${{ env.RIPGREP_VERSION }}-${{ env.ALPINE_BRANCH }}
+          go-version: ${{ env.GO_VERSION }}
 
-      - name: Fetch and verify native ARM64 OpenCode engine & tools
+      - name: Test & cross-compile Android ARM64 Go Bridge (libbridge.so)
         run: |
-          chmod +x scripts/fetch_opencode_runtime.sh
-          ./scripts/fetch_opencode_runtime.sh
+          chmod +x scripts/build_bridge.sh
+          ./scripts/build_bridge.sh
           ls -lh app/src/main/jniLibs/arm64-v8a/
 
       - name: Set up JDK 21
@@ -99,7 +97,7 @@ jobs:
             keytool -list -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload > /dev/null
           fi
 
-      - name: Run unit tests and build Bundled ARM64 APK(s)
+      - name: Run unit tests and build ARM64 APK(s)
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -143,12 +141,14 @@ jobs:
           name: OpencodeX ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           body: |
-            ### OpencodeX ${{ steps.meta.outputs.tag }} — Pure Native Android OpenCode AI
+            ### OpencodeX ${{ steps.meta.outputs.tag }} — Native Android Bionic OpenCode + Go Bridge (`dev.ocodex`)
 
-            Bundled with official **OpenCode v${{ env.OPENCODE_VERSION }}** (`linux-arm64-musl`), `ld-musl`, `git`, `ripgrep`, `busybox`, and CA roots inside one standalone ARM64 APK (no PC, no Termux, no PRoot, no root, no WebView).
-
-            - **Signed Debug APK (`OpencodeX-${{ steps.meta.outputs.tag }}-arm64-debug.apk`)**: Signed with the repository's deterministic debug key so future updates install cleanly over older versions.
-            - **Signed Release APK**: ${{ steps.meta.outputs.release_ready == 'true' && 'Included and signed with your persistent upload keystore.' || 'Not attached yet because persistent release keystore secrets (`RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) have not been configured in Repository Settings → Secrets. Follow `docs/KEYSTORE_SETUP.md` to enable Release APKs.' }}
+            - **Lean Standalone ARM64 APK (~15 MB)** bundling our pure-Go bridge (`libbridge.so` on `127.0.0.1:1244`) with Android DNS & TLS fixes and built-in `.deb` relocator (`relocate-debs` / `patch-prefix`).
+            - **Exact 10-Char Package ID (`dev.ocodex`) + `targetSdk = 28`**: Enables native `execve()` inside `/data/data/dev.ocodex/files/usr/` with zero PRoot, zero root, and no separate Termux installation.
+            - **Real First-Launch Setup & Download**: Downloads & 10-byte-patches official Termux `bootstrap-aarch64.zip` (~32 MB), installs APT/dpkg auto-relocation hooks (`99-ocodex-relocate` + `dpkg` wrapper), downloads SHA-256 verified native Android Bionic **OpenCode v${{ env.OPENCODE_VERSION }}** (~68 MB from `bd-loser/opencode-bionic`), and boots the Go Bridge + OpenCode server automatically.
+            - **Note for existing v2.x users**: Because the package ID changed to `dev.ocodex` (10 bytes), uninstall v2.x first before installing `${{ steps.meta.outputs.tag }}`.
+            - **Signed Debug APK (`OpencodeX-${{ steps.meta.outputs.tag }}-arm64-debug.apk`)**: Signed with the repository's deterministic debug key.
+            - **Signed Release APK**: ${{ steps.meta.outputs.release_ready == 'true' && 'Included and signed with your persistent upload keystore.' || 'Not attached yet because persistent release keystore secrets (`RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) have not been configured in Repository Settings → Secrets.' }}
           files: |
             dist/release-bundle/*.apk
             dist/release-bundle/checksums-sha256.txt

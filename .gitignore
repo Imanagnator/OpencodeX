@@ -33,6 +33,8 @@ app/src/main/jniLibs/arm64-v8a/
 app/src/main/assets/runtime/cacert.pem
 app/src/main/assets/runtime/runtime-manifest.json
 app/src/main/assets/runtime/soname-map.json
+app/src/main/assets/runtime/bridge-manifest.json
+.build-outputs/
 .aistudio/
 
 

@@ -25,14 +25,18 @@ android {
   val appVersionCode = versionProps.getProperty("VERSION_CODE", "1").trim().toIntOrNull() ?: 1
 
   defaultConfig {
-    applicationId = "com.aistudio.opencodex.tm84kq"
-    minSdk = 24
-    targetSdk = 36
+    // MUST be exactly 10 ASCII bytes (same length as "com.termux") so byte-patching preserves ELF offsets
+    applicationId = "dev.ocodex"
+    minSdk = 26
+    // Allows native execve() inside /data/data/dev.ocodex/files/usr/ on Android 10-16 (GitHub/F-Droid distribution)
+    targetSdk = 28
     versionCode = appVersionCode
     versionName = "$appVersionMajor.$appVersionMinor.$appVersionPatch"
 
+    buildConfigField("int", "BRIDGE_PORT", "1244")
     buildConfigField("int", "OPENCODE_PORT", "4096")
     buildConfigField("String", "OPENCODE_BUNDLED_VERSION", "\"2.4.6\"")
+    buildConfigField("String", "TERMUX_TARGET_PKG", "\"dev.ocodex\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

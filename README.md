@@ -4,24 +4,17 @@
 [![Release Build](https://github.com/Imanagnator/OpencodeX/actions/workflows/release.yml/badge.svg)](https://github.com/Imanagnator/OpencodeX/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**OpencodeX** is an independent, unofficial Pure Native Android app that bundles the real **OpenCode v2.4.6** ARM64 AI coding agent directly inside a single APK — **no PC, no Termux, no PRoot, no root, and no WebView required**. Built with Kotlin, Jetpack Compose, and Material Design 3, maintained by **Tamal Mitra**.
+**OpencodeX** (`dev.ocodex`) is an independent, unofficial Pure Native Android app that runs **native Android Bionic OpenCode v2.4.6** behind a local **Go Bridge (`libbridge.so` on `127.0.0.1:1244`)** inside a relocated Termux Linux userspace — **zero PC, zero Termux app, zero PRoot, zero root, and zero WebView required**. Built with Kotlin, Jetpack Compose, Go, and Material Design 3, maintained by **Tamal Mitra**.
 
 ---
 
 ## Key Highlights
 
-- **Pure Native OpenCode AI Client (`com.example.opencode.*`)**: Talks directly to the bundled local **OpenCode v2.4.6** HTTP + SSE server (`127.0.0.1:4096`) for sessions, live streaming replies, Build/Plan agents, inline tool runs, file diffs, and permission approvals.
+- **AntiGem-Style Path B Go Bridge (`opencodex_bridge/` → `jniLibs/arm64-v8a/libbridge.so`)**: Static pure-Go ARM64 binary (`GOOS=android GOARCH=arm64 CGO_ENABLED=0`, ~8 MB) extracted automatically by Android, running on `127.0.0.1:1244` with a random per-boot Bearer token, custom Android DNS/TLS support, zero-buffering SSE reverse proxy (`/api/opencode/x/...`), workspace/git/shell APIs, and a built-in `.deb` relocator (`relocate-debs` / `patch-prefix`).
+- **Exact 10-Byte Package Relocation (`dev.ocodex`) + `targetSdk = 28`**: Swaps `com.termux` → `dev.ocodex` byte-for-byte without shifting ELF binary offsets, allowing native `execve()` inside `/data/data/dev.ocodex/files/usr/` on Android 10–16 (distributed via GitHub Releases / F-Droid).
+- **Real First-Install Setup & Download (`TermuxBootstrapManager` + `RuntimeSetupManager`)**: Lean ~15 MB APK! On first launch, downloads & patches Termux `bootstrap-aarch64.zip` (~32 MB), installs APT/dpkg auto-patching hooks (`99-ocodex-relocate` + `dpkg` wrapper), downloads & SHA-256 verifies native Android Bionic **OpenCode v2.4.6** (`bd-loser/opencode-bionic`, ~68 MB), and boots the Go Bridge + OpenCode automatically.
 - **OpenCode Login-Free System Preserved**: Highlights OpenCode's built-in **Free models (no login or API key needed)** right at the top of the model picker, with optional provider API keys via `/api/credential`.
 - **Modern Dark & Light Chat UI (`com.example.ui.chat.*`)**: Built with `Plus Jakarta Sans` + `JetBrains Mono`, frosted app bar with glowing `>_` badge and interactive model/mode pill, slide-in Conversations & Workspace drawer (with search & Markdown export), 2×2 starter cards, syntax-highlighted code blocks with Copy, Play-compliant `OpenDocument` file attach, and Dark/Light/System theme toggle.
-- **Guided First-Install Setup & Download (`RuntimeSetupManager`)**: First launch runs a real setup & download flow with live progress (Mozilla CA certificates from `curl.se`, live OpenCode `models.dev` catalog, private workspace provisioning, and local server startup) and remembers completion so subsequent launches boot automatically.
-- **Real Bundled ARM64 OpenCode Engine**: GitHub Actions automatically fetches, SHA-256 verifies, and packs native `arm64-v8a` binaries into every APK (`scripts/fetch_opencode_runtime.sh`):
-  - `libopencode_bin.so` — Official `anomalyco/opencode` (`v2.4.6` `linux-arm64-musl`)
-  - `libld_musl.so`, `libstdcxx.so`, `libgcc_s.so` — Alpine `v3.21` `aarch64` musl dynamic loader & C++ runtime
-  - `librg.so` — `ripgrep` `16.0.0` static ARM64 code search
-  - `libbusybox.so` — `busybox-static` ARM64 POSIX shell & Unix coreutils
-  - `libgit_bin.so` + musl shared libs — Native ARM64 `git` CLI
-  - `assets/runtime/cacert.pem` — Trusted TLS CA root certificates
-- **Zero-PRoot Android Execution**: Uses `useLegacyPackaging = true` + `extractNativeLibs = true` + SELinux W^X-safe library symlinks and a built-in loopback HTTP `CONNECT` DNS proxy (`LocalNetworkProxy`) so musl binaries resolve DNS cleanly through Android `netd`.
 - **Deterministic Signing (No Random Keys)**:
   - **Debug APKs** always sign with the consistent project debug keystore (`debug.keystore.base64`).
   - **Release APKs** always sign with your single persistent upload keystore (`upload` alias) stored securely in GitHub Actions Secrets — never generated randomly.
@@ -34,19 +27,18 @@
 ```text
 OpencodeX/
 ├── .github/
-│   ├── ISSUE_TEMPLATE/         # Bug report & feature request templates
-│   ├── PULL_REQUEST_TEMPLATE.md
 │   └── workflows/
-│       ├── android-ci.yml      # Tests + Bundled ARM64 Debug & Release APK builds
+│       ├── android-ci.yml      # Go bridge tests + Android unit tests + ARM64 APK builds
 │       └── release.yml         # Automated GitHub Release publishing on v* tags
+├── opencodex_bridge/           # Pure-Go Android ARM64 bridge (:1244) + relocate-debs/patch-prefix
 ├── scripts/
-│   └── fetch_opencode_runtime.sh # SHA-256 verified ARM64 native engine bundler
+│   └── build_bridge.sh         # Tests & cross-compiles libbridge.so into jniLibs/arm64-v8a/
 ├── app/
 │   ├── src/main/java/com/example/
-│   │   ├── engine/             # LocalNetworkProxy, RuntimeEnvironment, RuntimeSetupManager, EngineManager
-│   │   ├── opencode/           # Native OpenCode v2.4.6 REST API client, SSE event stream, JSON parser
+│   │   ├── engine/             # TermuxBootstrapManager, RuntimeEnvironment, RuntimeSetupManager, EngineManager
+│   │   ├── opencode/           # Native OpenCode v2.4.6 REST API + SSE client (Bearer-authenticated via bridge)
 │   │   └── ui/                 # Midnight/Light OpenCode chat UI, ViewModel, drawer & setup/settings sheets
-│   └── build.gradle.kts        # App module Gradle config (reads version.properties, preserves Bun binary)
+│   └── build.gradle.kts        # dev.ocodex (10 chars), targetSdk = 28, compileSdk = 36
 ├── docs/
 │   ├── KEYSTORE_SETUP.md       # First-time persistent release keystore setup guide
 │   └── VERSIONING.md           # Semantic versioning & release workflow guide
