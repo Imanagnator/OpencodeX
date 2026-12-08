@@ -1,0 +1,85 @@
+{
+  "project": "OpencodeX",
+  "owner": "Tamal Mitra",
+  "repository": "https://github.com/Imanagnator/OpencodeX",
+  "current_version": "1.0.0",
+  "version_code": 1,
+  "last_updated": "2026-12-08",
+  "invariants": [
+    "NEVER generate random signing keys for Debug or Release builds",
+    "NEVER modify signingConfigs in app/build.gradle.kts or debug.keystore.base64",
+    "NEVER change applicationId (com.aistudio.opencodex.tm84kq) or namespace (com.example)",
+    "NEVER commit secrets, PATs, .env, or keystore binaries (.jks/.keystore)",
+    "ALWAYS wait 20-30 seconds between consecutive git pushes",
+    "NEVER remove or downgrade any active feature in this ledger"
+  ],
+  "infrastructure": [
+    {
+      "id": "INFRA-001",
+      "name": "Android App Identity & Semantic Versioning",
+      "status": "active",
+      "since": "1.0.0",
+      "files": [
+        "version.properties",
+        "app/build.gradle.kts",
+        "settings.gradle.kts",
+        "metadata.json",
+        "app/src/main/res/values/strings.xml"
+      ],
+      "notes": "Single source of truth for versionName and versionCode via version.properties."
+    },
+    {
+      "id": "INFRA-002",
+      "name": "GitHub Actions Android CI Workflow",
+      "status": "active",
+      "since": "1.0.0",
+      "files": [".github/workflows/android-ci.yml"],
+      "notes": "Runs unit tests, deterministic Debug APK build, and persistent-key Release APK build (with compile fallback + setup guide when secrets not yet added)."
+    },
+    {
+      "id": "INFRA-003",
+      "name": "GitHub Actions Release Publishing Workflow",
+      "status": "active",
+      "since": "1.0.0",
+      "files": [".github/workflows/release.yml"],
+      "notes": "Triggered on v*.*.* tags or workflow_dispatch; strictly requires persistent keystore secrets; publishes GitHub Release with Debug APK, Release APK, and SHA-256 checksums."
+    },
+    {
+      "id": "INFRA-004",
+      "name": "Professional Repository Documentation & Templates",
+      "status": "active",
+      "since": "1.0.0",
+      "files": [
+        "README.md",
+        "LICENSE",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
+        "SECURITY.md",
+        "docs/KEYSTORE_SETUP.md",
+        "docs/VERSIONING.md",
+        ".github/ISSUE_TEMPLATE/bug_report.md",
+        ".github/ISSUE_TEMPLATE/feature_request.md",
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".gitignore",
+        ".gitattributes"
+      ],
+      "notes": "MIT License owned by Tamal Mitra; hardened .gitignore blocks keystores, PAT assets, and build outputs."
+    },
+    {
+      "id": "INFRA-005",
+      "name": "Isolated Project Memory Branch (opencodex-memory)",
+      "status": "active",
+      "since": "1.0.0",
+      "files": [
+        "PROJECT_MEMORY.md",
+        "FEATURE_LEDGER.json",
+        "ROADMAP.md",
+        "DECISIONS_LOG.md"
+      ],
+      "notes": "Orphan branch isolated from main for persistent specs, feature tracking, and roadmap continuity."
+    }
+  ],
+  "app_features": []
+}
