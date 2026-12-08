@@ -1,0 +1,1295 @@
+package dev.ocodex.ui.chat
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.ocodex.engine.AppThemeMode
+import dev.ocodex.engine.EngineSnapshot
+import dev.ocodex.engine.EngineState
+import dev.ocodex.engine.LogLevel
+import dev.ocodex.engine.ProviderConfig
+import dev.ocodex.engine.SetupSnapshot
+import dev.ocodex.engine.SetupStepItem
+import dev.ocodex.engine.SetupStepStatus
+import dev.ocodex.opencode.OpenCodeCredential
+import dev.ocodex.opencode.OpenCodeMessage
+import dev.ocodex.opencode.OpenCodeModel
+import dev.ocodex.opencode.OpenCodeSession
+import dev.ocodex.ui.ChatUiState
+import dev.ocodex.ui.theme.JetBrainsMonoFamily
+import dev.ocodex.ui.theme.LocalOpencodePalette
+import dev.ocodex.ui.theme.MonoPillStyle
+import dev.ocodex.ui.theme.PlusJakartaFamily
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Shared sheet scaffolding
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+private fun StudioSheet(
+    title: String,
+    subtitle: String? = null,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier =
+            Modifier.matchParentSize()
+                .background(Color.Black.copy(alpha = 0.62f))
+                .clickable(onClick = onDismiss),
+    )
+    Column(
+        modifier =
+            Modifier.fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                .background(palette.bg)
+                .clickable(enabled = false) { }
+                .heightIn(max = 560.dp)
+                .navigationBarsPadding(),
+    ) {
+      Box(
+          modifier =
+              Modifier.align(Alignment.CenterHorizontally)
+                  .padding(top = 10.dp)
+                  .width(40.dp)
+                  .height(4.dp)
+                  .background(palette.faint, RoundedCornerShape(4.dp)),
+      )
+      Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+              text = title,
+              style =
+                  TextStyle(
+                      fontFamily = PlusJakartaFamily,
+                      fontWeight = FontWeight.Bold,
+                      fontSize = 17.sp,
+                  ),
+              color = palette.text,
+          )
+          if (subtitle != null) {
+            Text(
+                text = subtitle,
+                style = MonoPillStyle,
+                color = palette.muted,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+          }
+        }
+        IconButtonLike(onClick = onDismiss) {
+          Icon(Icons.Outlined.Close, contentDescription = "Close", tint = palette.textDim)
+        }
+      }
+      Box(
+          modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.border),
+      )
+      content()
+    }
+  }
+}
+
+@Composable
+private fun IconButtonLike(onClick: () -> Unit, content: @Composable () -> Unit) {
+  Box(
+      modifier =
+          Modifier.size(36.dp)
+              .clip(CircleShape)
+              .background(Color.Transparent)
+              .clickable(onClick = onClick),
+      contentAlignment = Alignment.Center,
+  ) {
+    content()
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Conversations & workspace drawer
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+fun ConversationsDrawerPanel(
+    state: ChatUiState,
+    onClose: () -> Unit,
+    onSearchChange: (String) -> Unit,
+    onNewChat: () -> Unit,
+    onSelectSession: (String) -> Unit,
+    onDeleteSession: (String) -> Unit,
+    onSelectWorkspace: (String) -> Unit,
+    onCreateWorkspace: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onExportChat: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  var showCreateWorkspace by rememberSaveable { mutableStateOf(false) }
+  var deleteCandidate by remember { mutableStateOf<OpenCodeSession?>(null) }
+
+  Box(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier =
+            Modifier.fillMaxSize()
+                .widthIn(max = 360.dp)
+                .background(palette.bg)
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+    ) {
+      // Header
+      Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        TerminalBrandBadge(size = 30.dp, cornerRadius = 10.dp, fontSizeSp = 11f)
+        Text(
+            text = "OpencodeX",
+            style =
+                TextStyle(
+                    fontFamily = PlusJakartaFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                ),
+            color = palette.text,
+            modifier = Modifier.padding(start = 10.dp).weight(1f),
+        )
+        IconButtonLike(onClick = onOpenSettings) {
+          Icon(Icons.Outlined.Settings, contentDescription = "Settings", tint = palette.textDim)
+        }
+      }
+
+      // New chat button
+      Row(
+          modifier =
+              Modifier.fillMaxWidth()
+                  .padding(horizontal = 14.dp)
+                  .clip(RoundedCornerShape(12.dp))
+                  .background(
+                      Brush.horizontalGradient(
+                          listOf(palette.accentSoft, palette.accentSoft.copy(alpha = 0.4f)),
+                      ),
+                  )
+                  .border(1.dp, palette.accentSoftStrong, RoundedCornerShape(12.dp))
+                  .clickable(onClick = onNewChat)
+                  .padding(horizontal = 14.dp, vertical = 11.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(Icons.Outlined.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+        Text(
+            "New chat",
+            style = MaterialTheme.typography.labelLarge,
+            color = palette.accent,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+      }
+
+      // Search
+      Row(
+          modifier =
+              Modifier.fillMaxWidth()
+                  .padding(horizontal = 14.dp, vertical = 10.dp)
+                  .background(palette.surface2, RoundedCornerShape(10.dp))
+                  .padding(horizontal = 12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(Icons.Outlined.Search, contentDescription = null, tint = palette.muted, modifier = Modifier.size(15.dp))
+        BasicTextField(
+            value = state.searchQuery,
+            onValueChange = onSearchChange,
+            singleLine = true,
+            textStyle = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 13.sp, color = palette.text),
+            cursorBrush = SolidColor(palette.accent),
+            decorationBox = { inner ->
+              Box(modifier = Modifier.padding(start = 8.dp, top = 8.dp, bottom = 8.dp)) {
+                if (state.searchQuery.isEmpty()) {
+                  Text("Search conversations", style = TextStyle(fontSize = 12.5.sp, color = palette.faint))
+                }
+                inner()
+              }
+            },
+            modifier = Modifier.weight(1f),
+        )
+      }
+
+      Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        // Sessions
+        SectionHeaderRow("Conversations")
+        if (state.filteredSessions.isEmpty()) {
+          Text(
+              text = "No conversations yet",
+              style = MaterialTheme.typography.bodySmall,
+              color = palette.faint,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+          )
+        } else {
+          LazyColumn(modifier = Modifier.height(210.dp)) {
+            items(state.filteredSessions, key = { it.id }) { session ->
+              val active = session.id == state.activeSessionId
+              Row(
+                  modifier =
+                      Modifier.fillMaxWidth()
+                          .padding(horizontal = 10.dp, vertical = 2.dp)
+                          .clip(RoundedCornerShape(10.dp))
+                          .background(if (active) palette.accentSoft else Color.Transparent)
+                          .border(
+                              1.dp,
+                              if (active) palette.accentSoftStrong else Color.Transparent,
+                              RoundedCornerShape(10.dp),
+                          )
+                          .clickable { onSelectSession(session.id) }
+                          .padding(horizontal = 10.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                      text = session.title.ifBlank { "Untitled session" },
+                      style = MaterialTheme.typography.bodyMedium,
+                      color = if (active) palette.text else palette.textDim,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                      text =
+                          buildString {
+                            append(formatRelativeTime(session.updatedAtMs))
+                            if (session.isBusy) append("  ·  running")
+                          },
+                      style = MonoPillStyle,
+                      color = if (session.isBusy) palette.accent else palette.faint,
+                  )
+                }
+                if (active) {
+                  IconButtonLike(onClick = { deleteCandidate = session }) {
+                    Icon(
+                        Icons.Outlined.Delete,
+                        contentDescription = "Delete conversation",
+                        tint = palette.faint,
+                        modifier = Modifier.size(15.dp),
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Workspaces
+        SectionHeaderRow("Workspaces")
+        LazyColumn(modifier = Modifier.weight(1f), contentPadding = PaddingValues(bottom = 8.dp)) {
+          items(state.workspaceFolders, key = { it.absolutePath }) { folder ->
+            val active = folder.absolutePath == state.activeWorkspacePath
+            Row(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (active) palette.surface2 else Color.Transparent)
+                        .clickable { onSelectWorkspace(folder.absolutePath) }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(
+                  Icons.Outlined.FolderOpen,
+                  contentDescription = null,
+                  tint = if (active) palette.accent else palette.muted,
+                  modifier = Modifier.size(15.dp),
+              )
+              Column(modifier = Modifier.weight(1f).padding(start = 9.dp)) {
+                Text(
+                    text = folder.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (active) palette.text else palette.textDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text =
+                        buildString {
+                          append("${folder.fileCount} items")
+                          if (folder.isGitRepo) append("  ·  git")
+                        },
+                    style = MonoPillStyle,
+                    color = palette.faint,
+                )
+              }
+              if (active) {
+                Box(
+                    modifier =
+                        Modifier.size(7.dp).background(palette.accent, CircleShape),
+                )
+              }
+            }
+          }
+        }
+      }
+
+      // Footer actions
+      Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        TextButton(
+            onClick = onExportChat,
+            modifier = Modifier.weight(1f),
+            enabled = state.messages.isNotEmpty(),
+        ) {
+          Icon(Icons.Outlined.IosShare, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+          Text("  Export chat", color = palette.textDim)
+        }
+        TextButton(
+            onClick = { showCreateWorkspace = true },
+            modifier = Modifier.weight(1f),
+        ) {
+          Icon(Icons.Outlined.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
+          Text("  New folder", color = palette.accent)
+        }
+      }
+    }
+
+    // Create workspace dialog
+    if (showCreateWorkspace) {
+      SimpleInputDialog(
+          title = "New workspace folder",
+          placeholder = "my-project",
+          onDismiss = { showCreateWorkspace = false },
+          onConfirm = { name ->
+            showCreateWorkspace = false
+            onCreateWorkspace(name)
+          },
+      )
+    }
+    deleteCandidate?.let { session ->
+      ConfirmDialog(
+          title = "Delete \"${session.title.take(32)}\"?",
+          body = "This conversation and its messages will be removed from the engine.",
+          confirmLabel = "Delete",
+          danger = true,
+          onDismiss = { deleteCandidate = null },
+          onConfirm = {
+            deleteCandidate = null
+            onDeleteSession(session.id)
+          },
+      )
+    }
+  }
+}
+
+@Composable
+private fun SectionHeaderRow(title: String) {
+  val palette = LocalOpencodePalette.current
+  Text(
+      text = title.uppercase(),
+      style =
+          TextStyle(
+              fontFamily = JetBrainsMonoFamily,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 10.sp,
+              letterSpacing = 1.4.sp,
+          ),
+      color = palette.muted,
+      modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+  )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// First-run setup sheet
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+fun FirstRunSetupSheet(
+    state: ChatUiState,
+    onDismiss: () -> Unit,
+    onRunSetup: () -> Unit,
+    onCheckLatestApk: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  val setup = state.setup
+
+  StudioSheet(
+      title = "One-time setup & download",
+      subtitle = "Everything runs on your phone after this",
+      onDismiss = onDismiss,
+  ) {
+    Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
+      Text(
+          text = setup.statusHeadline,
+          style = MaterialTheme.typography.bodyMedium,
+          color = palette.textDim,
+      )
+      if (setup.isRunning) {
+        Spacer(Modifier.height(10.dp))
+        LinearProgressRow(setup.overallProgress, palette)
+      }
+      Spacer(Modifier.height(14.dp))
+      setup.steps.forEach { step -> SetupStepRow(step, palette) }
+      if (setup.errorSummary != null) {
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = setup.errorSummary,
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.red,
+        )
+      }
+      Spacer(Modifier.height(16.dp))
+      val setupBusy = setup.isRunning
+      Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        PrimaryButton(
+            label =
+                when {
+                  setupBusy -> "Working…"
+                  setup.isCompleted -> "Run setup again"
+                  else -> "Set up & download all"
+                },
+            enabled = !setupBusy && !setup.needsBundledApk,
+            onClick = onRunSetup,
+            modifier = Modifier.weight(1f),
+        )
+        SecondaryButton(
+            label = if (setup.needsBundledApk) "Find engine APK" else "Settings",
+            icon = if (setup.needsBundledApk) Icons.Outlined.OpenInNew else Icons.Outlined.Settings,
+            onClick = if (setup.needsBundledApk) onCheckLatestApk else onOpenSettings,
+            modifier = Modifier.weight(0.8f),
+        )
+      }
+      if (setup.latestRelease != null) {
+        Text(
+            text = "Latest bundled APK: ${setup.latestRelease.tagName} · ${"%.1f".format(setup.latestRelease.sizeBytes / (1024f * 1024f))} MB — download it from the GitHub Releases page.",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.muted,
+            modifier = Modifier.padding(top = 10.dp),
+        )
+      }
+      Spacer(Modifier.height(14.dp))
+      Text(
+          text =
+              "Setup downloads Termux's bootstrap (~32 MB) and native Android Bionic OpenCode v2.4.6 (~68 MB), " +
+                  "byte-relocates com.termux → dev.ocodex, installs relocation hooks, and prepares your private workspace. " +
+                  "It runs only once; future launches boot instantly.",
+          style = MonoPillStyle,
+          color = palette.faint,
+      )
+      Spacer(Modifier.height(18.dp))
+    }
+  }
+}
+
+@Composable
+private fun LinearProgressRow(progress: Float, palette: dev.ocodex.ui.theme.OpencodePalette) {
+  Box(
+      modifier =
+          Modifier.fillMaxWidth()
+              .height(6.dp)
+              .clip(RoundedCornerShape(6.dp))
+              .background(palette.surface3),
+  ) {
+    Box(
+        modifier =
+            Modifier.fillMaxWidth(progress.coerceIn(0.02f, 1f))
+                .height(6.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(
+                    Brush.horizontalGradient(listOf(palette.accent.copy(alpha = 0.7f), palette.accent)),
+                ),
+    )
+  }
+}
+
+@Composable
+private fun SetupStepRow(step: SetupStepItem, palette: dev.ocodex.ui.theme.OpencodePalette) {
+  val icon: ImageVector =
+      when (step.status) {
+        SetupStepStatus.DONE -> Icons.Filled.Check
+        SetupStepStatus.FAILED -> Icons.Outlined.Close
+        SetupStepStatus.WARNING -> Icons.Outlined.Info
+        SetupStepStatus.RUNNING -> Icons.Outlined.Refresh
+        SetupStepStatus.PENDING -> Icons.Outlined.Download
+      }
+  val tint =
+      when (step.status) {
+        SetupStepStatus.DONE -> palette.green
+        SetupStepStatus.FAILED -> palette.red
+        SetupStepStatus.WARNING -> palette.amber
+        SetupStepStatus.RUNNING -> palette.accent
+        SetupStepStatus.PENDING -> palette.faint
+      }
+  Row(
+      modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Box(
+        modifier =
+            Modifier.size(30.dp)
+                .clip(CircleShape)
+                .background(tint.copy(alpha = 0.12f)),
+        contentAlignment = Alignment.Center,
+    ) {
+      if (step.status == SetupStepStatus.RUNNING) {
+        CircularProgressIndicator(color = palette.accent, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+      } else {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
+      }
+    }
+    Column(modifier = Modifier.weight(1f).padding(start = 11.dp)) {
+      Text(
+          text = step.title,
+          style = MaterialTheme.typography.titleSmall,
+          color = palette.text,
+      )
+      Text(
+          text = step.detail,
+          style = MonoPillStyle,
+          color = palette.muted,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+      )
+      if (step.status == SetupStepStatus.RUNNING && step.progress != null) {
+        Spacer(Modifier.height(5.dp))
+        LinearProgressRow(step.progress, palette)
+      }
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Model picker sheet
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+fun ModelPickerSheet(
+    state: ChatUiState,
+    onDismiss: () -> Unit,
+    onSelectAgent: (String) -> Unit,
+    onSelectModel: (OpenCodeModel) -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  var query by rememberSaveable { mutableStateOf("") }
+
+  StudioSheet(
+      title = "Model & mode",
+      subtitle = if (state.isServerConnected) "engine connected" else "engine offline",
+      onDismiss = onDismiss,
+  ) {
+    Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(bottom = 14.dp)) {
+      // Agent mode switcher
+      Row(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        state.agents
+            .filter { !it.hidden && it.mode == "primary" }
+            .ifEmpty { state.agents }
+            .forEach { agent ->
+              val active = agent.id == state.selectedAgentId
+              Box(
+                  modifier =
+                      Modifier.clip(RoundedCornerShape(10.dp))
+                          .background(if (active) palette.accentSoft else palette.surface2)
+                          .border(
+                              1.dp,
+                              if (active) palette.accent else palette.border,
+                              RoundedCornerShape(10.dp),
+                          )
+                          .clickable { onSelectAgent(agent.id) }
+                          .padding(horizontal = 14.dp, vertical = 8.dp),
+              ) {
+                Text(
+                    text = agent.name.ifBlank { agent.id },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (active) palette.accent else palette.textDim,
+                )
+              }
+            }
+      }
+
+      // Search
+      Row(
+          modifier =
+              Modifier.fillMaxWidth()
+                  .padding(horizontal = 16.dp, vertical = 6.dp)
+                  .background(palette.surface2, RoundedCornerShape(10.dp))
+                  .padding(horizontal = 12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(Icons.Outlined.Search, contentDescription = null, tint = palette.muted, modifier = Modifier.size(15.dp))
+        BasicTextField(
+            value = query,
+            onValueChange = { query = it },
+            singleLine = true,
+            textStyle = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 13.sp, color = palette.text),
+            cursorBrush = SolidColor(palette.accent),
+            decorationBox = { inner ->
+              Box(modifier = Modifier.padding(start = 8.dp, top = 8.dp, bottom = 8.dp)) {
+                if (query.isEmpty()) {
+                  Text("Filter models", style = TextStyle(fontSize = 12.5.sp, color = palette.faint))
+                }
+                inner()
+              }
+            },
+            modifier = Modifier.weight(1f),
+        )
+      }
+
+      if (!state.isServerConnected) {
+        Row(
+            modifier =
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .background(palette.amber.copy(alpha = 0.08f), RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Outlined.Info, contentDescription = null, tint = palette.amber, modifier = Modifier.size(15.dp))
+          Text(
+              "Start the local engine to load the live model catalog.",
+              style = MaterialTheme.typography.bodySmall,
+              color = palette.amber,
+              modifier = Modifier.padding(start = 8.dp),
+          )
+        }
+      }
+
+      val models =
+          state.models
+              .filter { model ->
+                query.isBlank() ||
+                    model.name.contains(query, ignoreCase = true) ||
+                    model.id.contains(query, ignoreCase = true) ||
+                    model.providerID.contains(query, ignoreCase = true)
+              }
+              .sortedWith(
+                  compareByDescending<OpenCodeModel> { it.isFree }
+                      .thenBy { it.providerID }
+                      .thenBy { it.name },
+              )
+
+      if (models.isEmpty()) {
+        Text(
+            text = if (state.isServerConnected) "No models match \"${query}\"" else "Models load once the engine is running",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.faint,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+        )
+      } else {
+        models.forEach { model ->
+          val selected =
+              state.selectedModelRef?.let { ref ->
+                ref.providerID == model.providerID && ref.id == model.id
+              } ?: false
+          ModelRowCard(model = model, selected = selected, onSelect = { onSelectModel(model) })
+        }
+      }
+
+      TextButton(onClick = onOpenSettings, modifier = Modifier.padding(start = 8.dp)) {
+        Icon(Icons.Outlined.Settings, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+        Text("  Provider API keys & settings", color = palette.textDim)
+      }
+    }
+  }
+}
+
+@Composable
+private fun ModelRowCard(
+    model: OpenCodeModel,
+    selected: Boolean,
+    onSelect: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  Row(
+      modifier =
+          Modifier.fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 3.dp)
+              .clip(RoundedCornerShape(12.dp))
+              .background(if (selected) palette.accentSoft else Color.Transparent)
+              .border(
+                  1.dp,
+                  if (selected) palette.accentSoftStrong else Color.Transparent,
+                  RoundedCornerShape(12.dp),
+              )
+              .clickable(onClick = onSelect)
+              .padding(horizontal = 12.dp, vertical = 9.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Column(modifier = Modifier.weight(1f)) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = model.name,
+            style = MaterialTheme.typography.bodyMedium,
+            color = palette.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (model.isFree) {
+          Text(
+              text = "FREE",
+              style =
+                  TextStyle(
+                      fontFamily = JetBrainsMonoFamily,
+                      fontWeight = FontWeight.Bold,
+                      fontSize = 8.5.sp,
+                      letterSpacing = 1.sp,
+                  ),
+              color = palette.accent,
+              modifier =
+                  Modifier.padding(start = 7.dp)
+                      .clip(RoundedCornerShape(4.dp))
+                      .background(palette.accentSoft)
+                      .padding(horizontal = 5.dp, vertical = 2.dp),
+          )
+        }
+      }
+      Text(
+          text =
+              buildString {
+                append(model.providerID)
+                append("/")
+                append(model.id)
+                if (model.contextLimit > 0) {
+                  append("  ·  ${model.contextLimit / 1000}k ctx")
+                }
+              },
+          style = MonoPillStyle,
+          color = palette.faint,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+      )
+    }
+    if (selected) {
+      Icon(Icons.Filled.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(16.dp))
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Settings sheet
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+fun SettingsSheet(
+    state: ChatUiState,
+    onDismiss: () -> Unit,
+    onOpenSetup: () -> Unit,
+    onStartEngine: () -> Unit,
+    onStopEngine: () -> Unit,
+    onRestartEngine: () -> Unit,
+    onReconnect: () -> Unit,
+    onSetTheme: (AppThemeMode) -> Unit,
+    onSaveRemoteUrl: (String) -> Unit,
+    onAddApiKey: (String, String) -> Unit,
+    onDeleteCredential: (String) -> Unit,
+    onCopyLogs: () -> Unit,
+    onClearLogs: () -> Unit,
+    onResetAll: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  var remoteUrl by rememberSaveable { mutableStateOf(state.providerConfig.remoteServerUrl) }
+  var keyProvider by rememberSaveable { mutableStateOf("anthropic") }
+  var keyValue by rememberSaveable { mutableStateOf("") }
+  var confirmReset by remember { mutableStateOf(false) }
+
+  StudioSheet(
+      title = "Settings",
+      subtitle = "engine · theme · keys · logs",
+      onDismiss = onDismiss,
+  ) {
+    Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
+      // ── Engine ──
+      SettingsSection("Engine")
+      EngineStatusCard(state.engine, state.isServerConnected, state.isSseLive, palette)
+      Spacer(Modifier.height(10.dp))
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        val running = state.engine.state is EngineState.Running
+        val starting = state.engine.state is EngineState.Starting
+        SecondaryButton(
+            label = if (running) "Restart" else "Start",
+            icon = Icons.Outlined.Refresh,
+            enabled = !starting,
+            onClick = if (running) onRestartEngine else onStartEngine,
+            modifier = Modifier.weight(1f),
+        )
+        SecondaryButton(
+            label = "Stop",
+            icon = Icons.Outlined.Close,
+            enabled = running,
+            onClick = onStopEngine,
+            modifier = Modifier.weight(1f),
+        )
+        SecondaryButton(
+            label = "Reconnect",
+            icon = Icons.Outlined.OpenInNew,
+            enabled = state.isServerConnected,
+            onClick = onReconnect,
+            modifier = Modifier.weight(1f),
+        )
+      }
+      TextButton(onClick = onOpenSetup) {
+        Icon(Icons.Outlined.Download, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+        Text("  Set up & download (re-run)", color = palette.textDim)
+      }
+
+      // ── Theme ──
+      SettingsSection("Theme")
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        AppThemeMode.entries.forEach { mode ->
+          val active = state.providerConfig.themeMode == mode
+          Box(
+              modifier =
+                  Modifier.weight(1f)
+                      .clip(RoundedCornerShape(10.dp))
+                      .background(if (active) palette.accentSoft else palette.surface2)
+                      .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(10.dp))
+                      .clickable { onSetTheme(mode) }
+                      .padding(vertical = 9.dp),
+              contentAlignment = Alignment.Center,
+          ) {
+            Text(
+                text = mode.wireValue.replaceFirstChar { it.uppercase() },
+                style = MaterialTheme.typography.labelLarge,
+                color = if (active) palette.accent else palette.textDim,
+            )
+          }
+        }
+      }
+
+      // ── Remote server ──
+      SettingsSection("Remote OpenCode server (optional)")
+      OutlinedTextField(
+          value = remoteUrl,
+          onValueChange = { remoteUrl = it },
+          singleLine = true,
+          placeholder = { Text("https://your-server:4096", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+          modifier = Modifier.fillMaxWidth(),
+      )
+      Text(
+          text = "Leave empty to use the on-device engine. Tools (Files & Git) only work on-device.",
+          style = MonoPillStyle,
+          color = palette.faint,
+          modifier = Modifier.padding(top = 5.dp),
+      )
+      Row(modifier = Modifier.padding(top = 8.dp)) {
+        PrimaryButton(label = "Save server", enabled = true, onClick = { onSaveRemoteUrl(remoteUrl) }, modifier = Modifier.weight(0.7f))
+        if (state.providerConfig.remoteServerUrl.isNotBlank()) {
+          TextButton(onClick = { remoteUrl = ""; onSaveRemoteUrl("") }) {
+            Text("Use local engine", color = palette.textDim)
+          }
+        }
+      }
+
+      // ── API keys ──
+      SettingsSection("Provider API keys (optional)")
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf("anthropic", "openai", "gemini", "openrouter").forEach { provider ->
+          val active = keyProvider == provider
+          Box(
+              modifier =
+                  Modifier.clip(RoundedCornerShape(8.dp))
+                      .background(if (active) palette.accentSoft else palette.surface2)
+                      .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                      .clickable { keyProvider = provider }
+                      .padding(horizontal = 9.dp, vertical = 6.dp),
+          ) {
+            Text(
+                text = provider,
+                style = MonoPillStyle,
+                color = if (active) palette.accent else palette.textDim,
+            )
+          }
+        }
+      }
+      var showKey by rememberSaveable { mutableStateOf(false) }
+      OutlinedTextField(
+          value = keyValue,
+          onValueChange = { keyValue = it },
+          singleLine = true,
+          placeholder = { Text("paste $keyProvider API key", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+          visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+          trailingIcon = {
+            IconButtonLike(onClick = { showKey = !showKey }) {
+              Icon(
+                  Icons.Outlined.Info,
+                  contentDescription = if (showKey) "Hide key" else "Show key",
+                  tint = palette.muted,
+                  modifier = Modifier.size(17.dp),
+              )
+            }
+          },
+          modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+      )
+      Row(modifier = Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PrimaryButton(
+            label = "Save key",
+            enabled = keyValue.isNotBlank(),
+            onClick = {
+              onAddApiKey(keyProvider, keyValue)
+              keyValue = ""
+            },
+            modifier = Modifier.weight(0.6f),
+        )
+        if (state.credentials.isNotEmpty()) {
+          Text(
+              text = "${state.credentials.size} credential(s) active",
+              style = MonoPillStyle,
+              color = palette.muted,
+              modifier = Modifier.align(Alignment.CenterVertically),
+          )
+        }
+      }
+      state.credentials.forEach { credential ->
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Filled.Check, contentDescription = null, tint = palette.green, modifier = Modifier.size(13.dp))
+          Text(
+              text = "${credential.integrationID} — ${credential.label.ifBlank { credential.id.take(10) }}",
+              style = MonoPillStyle,
+              color = palette.textDim,
+              modifier = Modifier.padding(start = 8.dp).weight(1f),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+          )
+          IconButtonLike(onClick = { onDeleteCredential(credential.id) }) {
+            Icon(Icons.Outlined.Delete, contentDescription = "Remove credential", tint = palette.faint, modifier = Modifier.size(14.dp))
+          }
+        }
+      }
+
+      // ── Logs ──
+      SettingsSection("Engine logs (${state.engine.logs.size})")
+      if (state.engine.logs.isNotEmpty()) {
+        Column(
+            modifier =
+                Modifier.fillMaxWidth()
+                    .height(130.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.codeBg)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+          state.engine.logs.takeLast(40).forEach { entry ->
+            Text(
+                text = "[${entry.level.name.take(1)}] ${entry.message}",
+                style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 9.5.sp, lineHeight = 13.sp),
+                color =
+                    when (entry.level) {
+                      LogLevel.ERROR -> palette.red
+                      LogLevel.WARN -> palette.amber
+                      LogLevel.STDOUT -> palette.textDim
+                      LogLevel.INFO -> palette.muted
+                    },
+            )
+          }
+        }
+      }
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+        SecondaryButton(label = "Copy logs", icon = Icons.Outlined.ContentCopy, onClick = onCopyLogs, modifier = Modifier.weight(1f))
+        SecondaryButton(label = "Clear", icon = Icons.Outlined.Close, onClick = onClearLogs, modifier = Modifier.weight(1f))
+      }
+
+      // ── Danger zone ──
+      SettingsSection("Reset")
+      TextButton(onClick = { confirmReset = true }) {
+        Text("Reset all local settings…", color = palette.red)
+      }
+      Spacer(Modifier.height(16.dp))
+    }
+  }
+
+  if (confirmReset) {
+    ConfirmDialog(
+        title = "Reset everything?",
+        body = "Workspace setting, theme, API keys and setup state are erased from this device. The engine files stay installed.",
+        confirmLabel = "Reset",
+        danger = true,
+        onDismiss = { confirmReset = false },
+        onConfirm = {
+          confirmReset = false
+          onResetAll()
+        },
+    )
+  }
+}
+
+@Composable
+private fun EngineStatusCard(
+    engine: EngineSnapshot,
+    connected: Boolean,
+    sseLive: Boolean,
+    palette: dev.ocodex.ui.theme.OpencodePalette,
+) {
+  val (dotColor, label) =
+      when (val st = engine.state) {
+        is EngineState.Running ->
+            if (connected && sseLive) {
+              Pair(palette.green, "Running · live stream · ${st.url.substringAfterLast(':')}")
+            } else if (connected) {
+              Pair(palette.green, "Running · connected")
+            } else {
+              Pair(palette.amber, "Running · connecting…")
+            }
+        is EngineState.Starting -> Pair(palette.amber, "Starting · ${st.stage}")
+        is EngineState.Error -> Pair(palette.red, "Error · ${st.message.take(60)}")
+        EngineState.Stopped -> Pair(palette.faint, "Stopped")
+      }
+  Row(
+      modifier =
+          Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(12.dp))
+              .background(palette.surface2)
+              .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+              .padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Box(modifier = Modifier.size(9.dp).background(dotColor, CircleShape))
+    Column(modifier = Modifier.weight(1f).padding(start = 10.dp)) {
+      Text(text = label, style = MaterialTheme.typography.bodyMedium, color = palette.text)
+      engine.diagnostics?.let { diag ->
+        Text(
+            text =
+                buildString {
+                  append(if (diag.isBridgePresent) "bridge ✓" else "bridge ✗")
+                  append("  ")
+                  append(if (diag.isBootstrapInstalled) "bootstrap ✓" else "bootstrap ✗")
+                  append("  ")
+                  append(if (diag.isOpenCodeInstalled) "opencode ✓" else "opencode ✗")
+                },
+            style = MonoPillStyle,
+            color = if (diag.canStartNativeEngine) palette.green else palette.amber,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun SettingsSection(title: String) {
+  val palette = LocalOpencodePalette.current
+  Text(
+      text = title.uppercase(),
+      style =
+          TextStyle(
+              fontFamily = JetBrainsMonoFamily,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 10.sp,
+              letterSpacing = 1.4.sp,
+          ),
+      color = palette.muted,
+      modifier = Modifier.padding(top = 16.dp, bottom = 8.dp),
+  )
+}
+
+@Composable
+private fun PrimaryButton(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+  val palette = LocalOpencodePalette.current
+  Box(
+      modifier =
+          modifier
+              .clip(RoundedCornerShape(11.dp))
+              .background(
+                  if (enabled) {
+                    Brush.horizontalGradient(listOf(palette.accent.copy(alpha = 0.85f), palette.accent))
+                  } else {
+                    Brush.horizontalGradient(listOf(palette.surface3, palette.surface3))
+                  },
+              )
+              .clickable(enabled = enabled, onClick = onClick)
+              .padding(horizontal = 14.dp, vertical = 11.dp),
+      contentAlignment = Alignment.Center,
+  ) {
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelLarge,
+        color = if (enabled) Color(0xFF07110D) else palette.faint,
+        fontWeight = FontWeight.SemiBold,
+    )
+  }
+}
+
+@Composable
+private fun SecondaryButton(
+    label: String,
+    icon: ImageVector,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+  val palette = LocalOpencodePalette.current
+  Row(
+      modifier =
+          modifier
+              .clip(RoundedCornerShape(11.dp))
+              .background(palette.surface2)
+              .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+              .clickable(enabled = enabled, onClick = onClick)
+              .padding(horizontal = 10.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.Center,
+  ) {
+    Icon(icon, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelLarge,
+        color = if (enabled) palette.textDim else palette.faint,
+        modifier = Modifier.padding(start = 6.dp),
+        maxLines = 1,
+    )
+  }
+}
+
+@Composable
+private fun SimpleInputDialog(
+    title: String,
+    placeholder: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  var text by rememberSaveable { mutableStateOf("") }
+  StudioSheet(title = title, subtitle = null, onDismiss = onDismiss) {
+    Column(modifier = Modifier.padding(horizontal = 18.dp).padding(bottom = 18.dp)) {
+      OutlinedTextField(
+          value = text,
+          onValueChange = { text = it },
+          singleLine = true,
+          placeholder = { Text(placeholder, color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 14.sp, color = palette.text),
+          modifier = Modifier.fillMaxWidth(),
+      )
+      Row(modifier = Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        PrimaryButton(
+            label = "Create",
+            enabled = text.isNotBlank(),
+            onClick = { onConfirm(text) },
+            modifier = Modifier.weight(1f),
+        )
+        SecondaryButton(label = "Cancel", icon = Icons.Outlined.Close, onClick = onDismiss, modifier = Modifier.weight(0.7f))
+      }
+    }
+  }
+}
+
+@Composable
+private fun ConfirmDialog(
+    title: String,
+    body: String,
+    confirmLabel: String,
+    danger: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  StudioSheet(title = title, subtitle = null, onDismiss = onDismiss) {
+    Column(modifier = Modifier.padding(horizontal = 18.dp).padding(bottom = 18.dp)) {
+      Text(text = body, style = MaterialTheme.typography.bodyMedium, color = palette.textDim)
+      Row(modifier = Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(
+            modifier =
+                Modifier.weight(1f)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (danger) palette.red.copy(alpha = 0.15f) else palette.accentSoft)
+                    .border(
+                        1.dp,
+                        if (danger) palette.red.copy(alpha = 0.4f) else palette.accentSoftStrong,
+                        RoundedCornerShape(11.dp),
+                    )
+                    .clickable(onClick = onConfirm)
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+          Text(
+              text = confirmLabel,
+              style = MaterialTheme.typography.labelLarge,
+              color = if (danger) palette.red else palette.accent,
+          )
+        }
+        SecondaryButton(label = "Cancel", icon = Icons.Outlined.Close, onClick = onDismiss, modifier = Modifier.weight(0.7f))
+      }
+    }
+  }
+}
+
+fun formatRelativeTime(ts: Long): String {
+  if (ts <= 0L) return "—"
+  val diff = System.currentTimeMillis() - ts
+  val minutes = diff / 60_000
+  return when {
+    minutes < 1 -> "just now"
+    minutes < 60 -> "${minutes}m ago"
+    minutes < 60 * 24 -> "${minutes / 60}h ago"
+    minutes < 60 * 24 * 7 -> "${minutes / (60 * 24)}d ago"
+    else -> "${minutes / (60 * 24 * 7)}w ago"
+  }
+}

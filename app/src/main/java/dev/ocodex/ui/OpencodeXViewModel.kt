@@ -1,0 +1,1711 @@
+package dev.ocodex.ui
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import dev.ocodex.BuildConfig
+import dev.ocodex.engine.AppThemeMode
+import dev.ocodex.engine.EngineSnapshot
+import dev.ocodex.engine.EngineState
+import dev.ocodex.engine.OpenCodeEngineManager
+import dev.ocodex.engine.OpenCodeForegroundService
+import dev.ocodex.engine.ProviderConfig
+import dev.ocodex.engine.RuntimeConfigStore
+import dev.ocodex.engine.RuntimeEnvironment
+import dev.ocodex.engine.RuntimeSetupManager
+import dev.ocodex.engine.SetupSnapshot
+import dev.ocodex.opencode.BridgeWorkspaceClient
+import dev.ocodex.opencode.FsEntry
+import dev.ocodex.opencode.FsSearchHit
+import dev.ocodex.opencode.GitCommitEntry
+import dev.ocodex.opencode.OpenCodeAgent
+import dev.ocodex.opencode.OpenCodeApiClient
+import dev.ocodex.opencode.OpenCodeAssistantPart
+import dev.ocodex.opencode.OpenCodeCredential
+import dev.ocodex.opencode.OpenCodeFileDiff
+import dev.ocodex.opencode.OpenCodeMessage
+import dev.ocodex.opencode.OpenCodeModel
+import dev.ocodex.opencode.OpenCodeModelRef
+import dev.ocodex.opencode.OpenCodePermissionRequest
+import dev.ocodex.opencode.OpenCodeProvider
+import dev.ocodex.opencode.OpenCodeServerInfo
+import dev.ocodex.opencode.OpenCodeSession
+import dev.ocodex.opencode.OpenCodeSseClient
+import dev.ocodex.opencode.OpenCodeSseEvent
+import dev.ocodex.opencode.PermissionDecision
+import dev.ocodex.opencode.ToolRunStatus
+import java.io.File
+import java.nio.charset.StandardCharsets
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class ActiveOverlay {
+  NONE,
+  MODEL_PICKER,
+  SETTINGS,
+  FIRST_RUN_SETUP,
+}
+
+enum class ActivePanel {
+  NONE,
+  FILES,
+  GIT,
+}
+
+data class WorkspaceFolder(
+    val name: String,
+    val absolutePath: String,
+    val fileCount: Int,
+    val isGitRepo: Boolean,
+)
+
+data class IngestedFile(
+    val displayName: String,
+    val workspacePath: String,
+    val sizeBytes: Long,
+    val isText: Boolean,
+)
+
+data class OpenFileState(
+    val path: String,
+    val name: String,
+    val content: String,
+    val originalContent: String,
+    val editable: Boolean,
+    val truncated: Boolean,
+    val sizeBytes: Long,
+    val loading: Boolean = false,
+    val saving: Boolean = false,
+) {
+  val isDirty: Boolean
+    get() = content != originalContent
+}
+
+data class FilesPanelState(
+    val currentDir: String = "",
+    val entries: List<FsEntry> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+    val searchQuery: String = "",
+    val searching: Boolean = false,
+    val searchResults: List<FsSearchHit> = emptyList(),
+    val searchActive: Boolean = false,
+    val openFile: OpenFileState? = null,
+)
+
+data class GitPanelState(
+    val loading: Boolean = false,
+    val available: Boolean = true,
+    val branch: String = "",
+    val statusRaw: String = "",
+    val dirtyCount: Int = 0,
+    val commits: List<GitCommitEntry> = emptyList(),
+    val diffText: String = "",
+    val diffExpandedFile: String? = null,
+    val cloneUrl: String = "",
+    val cloneRunning: Boolean = false,
+    val commitMessage: String = "",
+    val commitRunning: Boolean = false,
+    val error: String? = null,
+)
+
+data class ChatUiState(
+    val engine: EngineSnapshot = EngineSnapshot(),
+    val setup: SetupSnapshot = SetupSnapshot(),
+    val serverInfo: OpenCodeServerInfo? = null,
+    val isServerConnected: Boolean = false,
+    val isSseLive: Boolean = false,
+    val isSyncing: Boolean = false,
+    val isSending: Boolean = false,
+    val isSessionBusy: Boolean = false,
+    val drawerOpen: Boolean = false,
+    val activeOverlay: ActiveOverlay = ActiveOverlay.NONE,
+    val searchQuery: String = "",
+    val sessions: List<OpenCodeSession> = emptyList(),
+    val activeSessionId: String? = null,
+    val messages: List<OpenCodeMessage> = emptyList(),
+    val sessionDiffs: List<OpenCodeFileDiff> = emptyList(),
+    val agents: List<OpenCodeAgent> = emptyList(),
+    val selectedAgentId: String = "build",
+    val models: List<OpenCodeModel> = emptyList(),
+    val selectedModelRef: OpenCodeModelRef? = null,
+    val providers: List<OpenCodeProvider> = emptyList(),
+    val credentials: List<OpenCodeCredential> = emptyList(),
+    val pendingPermissions: List<OpenCodePermissionRequest> = emptyList(),
+    val workspaceFolders: List<WorkspaceFolder> = emptyList(),
+    val activeWorkspacePath: String = "",
+    val composerText: String = "",
+    val providerConfig: ProviderConfig = ProviderConfig(),
+    val toastMessage: String? = null,
+    val toastIsError: Boolean = false,
+    val activePanel: ActivePanel = ActivePanel.NONE,
+    val files: FilesPanelState = FilesPanelState(),
+    val git: GitPanelState = GitPanelState(),
+    val ingestedFiles: List<IngestedFile> = emptyList(),
+) {
+  val activeSession: OpenCodeSession?
+    get() = sessions.firstOrNull { it.id == activeSessionId }
+
+  val filteredSessions: List<OpenCodeSession>
+    get() {
+      val q = searchQuery.trim().lowercase()
+      if (q.isEmpty()) return sessions
+      return sessions.filter { it.title.lowercase().contains(q) }
+    }
+
+  val selectedModel: OpenCodeModel?
+    get() {
+      val ref = selectedModelRef ?: return models.firstOrNull { it.isFree } ?: models.firstOrNull()
+      return models.firstOrNull { it.providerID == ref.providerID && it.id == ref.id }
+          ?: models.firstOrNull { it.id == ref.id }
+    }
+
+  val selectedAgent: OpenCodeAgent?
+    get() = agents.firstOrNull { it.id == selectedAgentId } ?: agents.firstOrNull()
+
+  val activeEndpointUrl: String
+    get() {
+      val remote = providerConfig.remoteServerUrl.trim()
+      if (remote.isNotBlank()) return remote.trimEnd('/')
+      return when (val st = engine.state) {
+        is EngineState.Running -> st.url
+        else -> "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}"
+      }
+    }
+
+  val isUsingLocalBridge: Boolean
+    get() = providerConfig.remoteServerUrl.trim().isBlank()
+
+  val activeBridgeToken: String?
+    get() {
+      if (!isUsingLocalBridge) return null
+      val fromState = (engine.state as? EngineState.Running)?.authToken.orEmpty()
+      return fromState.ifBlank { OpenCodeEngineManager.currentBridgeToken() }.ifBlank { null }
+    }
+
+  val showFirstRunSetupBanner: Boolean
+    get() = !providerConfig.setupCompleted || (!isServerConnected && engine.state !is EngineState.Starting)
+}
+
+class OpencodeXViewModel(application: Application) : AndroidViewModel(application) {
+  private val appContext = application.applicationContext
+  private val configStore = RuntimeConfigStore(appContext)
+
+  companion object {
+    const val MAX_INGEST_BYTES = 20 * 1024 * 1024
+  }
+
+  private val _uiState = MutableStateFlow(ChatUiState())
+  val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
+
+  private val apiClient =
+      OpenCodeApiClient(
+          baseUrlProvider = { _uiState.value.activeEndpointUrl },
+          authTokenProvider = { _uiState.value.activeBridgeToken },
+          useBridgePrefixProvider = { _uiState.value.isUsingLocalBridge },
+      )
+  private val sseClient =
+      OpenCodeSseClient(
+          baseUrlProvider = { _uiState.value.activeEndpointUrl },
+          authTokenProvider = { _uiState.value.activeBridgeToken },
+          useBridgePrefixProvider = { _uiState.value.isUsingLocalBridge },
+      )
+  private val bridgeClient =
+      BridgeWorkspaceClient(
+          baseUrlProvider = { _uiState.value.activeEndpointUrl },
+          authTokenProvider = { _uiState.value.activeBridgeToken },
+      )
+
+  private var sseJob: Job? = null
+  private var toastClearJob: Job? = null
+  private var lastConnectedEndpoint: String? = null
+
+  init {
+    val saved = configStore.load()
+    OpenCodeEngineManager.refreshDiagnostics(appContext)
+    RuntimeSetupManager.syncInitialState(appContext)
+    val defaultWs = RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath
+    val activeWs = saved.activeWorkspacePath.takeIf { File(it).isDirectory } ?: defaultWs
+
+    _uiState.update {
+      it.copy(
+          providerConfig = saved,
+          activeWorkspacePath = activeWs,
+          // Open First-Run Setup automatically on fresh install so the user can download & configure everything once
+          activeOverlay =
+              if (!saved.setupCompleted && saved.remoteServerUrl.isBlank()) {
+                ActiveOverlay.FIRST_RUN_SETUP
+              } else {
+                ActiveOverlay.NONE
+              },
+      )
+    }
+    refreshWorkspaceFolders()
+
+    viewModelScope.launch {
+      OpenCodeEngineManager.snapshot.collectLatest { snap ->
+        _uiState.update { it.copy(engine = snap) }
+        val remoteConfigured = _uiState.value.providerConfig.remoteServerUrl.isNotBlank()
+        if (snap.state is EngineState.Running) {
+          connectToOpenCodeServer(snap.state.url)
+        } else if (!remoteConfigured) {
+          disconnectSse()
+          _uiState.update { it.copy(isServerConnected = false, isSseLive = false) }
+        }
+      }
+    }
+
+    viewModelScope.launch {
+      RuntimeSetupManager.snapshot.collectLatest { setupSnap ->
+        _uiState.update { it.copy(setup = setupSnap) }
+      }
+    }
+
+    // If setup already completed previously (or remote server configured), auto-boot immediately!
+    val diag = OpenCodeEngineManager.snapshot.value.diagnostics
+    if (saved.remoteServerUrl.isNotBlank()) {
+      connectToOpenCodeServer(saved.remoteServerUrl.trimEnd('/'))
+    } else if (saved.setupCompleted &&
+        diag?.canStartNativeEngine == true &&
+        OpenCodeEngineManager.snapshot.value.state is EngineState.Stopped) {
+      startLocalEngine()
+    }
+  }
+
+  // ---- Navigation & Overlays ----
+
+  fun setDrawerOpen(open: Boolean) {
+    _uiState.update { it.copy(drawerOpen = open) }
+    if (open) {
+      refreshWorkspaceFolders()
+      if (_uiState.value.isServerConnected) {
+        viewModelScope.launch { reloadSessions() }
+      }
+    }
+  }
+
+  fun openOverlay(overlay: ActiveOverlay) {
+    _uiState.update { it.copy(activeOverlay = overlay, drawerOpen = false) }
+    when (overlay) {
+      ActiveOverlay.MODEL_PICKER -> {
+        if (_uiState.value.isServerConnected) {
+          viewModelScope.launch { reloadCatalog() }
+        }
+      }
+      ActiveOverlay.SETTINGS -> {
+        OpenCodeEngineManager.refreshDiagnostics(appContext)
+        refreshWorkspaceFolders()
+        if (_uiState.value.isServerConnected) {
+          viewModelScope.launch { reloadCatalog() }
+        }
+      }
+      ActiveOverlay.FIRST_RUN_SETUP -> {
+        RuntimeSetupManager.syncInitialState(appContext)
+      }
+      ActiveOverlay.NONE -> Unit
+    }
+  }
+
+  fun closeOverlay() {
+    _uiState.update { it.copy(activeOverlay = ActiveOverlay.NONE) }
+  }
+
+  fun updateSearchQuery(query: String) {
+    _uiState.update { it.copy(searchQuery = query) }
+  }
+
+  fun updateComposer(text: String) {
+    _uiState.update { it.copy(composerText = text) }
+  }
+
+  fun appendComposerTemplate(template: String) {
+    _uiState.update { current ->
+      val trimmed = current.composerText.trimEnd()
+      val next = if (trimmed.isEmpty()) template else "$trimmed\n\n$template"
+      current.copy(composerText = next)
+    }
+  }
+
+  fun setThemeMode(mode: AppThemeMode) {
+    configStore.setThemeMode(mode)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(themeMode = mode)) }
+  }
+
+  // ---- First-Run Setup & Downloads ----
+
+  fun runFirstTimeSetupAndDownload() {
+    if (_uiState.value.setup.isRunning) return
+    viewModelScope.launch {
+      val ok = RuntimeSetupManager.runFullSetup(appContext)
+      val reloaded = configStore.load()
+      _uiState.update { it.copy(providerConfig = reloaded) }
+      OpenCodeEngineManager.refreshDiagnostics(appContext)
+      refreshWorkspaceFolders()
+      if (ok) {
+        connectToOpenCodeServer(_uiState.value.activeEndpointUrl, force = true)
+        showToast("Setup complete — OpenCode is ready")
+      }
+    }
+  }
+
+  fun checkLatestBundledApk() {
+    viewModelScope.launch {
+      showToast("Checking GitHub Releases…")
+      val rel = RuntimeSetupManager.fetchLatestBundledRelease()
+      if (rel != null) {
+        _uiState.update { it.copy(setup = it.setup.copy(latestRelease = rel)) }
+        showToast("Found ${rel.tagName} (${String.format("%.1f", rel.sizeBytes / (1024.0 * 1024.0))} MB)")
+      } else {
+        showToast("Could not reach GitHub Releases right now", isError = true)
+      }
+    }
+  }
+
+  // ---- Engine Lifecycle ----
+
+  fun startLocalEngine() {
+    OpenCodeForegroundService.start(appContext)
+  }
+
+  fun stopLocalEngine() {
+    disconnectSse()
+    OpenCodeForegroundService.stop(appContext)
+    _uiState.update { it.copy(isServerConnected = false, isSseLive = false, isSessionBusy = false) }
+  }
+
+  fun restartLocalEngine() {
+    disconnectSse()
+    OpenCodeForegroundService.restart(appContext)
+  }
+
+  fun clearEngineLogs() {
+    OpenCodeEngineManager.clearLogs()
+  }
+
+  fun copyToClipboard(label: String, text: String, toastLabel: String = "Copied") {
+    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    showToast(toastLabel)
+  }
+
+  fun copyEngineLogs() {
+    val logs = _uiState.value.engine.logs.joinToString("\n") { "[${it.level}] ${it.message}" }
+    copyToClipboard("OpencodeX Engine Logs", logs.ifEmpty { "(no logs)" }, "Engine logs copied")
+  }
+
+  fun saveRemoteUrl(remoteUrl: String) {
+    val clean = remoteUrl.trim().trimEnd('/')
+    if (clean.isNotEmpty() && !clean.startsWith("http://") && !clean.startsWith("https://")) {
+      showToast("Server URL must start with http:// or https://", isError = true)
+      return
+    }
+    val updated = _uiState.value.providerConfig.copy(remoteServerUrl = clean)
+    configStore.save(updated)
+    OpenCodeEngineManager.refreshDiagnostics(appContext)
+    _uiState.update { it.copy(providerConfig = updated) }
+    if (clean.isNotBlank()) {
+      configStore.markSetupCompleted(true)
+      _uiState.update { it.copy(providerConfig = it.providerConfig.copy(setupCompleted = true)) }
+      connectToOpenCodeServer(clean, force = true)
+      showToast("Connected to $clean")
+    } else {
+      val local = (_uiState.value.engine.state as? EngineState.Running)?.url
+      if (local != null) {
+        connectToOpenCodeServer(local, force = true)
+      } else {
+        disconnectSse()
+        _uiState.update { it.copy(isServerConnected = false, isSseLive = false) }
+      }
+      showToast("Switched back to local on-device engine")
+    }
+  }
+
+  fun resetAllLocalSettings() {
+    stopLocalEngine()
+    configStore.resetAll()
+    val defaultWs = RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath
+    _uiState.update {
+      it.copy(
+          providerConfig = ProviderConfig(),
+          activeWorkspacePath = defaultWs,
+          activeSessionId = null,
+          messages = emptyList(),
+          sessionDiffs = emptyList(),
+          activeOverlay = ActiveOverlay.FIRST_RUN_SETUP,
+      )
+    }
+    RuntimeSetupManager.syncInitialState(appContext)
+    showToast("Settings reset")
+  }
+
+  // ---- File & Image Ingest (copies into the private workspace, then references it in the prompt) ----
+
+  fun attachDocumentUri(uri: Uri) {
+    viewModelScope.launch {
+      val ingest =
+          withContext(Dispatchers.IO) {
+            runCatching {
+              val cr = appContext.contentResolver
+              var displayName = "attachment.bin"
+              cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                  ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                      val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                      if (nameIdx >= 0) {
+                        displayName = cursor.getString(nameIdx) ?: displayName
+                      }
+                      val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                      if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val size = cursor.getLong(sizeIdx)
+                        if (size > MAX_INGEST_BYTES) {
+                          throw IllegalArgumentException("File too large (max 20 MB)")
+                        }
+                      }
+                    }
+                  }
+              val rawBytes =
+                  cr.openInputStream(uri)?.use { it.readBytes() }
+                      ?: throw IllegalStateException("Could not read file")
+              if (rawBytes.size > MAX_INGEST_BYTES) {
+                throw IllegalArgumentException("File too large (max 20 MB)")
+              }
+              displayName = displayName.trim().replace(Regex("[^A-Za-z0-9 ._()\\-]"), "_").ifBlank { "attachment.bin" }
+
+              val wsRoot =
+                  File(
+                      _uiState.value.activeWorkspacePath.ifBlank {
+                        RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath
+                      }
+                  )
+              val attachDir = File(wsRoot, "attachments").apply { mkdirs() }
+              val base = displayName.substringBeforeLast('.')
+              val ext = displayName.substringAfterLast('.', "")
+              var target = File(attachDir, displayName)
+              var n = 2
+              while (target.exists()) {
+                displayName = if (ext.isBlank()) "$base-$n" else "$base-$n.$ext"
+                target = File(attachDir, displayName)
+                n++
+              }
+              target.writeBytes(rawBytes)
+
+              val textBlock = buildComposerFileBlock(displayName, rawBytes)
+              Triple(displayName, target, textBlock)
+            }
+          }
+      ingest
+          .onSuccess { (name, file, block) ->
+            _uiState.update {
+              it.copy(
+                  ingestedFiles =
+                      it.ingestedFiles +
+                          IngestedFile(
+                              displayName = name,
+                              workspacePath = file.absolutePath,
+                              sizeBytes = file.length(),
+                              isText = block != null,
+                          )
+              )
+            }
+            if (block != null) {
+              appendComposerTemplate(block)
+            } else {
+              appendComposerTemplate(
+                  "Attached \"$name\" — it is saved in my workspace at attachments/$name. Use your file tools on that path when you need it."
+              )
+            }
+            showToast("Saved $name to workspace attachments")
+          }
+          .onFailure { e ->
+            showToast(e.message ?: "Failed to read file", isError = true)
+          }
+    }
+  }
+
+  private fun buildComposerFileBlock(displayName: String, rawBytes: ByteArray): String? {
+    if (rawBytes.size > 512 * 1024) return null
+    val text = String(rawBytes, StandardCharsets.UTF_8)
+    if (text.contains('\u0000')) return null
+    if (!looksLikeTextFile(displayName, text)) return null
+    val trimmed =
+        if (text.length > 20_000) text.take(20_000) + "\n… (truncated)" else text
+    val ext = displayName.substringAfterLast('.', "").lowercase()
+    return "File: $displayName (saved at attachments/$displayName)\n```$ext\n$trimmed\n```"
+  }
+
+  private fun looksLikeTextFile(displayName: String, text: String): Boolean {
+    val ext = displayName.substringAfterLast('.', "").lowercase()
+    val knownText =
+        setOf(
+            "txt", "md", "markdown", "json", "yaml", "yml", "toml", "kt", "kts", "java", "py",
+            "go", "rs", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh", "bash", "js", "mjs",
+            "cjs", "ts", "tsx", "jsx", "html", "css", "scss", "xml", "gradle", "properties",
+            "csv", "sql", "ini", "conf", "log", "dart", "swift", "env", "gitignore", "lock",
+        )
+    val knownBinary =
+        setOf(
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "pdf", "zip", "apk", "aab",
+            "mp4", "mp3", "wav", "ogg", "bin", "so", "class", "jar", "7z", "gz", "tar", "rar",
+        )
+    if (ext in knownText) return true
+    if (ext in knownBinary) return false
+    val sample = text.take(2_000)
+    if (sample.isEmpty()) return true
+    val printable = sample.count { !it.isISOControl() || it == '\n' || it == '\t' || it == '\r' }
+    return printable.toFloat() / sample.length.toFloat() > 0.9f
+  }
+
+  fun exportActiveSessionMarkdown(): String? {
+    val session = _uiState.value.activeSession ?: return null
+    val msgs = _uiState.value.messages
+    if (msgs.isEmpty()) return null
+    val body =
+        msgs.joinToString("\n\n---\n\n") { m ->
+          when (m) {
+            is OpenCodeMessage.UserMessage -> "### User\n\n${m.text}"
+            is OpenCodeMessage.AssistantMessage -> {
+              val txt =
+                  m.parts
+                      .filterIsInstance<OpenCodeAssistantPart.TextPart>()
+                      .joinToString("\n\n") { it.text }
+              "### OpenCode (${m.agentId})\n\n$txt"
+            }
+            is OpenCodeMessage.LedgerNote -> "_${m.summary}_"
+          }
+        }
+    return "# ${session.title}\n\n$body\n"
+  }
+
+  // ---- Server Connection & Sync ----
+
+  fun reconnectNow() {
+    connectToOpenCodeServer(_uiState.value.activeEndpointUrl, force = true)
+  }
+
+  private fun connectToOpenCodeServer(endpoint: String, force: Boolean = false) {
+    if (!force && lastConnectedEndpoint == endpoint && _uiState.value.isServerConnected) return
+    lastConnectedEndpoint = endpoint
+    viewModelScope.launch {
+      _uiState.update { it.copy(isSyncing = true) }
+      try {
+        val info = apiClient.getServerInfo()
+        _uiState.update { it.copy(serverInfo = info, isServerConnected = true) }
+        reloadCatalog()
+        reloadSessions(selectFirstIfNone = true)
+        reloadPendingPermissions()
+        startSseLoop()
+      } catch (e: Exception) {
+        _uiState.update { it.copy(isServerConnected = false) }
+        if (force) {
+          showToast("Could not connect: ${e.message ?: "connection refused"}", isError = true)
+        }
+      } finally {
+        _uiState.update { it.copy(isSyncing = false) }
+      }
+    }
+  }
+
+  private suspend fun reloadCatalog() {
+    val ws = _uiState.value.activeWorkspacePath
+    val agents = runCatching { apiClient.listAgents(ws) }.getOrDefault(emptyList())
+    val models = runCatching { apiClient.listModels(ws) }.getOrDefault(emptyList())
+    val defaultModel = runCatching { apiClient.getDefaultModel(ws) }.getOrNull()
+    val providers = runCatching { apiClient.listProviders(ws) }.getOrDefault(emptyList())
+    val creds = runCatching { apiClient.listCredentials() }.getOrDefault(emptyList())
+
+    _uiState.update { current ->
+      val chosenAgent =
+          current.selectedAgentId.takeIf { id -> agents.any { it.id == id } }
+              ?: agents.firstOrNull { it.id == "build" }?.id
+              ?: agents.firstOrNull()?.id
+              ?: "build"
+      val chosenModel =
+          current.selectedModelRef
+              ?: defaultModel?.toRef()
+              ?: models.firstOrNull { it.isFree }?.toRef()
+              ?: models.firstOrNull()?.toRef()
+      current.copy(
+          agents = agents,
+          models = models,
+          providers = providers,
+          credentials = creds,
+          selectedAgentId = chosenAgent,
+          selectedModelRef = chosenModel,
+      )
+    }
+  }
+
+  private suspend fun reloadSessions(selectFirstIfNone: Boolean = false) {
+    val ws = _uiState.value.activeWorkspacePath
+    val sessions = runCatching { apiClient.listSessions(ws) }.getOrDefault(emptyList())
+    val currentActiveId = _uiState.value.activeSessionId
+    val resolvedId =
+        when {
+          currentActiveId != null && sessions.any { it.id == currentActiveId } -> currentActiveId
+          selectFirstIfNone -> sessions.firstOrNull()?.id
+          else -> currentActiveId
+        }
+    val active = sessions.firstOrNull { it.id == resolvedId }
+    _uiState.update { state ->
+      state.copy(
+          sessions = sessions,
+          activeSessionId = resolvedId,
+          selectedAgentId = active?.agentId ?: state.selectedAgentId,
+          selectedModelRef = active?.modelRef ?: state.selectedModelRef,
+          isSessionBusy = active?.isBusy ?: false,
+      )
+    }
+    if (resolvedId != null) {
+      reloadMessages(resolvedId)
+    } else {
+      _uiState.update { it.copy(messages = emptyList(), sessionDiffs = emptyList()) }
+    }
+  }
+
+  private suspend fun reloadMessages(sessionId: String) {
+    val msgs = runCatching { apiClient.getSessionMessages(sessionId) }.getOrNull() ?: return
+    val diffs = runCatching { apiClient.getSessionDiffs(sessionId) }.getOrDefault(emptyList())
+    _uiState.update { current ->
+      if (current.activeSessionId == sessionId) {
+        current.copy(messages = msgs, sessionDiffs = diffs)
+      } else {
+        current
+      }
+    }
+  }
+
+  private suspend fun reloadPendingPermissions() {
+    val ws = _uiState.value.activeWorkspacePath
+    val perms = runCatching { apiClient.listPendingPermissions(ws) }.getOrDefault(emptyList())
+    _uiState.update { it.copy(pendingPermissions = perms) }
+  }
+
+  // ---- Sessions & Prompts ----
+
+  fun startNewChat() {
+    if (!_uiState.value.isServerConnected) {
+      _uiState.update {
+        it.copy(
+            activeSessionId = null,
+            messages = emptyList(),
+            sessionDiffs = emptyList(),
+            drawerOpen = false,
+        )
+      }
+      return
+    }
+    viewModelScope.launch {
+      try {
+        val state = _uiState.value
+        val created =
+            apiClient.createSession(
+                directory = state.activeWorkspacePath,
+                agentId = state.selectedAgentId,
+                modelRef = state.selectedModelRef,
+            )
+        _uiState.update {
+          it.copy(
+              sessions = listOf(created) + it.sessions.filterNot { s -> s.id == created.id },
+              activeSessionId = created.id,
+              messages = emptyList(),
+              sessionDiffs = emptyList(),
+              isSessionBusy = false,
+              drawerOpen = false,
+          )
+        }
+        showToast("New chat started")
+      } catch (e: Exception) {
+        showToast("Could not create chat: ${e.message ?: "unknown error"}", isError = true)
+      }
+    }
+  }
+
+  fun selectSession(sessionId: String) {
+    val chosen = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+    _uiState.update {
+      it.copy(
+          activeSessionId = sessionId,
+          selectedAgentId = chosen?.agentId ?: it.selectedAgentId,
+          selectedModelRef = chosen?.modelRef ?: it.selectedModelRef,
+          isSessionBusy = chosen?.isBusy ?: false,
+          drawerOpen = false,
+      )
+    }
+    viewModelScope.launch {
+      reloadMessages(sessionId)
+      reloadPendingPermissions()
+    }
+  }
+
+  fun deleteSession(sessionId: String) {
+    viewModelScope.launch {
+      try {
+        apiClient.deleteSession(sessionId)
+        val remaining = _uiState.value.sessions.filterNot { it.id == sessionId }
+        val nextActive =
+            if (_uiState.value.activeSessionId == sessionId) remaining.firstOrNull()?.id
+            else _uiState.value.activeSessionId
+        _uiState.update {
+          it.copy(
+              sessions = remaining,
+              activeSessionId = nextActive,
+              messages = if (nextActive == null) emptyList() else it.messages,
+              isSessionBusy = false,
+          )
+        }
+        if (nextActive != null) {
+          reloadMessages(nextActive)
+        }
+        showToast("Conversation deleted")
+      } catch (e: Exception) {
+        showToast("Could not delete: ${e.message ?: "unknown error"}", isError = true)
+      }
+    }
+  }
+
+  fun sendPrompt(overrideText: String? = null) {
+    val text = (overrideText ?: _uiState.value.composerText).trim()
+    if (text.isEmpty() || _uiState.value.isSending) return
+    if (!_uiState.value.isServerConnected) {
+      openOverlay(ActiveOverlay.FIRST_RUN_SETUP)
+      showToast("Set up and start OpenCode first", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+            isSending = true,
+            composerText = if (overrideText == null) "" else it.composerText,
+        )
+      }
+      try {
+        val state = _uiState.value
+        val sessionId =
+            state.activeSessionId
+                ?: apiClient
+                    .createSession(
+                        directory = state.activeWorkspacePath,
+                        agentId = state.selectedAgentId,
+                        modelRef = state.selectedModelRef,
+                    )
+                    .also { created ->
+                      _uiState.update {
+                        it.copy(
+                            sessions = listOf(created) + it.sessions,
+                            activeSessionId = created.id,
+                        )
+                      }
+                    }
+                    .id
+
+        val optimistic =
+            OpenCodeMessage.UserMessage(
+                id = "pending_${System.currentTimeMillis()}",
+                sessionID = sessionId,
+                text = text,
+                createdAtMs = System.currentTimeMillis(),
+            )
+        _uiState.update {
+          it.copy(
+              messages = it.messages + optimistic,
+              isSessionBusy = true,
+          )
+        }
+        apiClient.sendPrompt(sessionId, text, _uiState.value.activeWorkspacePath)
+        delay(350)
+        reloadMessages(sessionId)
+      } catch (e: Exception) {
+        if (overrideText == null) {
+          _uiState.update { it.copy(composerText = text) }
+        }
+        _uiState.update { it.copy(isSessionBusy = false) }
+        showToast("Request failed: ${e.message ?: "unknown error"}", isError = true)
+      } finally {
+        _uiState.update { it.copy(isSending = false) }
+      }
+    }
+  }
+
+  fun interruptActiveSession() {
+    val sid = _uiState.value.activeSessionId ?: return
+    viewModelScope.launch {
+      try {
+        apiClient.interruptSession(sid)
+        _uiState.update { it.copy(isSessionBusy = false) }
+        showToast("Stopped")
+      } catch (e: Exception) {
+        showToast("Could not stop: ${e.message ?: "unknown error"}", isError = true)
+      }
+    }
+  }
+
+  fun selectAgent(agentId: String) {
+    _uiState.update { it.copy(selectedAgentId = agentId) }
+    val sid = _uiState.value.activeSessionId ?: return
+    if (!_uiState.value.isServerConnected) return
+    viewModelScope.launch {
+      runCatching { apiClient.selectAgent(sid, agentId) }
+          .onSuccess { showToast("Switched to ${agentId.replaceFirstChar { c -> c.uppercase() }} mode") }
+          .onFailure { e -> showToast("Mode switch failed: ${e.message}", isError = true) }
+    }
+  }
+
+  fun toggleBuildPlanAgent() {
+    val next = if (_uiState.value.selectedAgentId.equals("build", ignoreCase = true)) "plan" else "build"
+    selectAgent(next)
+  }
+
+  fun selectModel(model: OpenCodeModel) {
+    val ref = model.toRef()
+    _uiState.update { it.copy(selectedModelRef = ref, activeOverlay = ActiveOverlay.NONE) }
+    val sid = _uiState.value.activeSessionId
+    if (sid != null && _uiState.value.isServerConnected) {
+      viewModelScope.launch {
+        runCatching { apiClient.selectModel(sid, ref) }
+            .onSuccess { showToast("Model: ${model.name}") }
+            .onFailure { e -> showToast("Model switch failed: ${e.message}", isError = true) }
+      }
+    } else {
+      showToast("Model: ${model.name}")
+    }
+  }
+
+  // ---- Permissions ----
+
+  fun replyPermission(request: OpenCodePermissionRequest, decision: PermissionDecision) {
+    _uiState.update { current ->
+      current.copy(pendingPermissions = current.pendingPermissions.filterNot { it.id == request.id })
+    }
+    viewModelScope.launch {
+      try {
+        apiClient.replyPermission(request.sessionID, request.id, decision)
+        val label =
+            when (decision) {
+              PermissionDecision.ONCE -> "Approved once"
+              PermissionDecision.ALWAYS -> "Always allowed"
+              PermissionDecision.REJECT -> "Declined"
+            }
+        showToast(label)
+      } catch (e: Exception) {
+        reloadPendingPermissions()
+        showToast("Permission reply failed: ${e.message ?: "unknown error"}", isError = true)
+      }
+    }
+  }
+
+  // ---- Optional Provider API Keys ----
+
+  fun addProviderApiKey(integrationId: String, apiKey: String, label: String) {
+    val cleanProvider = integrationId.trim().lowercase()
+    val cleanKey = apiKey.trim()
+    if (cleanProvider.isBlank() || cleanKey.isBlank()) {
+      showToast("Enter both provider ID and API key", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      try {
+        if (_uiState.value.isServerConnected) {
+          apiClient.createApiKeyCredential(
+              integrationID = cleanProvider,
+              apiKey = cleanKey,
+              label = label.ifBlank { cleanProvider },
+          )
+        }
+        val cur = _uiState.value.providerConfig
+        val next =
+            when (cleanProvider) {
+              "anthropic" -> cur.copy(anthropicApiKey = cleanKey)
+              "openai" -> cur.copy(openAiApiKey = cleanKey)
+              "google", "gemini" -> cur.copy(geminiApiKey = cleanKey)
+              "openrouter" -> cur.copy(openRouterApiKey = cleanKey)
+              else -> cur
+            }
+        configStore.save(next)
+        _uiState.update { it.copy(providerConfig = next) }
+        if (_uiState.value.isServerConnected) reloadCatalog()
+        showToast("Saved key for $cleanProvider")
+      } catch (e: Exception) {
+        showToast("Could not save key: ${e.message ?: "unknown error"}", isError = true)
+      }
+    }
+  }
+
+  fun deleteCredential(credentialId: String) {
+    viewModelScope.launch {
+      try {
+        apiClient.deleteCredential(credentialId)
+        reloadCatalog()
+        showToast("Credential removed")
+      } catch (e: Exception) {
+        showToast("Remove failed: ${e.message ?: "unknown error"}", isError = true)
+      }
+    }
+  }
+
+  // ---- App-Private Workspace Folders ----
+
+  fun refreshWorkspaceFolders() {
+    viewModelScope.launch {
+      val folders =
+          withContext(Dispatchers.IO) {
+            val root = RuntimeEnvironment.defaultWorkspaceDir(appContext).apply { mkdirs() }
+            val result = mutableListOf<WorkspaceFolder>()
+            result += folderSummary("Main Workspace", root)
+            root.listFiles()
+                ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { child -> result += folderSummary(child.name, child) }
+            result
+          }
+      _uiState.update { it.copy(workspaceFolders = folders) }
+    }
+  }
+
+  private fun folderSummary(displayName: String, dir: File): WorkspaceFolder {
+    val entries = dir.listFiles()?.filterNot { it.name.startsWith(".") }.orEmpty()
+    return WorkspaceFolder(
+        name = displayName,
+        absolutePath = dir.absolutePath,
+        fileCount = entries.size,
+        isGitRepo = File(dir, ".git").exists(),
+    )
+  }
+
+  fun createWorkspaceFolder(folderName: String) {
+    val clean = folderName.trim().replace(Regex("[^A-Za-z0-9._-]"), "-")
+    if (clean.isEmpty()) {
+      showToast("Enter a folder name", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      val dir =
+          withContext(Dispatchers.IO) {
+            val root = RuntimeEnvironment.defaultWorkspaceDir(appContext).apply { mkdirs() }
+            val target = File(root, clean).apply { mkdirs() }
+            File(target, "README.md").takeIf { !it.exists() }?.writeText("# $clean\n")
+            target
+          }
+      selectWorkspaceFolder(dir.absolutePath)
+      refreshWorkspaceFolders()
+      showToast("Created workspace $clean")
+    }
+  }
+
+  fun selectWorkspaceFolder(path: String) {
+    configStore.setActiveWorkspace(path)
+    _uiState.update {
+      it.copy(
+          activeWorkspacePath = path,
+          activeSessionId = null,
+          messages = emptyList(),
+          sessionDiffs = emptyList(),
+          ingestedFiles = emptyList(),
+          files = FilesPanelState(currentDir = path),
+          git = GitPanelState(),
+      )
+    }
+    OpenCodeEngineManager.refreshDiagnostics(appContext)
+    if (_uiState.value.activePanel == ActivePanel.GIT) {
+      refreshGitData()
+    }
+    if (_uiState.value.activePanel == ActivePanel.FILES) {
+      browseFiles(path)
+    }
+    if (_uiState.value.isServerConnected) {
+      viewModelScope.launch {
+        reloadCatalog()
+        reloadSessions(selectFirstIfNone = true)
+        reloadPendingPermissions()
+      }
+    }
+  }
+
+  // ---- Workspace Tool Panels (Files / Git) ----
+
+  private fun requireLocalBridge(): Boolean {
+    if (_uiState.value.isUsingLocalBridge) return true
+    showToast("Files & Git tools run on the on-device engine — clear the remote server URL in Settings", isError = true)
+    return false
+  }
+
+  fun openPanel(panel: ActivePanel) {
+    if (panel == ActivePanel.NONE) {
+      closePanel()
+      return
+    }
+    if (!requireLocalBridge()) return
+    _uiState.update { it.copy(activePanel = panel, drawerOpen = false) }
+    when (panel) {
+      ActivePanel.FILES -> {
+        val state = _uiState.value.files
+        val dir = state.currentDir.ifBlank { _uiState.value.activeWorkspacePath }
+        browseFiles(dir)
+      }
+      ActivePanel.GIT -> refreshGitData()
+      ActivePanel.NONE -> Unit
+    }
+  }
+
+  fun closePanel() {
+    _uiState.update {
+      it.copy(
+          activePanel = ActivePanel.NONE,
+          files = it.files.copy(openFile = null),
+      )
+    }
+  }
+
+  fun browseFiles(dir: String) {
+    _uiState.update { it.copy(files = it.files.copy(loading = true, error = null, currentDir = dir)) }
+    viewModelScope.launch {
+      runCatching { bridgeClient.listFiles(dir) }
+          .onSuccess { entries ->
+            _uiState.update {
+              it.copy(files = it.files.copy(entries = entries, loading = false, error = null))
+            }
+          }
+          .onFailure { e ->
+            _uiState.update {
+              it.copy(files = it.files.copy(loading = false, error = e.message ?: "listing failed"))
+            }
+          }
+    }
+  }
+
+  fun refreshFiles() {
+    val dir = _uiState.value.files.currentDir.ifBlank { _uiState.value.activeWorkspacePath }
+    if (_uiState.value.files.searchActive) {
+      runFileSearch()
+    } else {
+      browseFiles(dir)
+    }
+  }
+
+  fun filesUp() {
+    val current = _uiState.value.files.currentDir
+    val wsRoot = File(_uiState.value.activeWorkspacePath)
+    val parent = File(current).parentFile ?: return
+    // Stay at or above the active workspace root; the bridge jail still protects everything.
+    if (parent.absolutePath.length < wsRoot.absolutePath.length) return
+    _uiState.update { it.copy(files = it.files.copy(searchActive = false, searchQuery = "", searchResults = emptyList())) }
+    browseFiles(parent.absolutePath)
+  }
+
+  fun updateFileSearchQuery(query: String) {
+    _uiState.update {
+      it.copy(
+          files =
+              it.files.copy(
+                  searchQuery = query,
+                  searchActive = query.isNotBlank(),
+                  searchResults = if (query.isBlank()) emptyList() else it.files.searchResults,
+              )
+      )
+    }
+    if (query.isBlank()) return
+    if (query.length < 2) return
+    runFileSearch()
+  }
+
+  private var fileSearchJob: Job? = null
+
+  private fun runFileSearch() {
+    val query = _uiState.value.files.searchQuery.trim()
+    if (query.length < 2) return
+    fileSearchJob?.cancel()
+    fileSearchJob =
+        viewModelScope.launch {
+          delay(250) // debounce keystrokes
+          val dir = _uiState.value.files.currentDir.ifBlank { _uiState.value.activeWorkspacePath }
+          _uiState.update { it.copy(files = it.files.copy(searching = true)) }
+          runCatching { bridgeClient.search(query, dir) }
+              .onSuccess { hits ->
+                _uiState.update {
+                  it.copy(files = it.files.copy(searching = false, searchResults = hits, error = null))
+                }
+              }
+              .onFailure { e ->
+                _uiState.update {
+                  it.copy(files = it.files.copy(searching = false, error = e.message ?: "search failed"))
+                }
+              }
+        }
+  }
+
+  fun clearFileSearch() {
+    fileSearchJob?.cancel()
+    _uiState.update {
+      it.copy(files = it.files.copy(searchQuery = "", searchActive = false, searching = false, searchResults = emptyList()))
+    }
+  }
+
+  fun openFileInEditor(path: String) {
+    if (_uiState.value.files.openFile?.path == path && !_uiState.value.files.openFile!!.isDirty) return
+    _uiState.update {
+      it.copy(
+          files =
+              it.files.copy(
+                  openFile =
+                      OpenFileState(
+                          path = path,
+                          name = path.substringAfterLast('/'),
+                          content = "",
+                          originalContent = "",
+                          editable = false,
+                          truncated = false,
+                          sizeBytes = 0,
+                          loading = true,
+                      )
+              )
+      )
+    }
+    viewModelScope.launch {
+      runCatching { bridgeClient.readFile(path) }
+          .onSuccess { res ->
+            val content = if (res.encoding == "base64") "" else res.content
+            _uiState.update {
+              it.copy(
+                  files =
+                      it.files.copy(
+                          openFile =
+                              OpenFileState(
+                                  path = res.path,
+                                  name = res.path.substringAfterLast('/'),
+                                  content = content,
+                                  originalContent = content,
+                                  editable = res.editable,
+                                  truncated = res.truncated,
+                                  sizeBytes = res.sizeBytes,
+                              )
+                      )
+              )
+            }
+          }
+          .onFailure { e ->
+            _uiState.update {
+              it.copy(files = it.files.copy(openFile = null))
+            }
+            showToast(e.message ?: "Could not open file", isError = true)
+          }
+    }
+  }
+
+  fun updateOpenFileContent(content: String) {
+    _uiState.update { state ->
+      val open = state.files.openFile ?: return@update state
+      state.copy(files = state.files.copy(openFile = open.copy(content = content)))
+    }
+  }
+
+  fun saveOpenFile() {
+    val open = _uiState.value.files.openFile ?: return
+    if (!open.editable || open.saving) return
+    _uiState.update { state ->
+      state.copy(files = state.files.copy(openFile = open.copy(saving = true)))
+    }
+    viewModelScope.launch {
+      runCatching { bridgeClient.writeFile(open.path, open.content) }
+          .onSuccess {
+            _uiState.update { state ->
+              state.copy(
+                  files =
+                      state.files.copy(
+                          openFile = state.files.openFile?.copy(saving = false, originalContent = open.content)
+                      )
+              )
+            }
+            showToast("Saved ${open.name}")
+          }
+          .onFailure { e ->
+            _uiState.update { state ->
+              state.copy(files = state.files.copy(openFile = state.files.openFile?.copy(saving = false)))
+            }
+            showToast("Save failed: ${e.message ?: "unknown error"}", isError = true)
+          }
+    }
+  }
+
+  fun closeFileEditor() {
+    _uiState.update { it.copy(files = it.files.copy(openFile = null)) }
+  }
+
+  fun createWorkspaceEntry(name: String, isFolder: Boolean) {
+    val clean = name.trim().replace(Regex("[^A-Za-z0-9._ -]"), "").trim()
+    if (clean.isEmpty()) {
+      showToast("Enter a name", isError = true)
+      return
+    }
+    val base = _uiState.value.files.currentDir.ifBlank { _uiState.value.activeWorkspacePath }
+    val target = "$base/$clean"
+    viewModelScope.launch {
+      runCatching {
+        if (isFolder) bridgeClient.mkdir(target) else bridgeClient.writeFile(target, "")
+      }
+          .onSuccess {
+            showToast(if (isFolder) "Created folder $clean" else "Created file $clean")
+            refreshFiles()
+          }
+          .onFailure { e -> showToast("Create failed: ${e.message ?: "unknown error"}", isError = true) }
+    }
+  }
+
+  fun deleteEntry(path: String) {
+    viewModelScope.launch {
+      runCatching { bridgeClient.deletePath(path) }
+          .onSuccess {
+            showToast("Deleted ${path.substringAfterLast('/')}")
+            if (_uiState.value.files.openFile?.path == path) closeFileEditor()
+            refreshFiles()
+            if (_uiState.value.activePanel == ActivePanel.GIT) refreshGitData()
+          }
+          .onFailure { e -> showToast("Delete failed: ${e.message ?: "unknown error"}", isError = true) }
+    }
+  }
+
+  fun renameEntry(oldPath: String, newName: String) {
+    val clean = newName.trim().replace(Regex("[^A-Za-z0-9._ -]"), "").trim()
+    if (clean.isEmpty()) {
+      showToast("Enter a new name", isError = true)
+      return
+    }
+    val parent = oldPath.substringBeforeLast('/')
+    viewModelScope.launch {
+      runCatching { bridgeClient.renamePath(oldPath, "$parent/$clean") }
+          .onSuccess {
+            showToast("Renamed to $clean")
+            refreshFiles()
+            if (_uiState.value.activePanel == ActivePanel.GIT) refreshGitData()
+          }
+          .onFailure { e -> showToast("Rename failed: ${e.message ?: "unknown error"}", isError = true) }
+    }
+  }
+
+  fun removeIngestedFile(file: IngestedFile) {
+    _uiState.update { it.copy(ingestedFiles = it.ingestedFiles.filterNot { f -> f.displayName == file.displayName }) }
+  }
+
+  fun updateGitCloneUrl(url: String) {
+    _uiState.update { it.copy(git = it.git.copy(cloneUrl = url)) }
+  }
+
+  fun updateCommitMessage(message: String) {
+    _uiState.update { it.copy(git = it.git.copy(commitMessage = message)) }
+  }
+
+  fun cloneGitRepo() {
+    if (!requireLocalBridge()) return
+    val url = _uiState.value.git.cloneUrl.trim()
+    if (url.isBlank()) {
+      showToast("Paste a repository URL first", isError = true)
+      return
+    }
+    if (_uiState.value.git.cloneRunning) return
+    _uiState.update { it.copy(git = it.git.copy(cloneRunning = true, error = null)) }
+    viewModelScope.launch {
+      runCatching { bridgeClient.gitClone(url) }
+          .onSuccess { result ->
+            _uiState.update { it.copy(git = it.git.copy(cloneRunning = false)) }
+            if (result.ok) {
+              _uiState.update { it.copy(git = it.git.copy(cloneUrl = "")) }
+              showToast("Cloned ${result.name}")
+              refreshWorkspaceFolders()
+              refreshGitData()
+            } else {
+              val reason = result.error.ifBlank { result.output.ifBlank { "clone failed" } }
+              showToast(reason.take(140), isError = true)
+            }
+          }
+          .onFailure { e ->
+            _uiState.update { it.copy(git = it.git.copy(cloneRunning = false)) }
+            showToast("Clone failed: ${e.message ?: "network error"}", isError = true)
+          }
+    }
+  }
+
+  fun refreshGitData() {
+    if (!requireLocalBridge()) return
+    val dir = _uiState.value.activeWorkspacePath
+    _uiState.update { it.copy(git = it.git.copy(loading = true, error = null)) }
+    viewModelScope.launch {
+      val status = runCatching { bridgeClient.gitStatus(dir) }.getOrNull()
+      if (status == null) {
+        _uiState.update {
+          it.copy(git = it.git.copy(loading = false, error = "Could not reach the bridge"))
+        }
+        return@launch
+      }
+      if (!status.available) {
+        _uiState.update {
+          it.copy(
+              git =
+                  it.git.copy(
+                      loading = false,
+                      available = false,
+                      branch = "",
+                      statusRaw = status.output,
+                      dirtyCount = 0,
+                      commits = emptyList(),
+                      diffText = "",
+                  )
+          )
+        }
+        return@launch
+      }
+      val branchLine = status.output.lineSequence().firstOrNull { it.startsWith("## ") }.orEmpty()
+      val branch = branchLine.removePrefix("## ").substringBefore("...").substringBefore(" ").trim()
+      val dirty =
+          status.output.lineSequence().count { it.isNotBlank() && !it.startsWith("## ") }
+      val commits = runCatching { bridgeClient.gitLog(dir, 30) }.getOrDefault(emptyList())
+      val diff = runCatching { bridgeClient.gitDiff(dir) }.getOrDefault("")
+      _uiState.update {
+        it.copy(
+            git =
+                it.git.copy(
+                    loading = false,
+                    available = true,
+                    branch = branch,
+                    statusRaw = status.output,
+                    dirtyCount = dirty,
+                    commits = commits,
+                    diffText = diff,
+                )
+        )
+      }
+    }
+  }
+
+  fun showGitFileDiff(path: String?) {
+    val dir = _uiState.value.activeWorkspacePath
+    _uiState.update { it.copy(git = it.git.copy(diffExpandedFile = path)) }
+    if (path == null) {
+      viewModelScope.launch {
+        val diff = runCatching { bridgeClient.gitDiff(dir) }.getOrDefault("")
+        _uiState.update { it.copy(git = it.git.copy(diffText = diff)) }
+      }
+      return
+    }
+    viewModelScope.launch {
+      val diff = runCatching { bridgeClient.gitDiff(dir, path) }.getOrDefault("")
+      _uiState.update { it.copy(git = it.git.copy(diffText = diff)) }
+    }
+  }
+
+  fun commitGitChanges() {
+    if (!requireLocalBridge()) return
+    val message = _uiState.value.git.commitMessage.trim()
+    if (message.isEmpty()) {
+      showToast("Write a commit message first", isError = true)
+      return
+    }
+    if (_uiState.value.git.commitRunning) return
+    _uiState.update { it.copy(git = it.git.copy(commitRunning = true, error = null)) }
+    val dir = _uiState.value.activeWorkspacePath
+    viewModelScope.launch {
+      runCatching { bridgeClient.gitCommit(dir, message) }
+          .onSuccess { result ->
+            _uiState.update { it.copy(git = it.git.copy(commitRunning = false)) }
+            if (result.ok) {
+              _uiState.update { it.copy(git = it.git.copy(commitMessage = "")) }
+              showToast("Committed")
+              refreshGitData()
+            } else {
+              val reason = result.error.ifBlank { result.output.ifBlank { "commit failed" } }
+              showToast(reason.take(140), isError = true)
+            }
+          }
+          .onFailure { e ->
+            _uiState.update { it.copy(git = it.git.copy(commitRunning = false)) }
+            showToast("Commit failed: ${e.message ?: "unknown error"}", isError = true)
+          }
+    }
+  }
+
+  // ---- Real-Time SSE Streaming ----
+
+  private fun startSseLoop() {
+    sseJob?.cancel()
+    sseJob =
+        viewModelScope.launch {
+          sseClient.observeEvents().collect { event -> handleSseEvent(event) }
+        }
+  }
+
+  private fun disconnectSse() {
+    sseJob?.cancel()
+    sseJob = null
+  }
+
+  private fun handleSseEvent(event: OpenCodeSseEvent) {
+    when (event) {
+      OpenCodeSseEvent.ServerConnected -> {
+        _uiState.update { it.copy(isSseLive = true, isServerConnected = true) }
+      }
+      is OpenCodeSseEvent.SessionCreated,
+      is OpenCodeSseEvent.SessionDeleted -> {
+        viewModelScope.launch { reloadSessions() }
+      }
+      is OpenCodeSseEvent.SessionRenamed -> {
+        _uiState.update { state ->
+          state.copy(
+              sessions =
+                  state.sessions.map {
+                    if (it.id == event.sessionID) it.copy(title = event.title) else it
+                  }
+          )
+        }
+      }
+      is OpenCodeSseEvent.SessionAgentSelected -> {
+        if (event.sessionID == _uiState.value.activeSessionId) {
+          _uiState.update { it.copy(selectedAgentId = event.agentId) }
+        }
+      }
+      is OpenCodeSseEvent.SessionModelSelected -> {
+        if (event.sessionID == _uiState.value.activeSessionId) {
+          _uiState.update { it.copy(selectedModelRef = event.modelRef) }
+        }
+      }
+      is OpenCodeSseEvent.ExecutionStarted -> {
+        if (event.sessionID == _uiState.value.activeSessionId) {
+          _uiState.update { it.copy(isSessionBusy = true) }
+        }
+      }
+      is OpenCodeSseEvent.ExecutionSucceeded -> {
+        if (event.sessionID == _uiState.value.activeSessionId) {
+          _uiState.update { it.copy(isSessionBusy = false) }
+          viewModelScope.launch {
+            reloadMessages(event.sessionID)
+            reloadSessions()
+          }
+        }
+      }
+      is OpenCodeSseEvent.ExecutionFailed -> {
+        if (event.sessionID == _uiState.value.activeSessionId) {
+          _uiState.update { it.copy(isSessionBusy = false) }
+          showToast(event.errorMessage, isError = true)
+          viewModelScope.launch { reloadMessages(event.sessionID) }
+        }
+      }
+      is OpenCodeSseEvent.ExecutionInterrupted -> {
+        if (event.sessionID == _uiState.value.activeSessionId) {
+          _uiState.update { it.copy(isSessionBusy = false) }
+          viewModelScope.launch { reloadMessages(event.sessionID) }
+        }
+      }
+      is OpenCodeSseEvent.StepStarted -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        ensureAssistantMessage(event.sessionID, event.assistantMessageID, event.agentId, event.modelRef)
+      }
+      is OpenCodeSseEvent.StepEnded -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          msg.copy(costUsd = event.costUsd ?: msg.costUsd, completedAtMs = System.currentTimeMillis())
+        }
+      }
+      is OpenCodeSseEvent.StepFailed -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          msg.copy(errorMessage = event.errorMessage)
+        }
+      }
+      is OpenCodeSseEvent.TextDelta -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        ensureAssistantMessage(event.sessionID, event.assistantMessageID)
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          val parts = msg.parts.toMutableList()
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.TextPart && it.ordinal == event.ordinal }
+          if (idx >= 0) {
+            val prev = parts[idx] as OpenCodeAssistantPart.TextPart
+            parts[idx] = prev.copy(text = prev.text + event.delta)
+          } else {
+            parts += OpenCodeAssistantPart.TextPart(event.ordinal, event.delta)
+          }
+          msg.copy(parts = parts)
+        }
+      }
+      is OpenCodeSseEvent.TextEnded -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        ensureAssistantMessage(event.sessionID, event.assistantMessageID)
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          val parts = msg.parts.toMutableList()
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.TextPart && it.ordinal == event.ordinal }
+          val updated = OpenCodeAssistantPart.TextPart(event.ordinal, event.text)
+          if (idx >= 0) parts[idx] = updated else parts += updated
+          msg.copy(parts = parts)
+        }
+      }
+      is OpenCodeSseEvent.ReasoningDelta -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        ensureAssistantMessage(event.sessionID, event.assistantMessageID)
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          val parts = msg.parts.toMutableList()
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.ReasoningPart && it.ordinal == event.ordinal }
+          if (idx >= 0) {
+            val prev = parts[idx] as OpenCodeAssistantPart.ReasoningPart
+            parts[idx] = prev.copy(text = prev.text + event.delta)
+          } else {
+            parts += OpenCodeAssistantPart.ReasoningPart(event.ordinal, event.delta, System.currentTimeMillis())
+          }
+          msg.copy(parts = parts)
+        }
+      }
+      is OpenCodeSseEvent.ReasoningEnded -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        ensureAssistantMessage(event.sessionID, event.assistantMessageID)
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          val parts = msg.parts.toMutableList()
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.ReasoningPart && it.ordinal == event.ordinal }
+          val updated = OpenCodeAssistantPart.ReasoningPart(event.ordinal, event.text, completedMs = System.currentTimeMillis())
+          if (idx >= 0) parts[idx] = updated else parts += updated
+          msg.copy(parts = parts)
+        }
+      }
+      is OpenCodeSseEvent.ToolInputStarted -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        ensureAssistantMessage(event.sessionID, event.assistantMessageID)
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          val parts = msg.parts.toMutableList()
+          if (parts.none { it is OpenCodeAssistantPart.ToolPart && it.id == event.toolId }) {
+            parts +=
+                OpenCodeAssistantPart.ToolPart(
+                    id = event.toolId,
+                    name = event.name,
+                    status = ToolRunStatus.STREAMING,
+                    createdMs = System.currentTimeMillis(),
+                )
+          }
+          msg.copy(parts = parts)
+        }
+      }
+      is OpenCodeSseEvent.ToolCalled -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        ensureAssistantMessage(event.sessionID, event.assistantMessageID)
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          val parts = msg.parts.toMutableList()
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.ToolPart && it.id == event.toolId }
+          if (idx >= 0) {
+            val prev = parts[idx] as OpenCodeAssistantPart.ToolPart
+            parts[idx] =
+                prev.copy(
+                    status = ToolRunStatus.RUNNING,
+                    inputSummary = event.inputSummary,
+                    rawInputJson = event.rawInputJson,
+                )
+          } else {
+            parts +=
+                OpenCodeAssistantPart.ToolPart(
+                    id = event.toolId,
+                    name = "tool",
+                    status = ToolRunStatus.RUNNING,
+                    inputSummary = event.inputSummary,
+                    rawInputJson = event.rawInputJson,
+                    createdMs = System.currentTimeMillis(),
+                )
+          }
+          msg.copy(parts = parts)
+        }
+      }
+      is OpenCodeSseEvent.ToolFinished -> {
+        if (event.sessionID != _uiState.value.activeSessionId) return
+        updateAssistantMessage(event.assistantMessageID) { msg ->
+          val parts = msg.parts.toMutableList()
+          val idx = parts.indexOfFirst { it is OpenCodeAssistantPart.ToolPart && it.id == event.toolId }
+          if (idx >= 0) {
+            val prev = parts[idx] as OpenCodeAssistantPart.ToolPart
+            parts[idx] =
+                prev.copy(
+                    status = if (event.errorMessage != null) ToolRunStatus.ERROR else ToolRunStatus.COMPLETED,
+                    outputSummary = event.outputSummary.ifBlank { prev.outputSummary },
+                    errorMessage = event.errorMessage,
+                    completedMs = System.currentTimeMillis(),
+                )
+          }
+          msg.copy(parts = parts)
+        }
+      }
+      is OpenCodeSseEvent.PermissionAsked -> {
+        _uiState.update { state ->
+          val filtered = state.pendingPermissions.filterNot { it.id == event.request.id }
+          state.copy(pendingPermissions = filtered + event.request)
+        }
+      }
+      is OpenCodeSseEvent.PermissionReplied -> {
+        _uiState.update { state ->
+          state.copy(pendingPermissions = state.pendingPermissions.filterNot { it.id == event.requestID })
+        }
+      }
+      is OpenCodeSseEvent.CatalogUpdated -> {
+        viewModelScope.launch { reloadCatalog() }
+      }
+      is OpenCodeSseEvent.Unknown -> Unit
+    }
+  }
+
+  private fun ensureAssistantMessage(
+      sessionId: String,
+      assistantId: String,
+      agentId: String = _uiState.value.selectedAgentId,
+      modelRef: OpenCodeModelRef? = _uiState.value.selectedModelRef,
+  ) {
+    if (assistantId.isBlank()) return
+    _uiState.update { state ->
+      if (state.messages.any { it.id == assistantId }) return@update state
+      val created =
+          OpenCodeMessage.AssistantMessage(
+              id = assistantId,
+              sessionID = sessionId,
+              agentId = agentId,
+              modelRef = modelRef,
+              parts = emptyList(),
+              createdAtMs = System.currentTimeMillis(),
+          )
+      state.copy(messages = state.messages + created)
+    }
+  }
+
+  private fun updateAssistantMessage(
+      assistantId: String,
+      transform: (OpenCodeMessage.AssistantMessage) -> OpenCodeMessage.AssistantMessage,
+  ) {
+    if (assistantId.isBlank()) return
+    _uiState.update { state ->
+      state.copy(
+          messages =
+              state.messages.map { msg ->
+                if (msg is OpenCodeMessage.AssistantMessage && msg.id == assistantId) {
+                  transform(msg)
+                } else {
+                  msg
+                }
+              }
+      )
+    }
+  }
+
+  fun showToast(message: String, isError: Boolean = false) {
+    _uiState.update { it.copy(toastMessage = message, toastIsError = isError) }
+    toastClearJob?.cancel()
+    toastClearJob =
+        viewModelScope.launch {
+          delay(2_800)
+          _uiState.update { it.copy(toastMessage = null, toastIsError = false) }
+        }
+  }
+
+  override fun onCleared() {
+    disconnectSse()
+    super.onCleared()
+  }
+}

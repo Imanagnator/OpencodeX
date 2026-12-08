@@ -1,0 +1,567 @@
+package workspace
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// maxEditorFileBytes caps what the file editor may read/write through the bridge.
+const maxEditorFileBytes = 4 << 20 // 4 MiB
+
+// maxUploadFileBytes caps the attachment ingest endpoint.
+const maxUploadFileBytes = 20 << 20 // 20 MiB
+
+// skippedDirNames are never walked during search.
+var skippedDirNames = map[string]bool{
+	".git":         true,
+	"node_modules": true,
+	"__pycache__":  true,
+	".gradle":      true,
+	"build":        true,
+	"dist":         true,
+	".cache":       true,
+	".venv":        true,
+	"venv":         true,
+	".mypy_cache":  true,
+}
+
+// ReadRequest / WriteRequest payloads.
+type WriteRequest struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+type MkdirRequest struct {
+	Path string `json:"path"`
+}
+
+type DeleteRequest struct {
+	Path string `json:"path"`
+}
+
+type RenameRequest struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type UploadRequest struct {
+	Path   string `json:"path"`
+	Base64 string `json:"base64"`
+}
+
+type SearchRequest struct {
+	Query      string `json:"query"`
+	Dir        string `json:"dir,omitempty"`
+	MaxResults int    `json:"maxResults,omitempty"`
+}
+
+type SearchHit struct {
+	Path    string `json:"path"`
+	IsDir   bool   `json:"isDir"`
+	Match   string `json:"match"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
+type ReadResult struct {
+	Path      string `json:"path"`
+	Content   string `json:"content"`
+	Encoding  string `json:"encoding"` // "utf8" or "base64"
+	SizeBytes int64  `json:"sizeBytes"`
+	Truncated bool   `json:"truncated"`
+	Editable  bool   `json:"editable"`
+}
+
+// jailResolve maps a user-supplied path onto the app-private jail (HomeDir).
+// Empty paths resolve to the active workspace. Symlink escapes are refused.
+func (s *Service) jailResolve(requested string) (string, error) {
+	root := s.HomeDir
+	if root == "" {
+		return "", errors.New("home jail not configured")
+	}
+	requested = strings.TrimSpace(requested)
+	target := ""
+	if requested == "" {
+		target = s.WorkspaceDir
+		if target == "" {
+			target = root
+		}
+	} else if filepath.IsAbs(requested) {
+		target = requested
+	} else {
+		target = filepath.Join(s.WorkspaceDir, requested)
+	}
+	clean := filepath.Clean(target)
+
+	// Defeat symlink escape attempts: evaluate the real path when possible.
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(resolved)
+	} else {
+		// Target may not exist yet (write/mkdir); evaluate the deepest existing parent.
+		parent := filepath.Dir(clean)
+		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+			clean = filepath.Clean(filepath.Join(resolvedParent, filepath.Base(clean)))
+		}
+	}
+
+	rootClean := filepath.Clean(root)
+	if resolvedRoot, err := filepath.EvalSymlinks(rootClean); err == nil {
+		rootClean = filepath.Clean(resolvedRoot)
+	}
+	if clean != rootClean && !strings.HasPrefix(clean, rootClean+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %s is outside the private app directory", requested)
+	}
+	return clean, nil
+}
+
+func (s *Service) HandleReadFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	path, err := s.jailResolve(r.URL.Query().Get("path"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+		return
+	}
+	if fi.IsDir() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is a directory"})
+		return
+	}
+	if fi.Size() > maxEditorFileBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": fmt.Sprintf("file is %.1f MB; editor supports up to %.0f MB",
+				float64(fi.Size())/(1024*1024), float64(maxEditorFileBytes)/(1024*1024)),
+		})
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	editable := utf8.Valid(raw) && !bytes.ContainsRune(raw, 0)
+	res := ReadResult{
+		Path:      path,
+		SizeBytes: fi.Size(),
+		Editable:  editable,
+	}
+	content := string(raw)
+	truncated := false
+	if len(content) > maxEditorFileBytes {
+		content = content[:maxEditorFileBytes]
+		truncated = true
+	}
+	if editable {
+		res.Encoding = "utf8"
+		res.Content = content
+	} else {
+		res.Encoding = "base64"
+		res.Content = base64.StdEncoding.EncodeToString(raw)
+	}
+	res.Truncated = truncated
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Service) HandleWriteFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxEditorFileBytes+(64<<10))
+	var req WriteRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json or body too large"})
+		return
+	}
+	path, err := s.jailResolve(req.Path)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(req.Content) > maxEditorFileBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "content exceeds editor limit"})
+		return
+	}
+	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is a directory"})
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".ocodex-write-*")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	tmpPath := tmp.Name()
+	_, writeErr := tmp.WriteString(req.Content)
+	closeErr := tmp.Close()
+	if writeErr == nil && closeErr == nil {
+		writeErr = os.Rename(tmpPath, path)
+	}
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		msg := writeErr
+		if msg == nil {
+			msg = closeErr
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": msg.Error()})
+		return
+	}
+	fi, _ := os.Stat(path)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":        true,
+		"path":      path,
+		"sizeBytes": sizeOf(fi),
+	})
+}
+
+func sizeOf(fi os.FileInfo) int64 {
+	if fi == nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+func (s *Service) HandleMkdir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req MkdirRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	path, err := s.jailResolve(req.Path)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "path": path})
+}
+
+func (s *Service) HandleDeletePath(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req DeleteRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	path, err := s.jailResolve(req.Path)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.isProtectedRoot(path) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "refusing to delete the workspace or home root"})
+		return
+	}
+	if _, err := os.Stat(path); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "path not found"})
+		return
+	}
+	if err := os.RemoveAll(path); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "path": path})
+}
+
+func (s *Service) isProtectedRoot(path string) bool {
+	clean := filepath.Clean(path)
+	wsClean := filepath.Clean(s.WorkspaceDir)
+	homeClean := filepath.Clean(s.HomeDir)
+	return clean == wsClean || clean == homeClean || clean == filepath.Clean(filepath.Dir(s.WorkspaceDir))
+}
+
+func (s *Service) HandleRenamePath(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req RenameRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	from, err := s.jailResolve(req.From)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	to, err := s.jailResolve(req.To)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if _, err := os.Stat(from); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+		return
+	}
+	if _, err := os.Lstat(to); err == nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "target already exists"})
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := os.Rename(from, to); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "path": to})
+}
+
+func (s *Service) HandleUploadFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadFileBytes+(64<<10))
+	var req UploadRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json or body too large"})
+		return
+	}
+	path, err := s.jailResolve(req.Path)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(req.Base64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid base64 payload"})
+		return
+	}
+	if len(raw) > maxUploadFileBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "file exceeds 20 MB ingest limit"})
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "path": path, "sizeBytes": len(raw)})
+}
+
+func (s *Service) HandleRawFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	path, err := s.jailResolve(r.URL.Query().Get("path"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+		return
+	}
+	if fi.Size() > maxUploadFileBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "file too large to export"})
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", mimeFor(path))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(path)))
+	http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
+}
+
+func mimeFor(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".pdf":
+		return "application/pdf"
+	case ".json":
+		return "application/json"
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".js", ".mjs", ".ts", ".tsx", ".jsx":
+		return "text/plain; charset=utf-8"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+// HandleSearchFiles walks the jail and matches file names and text contents.
+func (s *Service) HandleSearchFiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET or POST required"})
+		return
+	}
+	var req SearchRequest
+	if r.Method == http.MethodPost {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+	} else {
+		req.Query = r.URL.Query().Get("query")
+		req.Dir = r.URL.Query().Get("dir")
+		req.MaxResults = atoiDefault(r.URL.Query().Get("maxResults"), 60)
+	}
+	query := strings.TrimSpace(req.Query)
+	if len(query) < 2 {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"hits": []SearchHit{}, "query": query})
+		return
+	}
+	root, err := s.jailResolve(req.Dir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.MaxResults <= 0 || req.MaxResults > 200 {
+		req.MaxResults = 60
+	}
+	lowerQuery := strings.ToLower(query)
+	hits := make([]SearchHit, 0, req.MaxResults)
+	deadline := time.Now().Add(8 * time.Second)
+
+	var walkErr error
+	walkErr = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return filepath.SkipAll
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if p != root && (skippedDirNames[name] || (strings.HasPrefix(name, ".") && name != ".config")) {
+				return filepath.SkipDir
+			}
+			if p != root && strings.Contains(strings.ToLower(name), lowerQuery) {
+				hits = append(hits, SearchHit{Path: p, IsDir: true, Match: name})
+				if len(hits) >= req.MaxResults {
+					return filepath.SkipAll
+				}
+			}
+			return nil
+		}
+		if strings.Contains(strings.ToLower(name), lowerQuery) {
+			hits = append(hits, SearchHit{Path: p, Match: name})
+			if len(hits) >= req.MaxResults {
+				return filepath.SkipAll
+			}
+			return nil
+		}
+		if fi, statErr := d.Info(); statErr == nil && fi.Size() <= (512<<10) && isTextExt(name) {
+			if raw, readErr := os.ReadFile(p); readErr == nil && utf8.Valid(raw) && !bytes.ContainsRune(raw, 0) {
+				if idx := indexFold(string(raw), query); idx >= 0 {
+					start := idx
+					if start > 60 {
+						start = idx - 60
+					}
+					end := idx + len(query) + 120
+					if end > len(raw) {
+						end = len(raw)
+					}
+					snippet := strings.ReplaceAll(string(raw[start:end]), "\n", " ")
+					line := 1 + strings.Count(string(raw[:idx]), "\n")
+					hits = append(hits, SearchHit{
+						Path:    p,
+						Match:   fmt.Sprintf("line %d", line),
+						Snippet: snippet,
+					})
+					if len(hits) >= req.MaxResults {
+						return filepath.SkipAll
+					}
+				}
+			}
+		}
+		return nil
+	})
+	_ = walkErr
+	sort.Slice(hits, func(i, j int) bool { return strings.ToLower(hits[i].Path) < strings.ToLower(hits[j].Path) })
+	if len(hits) > req.MaxResults {
+		hits = hits[:req.MaxResults]
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"query": query, "root": root, "hits": hits})
+}
+
+func indexFold(s, sub string) int {
+	return strings.Index(strings.ToLower(s), strings.ToLower(sub))
+}
+
+func atoiDefault(v string, def int) int {
+	if v == "" {
+		return def
+	}
+	n := 0
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return def
+		}
+		n = n*10 + int(c-'0')
+		if n > 1_000_000 {
+			return def
+		}
+	}
+	return n
+}
+
+func isTextExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".kt", ".kts", ".java", ".py",
+		".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".sh", ".bash",
+		".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".css", ".scss", ".xml",
+		".gradle", ".properties", ".conf", ".ini", ".sql", ".dart", ".swift", ".lock",
+		".gitignore", ".env", ".csv", ".log":
+		return true
+	}
+	return false
+}
+
+var _ = io.Discard // keep io import if future streaming uploads land

@@ -1,0 +1,813 @@
+package dev.ocodex.ui.chat
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountTree
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ArrowDownward
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.ocodex.R
+import dev.ocodex.engine.EngineState
+import dev.ocodex.opencode.OpenCodeMessage
+import dev.ocodex.ui.ActiveOverlay
+import dev.ocodex.ui.ActivePanel
+import dev.ocodex.ui.ChatUiState
+import dev.ocodex.ui.OpencodeXViewModel
+import dev.ocodex.ui.theme.JetBrainsMonoFamily
+import dev.ocodex.ui.theme.LocalOpencodePalette
+import dev.ocodex.ui.theme.MonoPillStyle
+import dev.ocodex.ui.theme.PlusJakartaFamily
+import dev.ocodex.ui.tools.FilesPanel
+import dev.ocodex.ui.tools.GitPanel
+import kotlinx.coroutines.launch
+
+@Composable
+fun OpencodeChatScreen(
+    viewModel: OpencodeXViewModel,
+    modifier: Modifier = Modifier,
+) {
+  val state by viewModel.uiState.collectAsStateWithLifecycle()
+  val palette = LocalOpencodePalette.current
+  val listState = rememberLazyListState()
+  val scope = rememberCoroutineScope()
+
+  val attachFileLauncher =
+      rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.attachDocumentUri(uri)
+      }
+
+  BackHandler(enabled = state.drawerOpen || state.activeOverlay != ActiveOverlay.NONE || state.activePanel != ActivePanel.NONE) {
+    when {
+      state.activeOverlay != ActiveOverlay.NONE -> viewModel.closeOverlay()
+      state.activePanel != ActivePanel.NONE -> viewModel.closePanel()
+      state.drawerOpen -> viewModel.setDrawerOpen(false)
+    }
+  }
+
+  val showScrollToBottom by remember {
+    derivedStateOf {
+      val total = listState.layoutInfo.totalItemsCount
+      val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+      total > 2 && lastVisible < total - 2
+    }
+  }
+
+  LaunchedEffect(state.messages.size) {
+    if (state.messages.isNotEmpty()) {
+      listState.animateScrollToItem(state.messages.lastIndex)
+    }
+  }
+
+  Box(
+      modifier =
+          modifier
+              .fillMaxSize()
+              .background(palette.bg)
+              .drawBehind {
+                drawCircle(
+                    brush =
+                        Brush.radialGradient(
+                            colors =
+                                listOf(
+                                    palette.bgGlow.copy(alpha = if (palette.isDark) 0.22f else 0.14f),
+                                    Color.Transparent,
+                                ),
+                            center = Offset(size.width * 0.5f, 0f),
+                            radius = size.width * 0.9f,
+                        ),
+                    radius = size.width * 0.9f,
+                    center = Offset(size.width * 0.5f, 0f),
+                )
+              },
+  ) {
+    Column(modifier = Modifier.fillMaxSize().widthIn(max = 760.dp).align(Alignment.TopCenter)) {
+      // ── Top bar ──
+      StudioTopBar(
+          state = state,
+          onOpenDrawer = { viewModel.setDrawerOpen(true) },
+          onOpenModelPicker = { viewModel.openOverlay(ActiveOverlay.MODEL_PICKER) },
+          onNewChat = viewModel::startNewChat,
+          onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
+          onOpenFiles = { viewModel.openPanel(ActivePanel.FILES) },
+          onOpenGit = { viewModel.openPanel(ActivePanel.GIT) },
+      )
+
+      // ── Chat thread ──
+      Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        if (state.messages.isEmpty()) {
+          LazyColumn(
+              modifier = Modifier.fillMaxSize().testTag("chat_empty_scroll"),
+              contentPadding = PaddingValues(bottom = 20.dp),
+          ) {
+            item {
+              ChatEmptyState(
+                  showSetupBanner = state.showFirstRunSetupBanner,
+                  isSetupRunning = state.setup.isRunning,
+                  needsBundledApk = state.setup.needsBundledApk,
+                  activeModelLabel = state.selectedModel?.name ?: "OpenCode Free",
+                  activeWorkspaceName = shortWorkspaceLabel(state.activeWorkspacePath),
+                  onOpenSetup = { viewModel.openOverlay(ActiveOverlay.FIRST_RUN_SETUP) },
+                  onPickSuggestion = { prompt -> viewModel.updateComposer(prompt) },
+              )
+            }
+          }
+        } else {
+          LazyColumn(
+              state = listState,
+              modifier = Modifier.fillMaxSize().testTag("chat_messages_list"),
+              contentPadding = PaddingValues(top = 10.dp, bottom = 16.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            item(key = "session_pill") {
+              Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = state.activeSession?.title?.take(40) ?: "New session",
+                    style = MonoPillStyle,
+                    color = palette.faint,
+                    modifier =
+                        Modifier.clip(RoundedCornerShape(20.dp))
+                            .background(palette.surface2)
+                            .border(1.dp, palette.border, RoundedCornerShape(20.dp))
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+              }
+            }
+
+            itemsIndexed(state.messages, key = { _, m -> m.id }) { idx, msg ->
+              val isStreaming =
+                  state.isSessionBusy &&
+                      idx == state.messages.lastIndex &&
+                      msg is OpenCodeMessage.AssistantMessage
+              ChatMessageBubble(
+                  message = msg,
+                  isStreamingMessage = isStreaming,
+                  onCopyText = { text -> viewModel.copyToClipboard("OpencodeX", text, "Copied") },
+                  onEditAndResend = { text -> viewModel.updateComposer(text) },
+              )
+            }
+
+            if (state.sessionDiffs.isNotEmpty()) {
+              item(key = "workspace_diffs") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                  Text(
+                      text = "WORKSPACE CHANGES",
+                      style =
+                          TextStyle(
+                              fontFamily = JetBrainsMonoFamily,
+                              fontWeight = FontWeight.SemiBold,
+                              fontSize = 10.sp,
+                              letterSpacing = 1.4.sp,
+                          ),
+                      color = palette.muted,
+                      modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                  )
+                  WorkspaceDiffCard(diffs = state.sessionDiffs)
+                }
+              }
+            }
+          }
+        }
+
+        // Scroll-to-bottom pill
+        AnimatedVisibility(
+            visible = showScrollToBottom,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp),
+        ) {
+          Surface(
+              onClick = {
+                scope.launch {
+                  if (state.messages.isNotEmpty()) {
+                    listState.animateScrollToItem(state.messages.lastIndex)
+                  }
+                }
+              },
+              color = palette.surface3,
+              shape = CircleShape,
+              modifier =
+                  Modifier.size(38.dp)
+                      .border(1.dp, palette.borderStrong, CircleShape)
+                      .testTag("scroll_bottom_button"),
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                  imageVector = Icons.Outlined.ArrowDownward,
+                  contentDescription = stringResource(R.string.cd_scroll_bottom),
+                  tint = palette.textDim,
+                  modifier = Modifier.size(17.dp),
+              )
+            }
+          }
+        }
+
+        // Toast
+        AnimatedVisibility(
+            visible = !state.toastMessage.isNullOrBlank(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+        ) {
+          val msg = state.toastMessage.orEmpty()
+          val bg = if (state.toastIsError) palette.red.copy(alpha = 0.22f) else palette.surface3
+          val border = if (state.toastIsError) palette.red.copy(alpha = 0.45f) else palette.borderStrong
+          Text(
+              text = msg,
+              style = MaterialTheme.typography.bodySmall,
+              color = palette.text,
+              modifier =
+                  Modifier.clip(RoundedCornerShape(12.dp))
+                      .background(bg)
+                      .border(1.dp, border, RoundedCornerShape(12.dp))
+                      .padding(horizontal = 16.dp, vertical = 9.dp),
+          )
+        }
+      }
+
+      // ── Permissions ──
+      state.pendingPermissions.forEach { req ->
+        PermissionRequestCard(
+            request = req,
+            onReply = { decision -> viewModel.replyPermission(req, decision) },
+        )
+      }
+
+      // ── Composer ──
+      ComposerDock(
+          state = state,
+          onTextChange = viewModel::updateComposer,
+          onToggleMode = viewModel::toggleBuildPlanAgent,
+          onAttachFile = {
+            attachFileLauncher.launch(arrayOf("text/*", "application/json", "image/*", "*/*"))
+          },
+          onSend = { viewModel.sendPrompt() },
+          onStop = viewModel::interruptActiveSession,
+          onRemoveIngested = viewModel::removeIngestedFile,
+      )
+    }
+
+    // ── Drawer scrim + panel ──
+    AnimatedVisibility(
+        visible = state.drawerOpen,
+        enter = fadeIn(),
+        exit = fadeOut(),
+    ) {
+      Box(
+          modifier =
+              Modifier.fillMaxSize()
+                  .background(Color.Black.copy(alpha = 0.58f))
+                  .clickable { viewModel.setDrawerOpen(false) },
+      )
+    }
+    AnimatedVisibility(
+        visible = state.drawerOpen,
+        enter = slideInHorizontally(initialOffsetX = { -it }),
+        exit = slideOutHorizontally(targetOffsetX = { -it }),
+        modifier = Modifier.align(Alignment.CenterStart),
+    ) {
+      ConversationsDrawerPanel(
+          state = state,
+          onClose = { viewModel.setDrawerOpen(false) },
+          onSearchChange = viewModel::updateSearchQuery,
+          onNewChat = viewModel::startNewChat,
+          onSelectSession = viewModel::selectSession,
+          onDeleteSession = viewModel::deleteSession,
+          onSelectWorkspace = viewModel::selectWorkspaceFolder,
+          onCreateWorkspace = viewModel::createWorkspaceFolder,
+          onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
+          onExportChat = {
+            val md = viewModel.exportActiveSessionMarkdown()
+            if (md != null) {
+              viewModel.copyToClipboard("OpencodeX Session", md, "Session Markdown copied")
+              viewModel.setDrawerOpen(false)
+            } else {
+              viewModel.showToast("No messages to export yet", isError = true)
+            }
+          },
+      )
+    }
+
+    // ── Tool panel scrim ──
+    AnimatedVisibility(
+        visible = state.activePanel != ActivePanel.NONE,
+        enter = fadeIn(),
+        exit = fadeOut(),
+    ) {
+      Box(
+          modifier =
+              Modifier.fillMaxSize()
+                  .background(Color.Black.copy(alpha = 0.5f))
+                  .clickable { viewModel.closePanel() },
+      )
+    }
+
+    // ── Files panel ──
+    AnimatedVisibility(
+        visible = state.activePanel == ActivePanel.FILES,
+        enter = slideInHorizontally(initialOffsetX = { it }),
+        exit = slideOutHorizontally(targetOffsetX = { it }),
+        modifier = Modifier.align(Alignment.CenterEnd),
+    ) {
+      FilesPanel(
+          state = state.files,
+          workspaceRoot = state.activeWorkspacePath,
+          viewModel = viewModel,
+          onClose = viewModel::closePanel,
+      )
+    }
+
+    // ── Git panel ──
+    AnimatedVisibility(
+        visible = state.activePanel == ActivePanel.GIT,
+        enter = slideInHorizontally(initialOffsetX = { it }),
+        exit = slideOutHorizontally(targetOffsetX = { it }),
+        modifier = Modifier.align(Alignment.CenterEnd),
+    ) {
+      GitPanel(
+          state = state.git,
+          viewModel = viewModel,
+          onClose = viewModel::closePanel,
+      )
+    }
+  }
+
+  // ── Modal sheets ──
+  when (state.activeOverlay) {
+    ActiveOverlay.FIRST_RUN_SETUP -> {
+      FirstRunSetupSheet(
+          state = state,
+          onDismiss = viewModel::closeOverlay,
+          onRunSetup = viewModel::runFirstTimeSetupAndDownload,
+          onCheckLatestApk = viewModel::checkLatestBundledApk,
+          onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
+      )
+    }
+    ActiveOverlay.MODEL_PICKER -> {
+      ModelPickerSheet(
+          state = state,
+          onDismiss = viewModel::closeOverlay,
+          onSelectAgent = viewModel::selectAgent,
+          onSelectModel = viewModel::selectModel,
+          onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
+      )
+    }
+    ActiveOverlay.SETTINGS -> {
+      SettingsSheet(
+          state = state,
+          onDismiss = viewModel::closeOverlay,
+          onOpenSetup = { viewModel.openOverlay(ActiveOverlay.FIRST_RUN_SETUP) },
+          onStartEngine = viewModel::startLocalEngine,
+          onStopEngine = viewModel::stopLocalEngine,
+          onRestartEngine = viewModel::restartLocalEngine,
+          onReconnect = viewModel::reconnectNow,
+          onSetTheme = viewModel::setThemeMode,
+          onSaveRemoteUrl = viewModel::saveRemoteUrl,
+          onAddApiKey = { provider, key -> viewModel.addProviderApiKey(provider, key, provider) },
+          onDeleteCredential = viewModel::deleteCredential,
+          onCopyLogs = viewModel::copyEngineLogs,
+          onClearLogs = viewModel::clearEngineLogs,
+          onResetAll = viewModel::resetAllLocalSettings,
+      )
+    }
+    ActiveOverlay.NONE -> Unit
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Top bar
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+private fun StudioTopBar(
+    state: ChatUiState,
+    onOpenDrawer: () -> Unit,
+    onOpenModelPicker: () -> Unit,
+    onNewChat: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenFiles: () -> Unit,
+    onOpenGit: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  val statusColor =
+      when {
+        state.isServerConnected -> palette.green
+        state.engine.state is EngineState.Starting || state.setup.isRunning -> palette.amber
+        state.engine.state is EngineState.Error -> palette.red
+        else -> palette.faint
+      }
+  val statusLabel =
+      when {
+        state.isServerConnected -> "engine live"
+        state.engine.state is EngineState.Starting -> "starting…"
+        state.engine.state is EngineState.Error -> "engine error"
+        state.setup.isRunning -> "setting up…"
+        else -> "engine stopped"
+      }
+
+  Column(
+      modifier =
+          Modifier.fillMaxWidth()
+              .background(palette.surface.copy(alpha = 0.72f))
+              .statusBarsPadding(),
+  ) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      IconAction(
+          icon = Icons.Outlined.Menu,
+          contentDescription = stringResource(R.string.cd_open_drawer),
+          onClick = onOpenDrawer,
+      )
+      TerminalBrandBadge(size = 32.dp, cornerRadius = 10.dp, fontSizeSp = 11.5f)
+      Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+        Text(
+            text = "OpencodeX",
+            style =
+                TextStyle(
+                    fontFamily = PlusJakartaFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.5.sp,
+                ),
+            color = palette.text,
+            maxLines = 1,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Box(modifier = Modifier.size(7.dp).background(statusColor, CircleShape))
+          Text(
+              text = statusLabel,
+              style = MonoPillStyle,
+              color = palette.muted,
+              modifier = Modifier.padding(start = 5.dp),
+          )
+        }
+      }
+
+      IconAction(
+          icon = Icons.Outlined.AccountTree,
+          contentDescription = "Open Git panel",
+          onClick = onOpenGit,
+          active = state.activePanel == ActivePanel.GIT,
+      )
+      IconAction(
+          icon = Icons.Outlined.Folder,
+          contentDescription = "Open Files panel",
+          onClick = onOpenFiles,
+          active = state.activePanel == ActivePanel.FILES,
+      )
+      IconAction(
+          icon = Icons.Outlined.Add,
+          contentDescription = "New chat",
+          onClick = onNewChat,
+      )
+      IconAction(
+          icon = Icons.Outlined.Settings,
+          contentDescription = "Settings",
+          onClick = onOpenSettings,
+      )
+    }
+
+    // Model · mode pill row
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      val modeLabel =
+          state.selectedAgentId.replaceFirstChar { it.uppercase() }
+      Box(
+          modifier =
+              Modifier.weight(1f)
+                  .testTag("appbar_model_pill")
+                  .clip(RoundedCornerShape(9.dp))
+                  .background(palette.surface2)
+                  .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                  .clickable(onClick = onOpenModelPicker)
+                  .padding(horizontal = 10.dp, vertical = 5.dp),
+      ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Text(
+              text = modeLabel,
+              style =
+                  TextStyle(
+                      fontFamily = JetBrainsMonoFamily,
+                      fontWeight = FontWeight.SemiBold,
+                      fontSize = 11.sp,
+                      letterSpacing = 0.6.sp,
+                  ),
+              color = palette.accent,
+          )
+          Text(
+              text = "  ·  ${state.selectedModel?.name ?: if (state.isServerConnected) "auto (free)" else "setup needed"}",
+              style = MonoPillStyle,
+              color = palette.textDim,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+    }
+    Spacer(Modifier.height(8.dp))
+    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.border))
+  }
+}
+
+@Composable
+private fun IconAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    active: Boolean = false,
+) {
+  val palette = LocalOpencodePalette.current
+  Box(
+      modifier =
+          Modifier.size(38.dp)
+              .clip(CircleShape)
+              .background(if (active) palette.accentSoft else Color.Transparent)
+              .clickable(onClick = onClick),
+      contentAlignment = Alignment.Center,
+  ) {
+    Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        tint = if (active) palette.accent else palette.textDim,
+        modifier = Modifier.size(19.dp),
+    )
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Composer dock
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+private fun ComposerDock(
+    state: ChatUiState,
+    onTextChange: (String) -> Unit,
+    onToggleMode: () -> Unit,
+    onAttachFile: () -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+    onRemoveIngested: (dev.ocodex.ui.IngestedFile) -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+
+  Column(
+      modifier =
+          Modifier.fillMaxWidth()
+              .background(palette.surface.copy(alpha = 0.8f))
+              .navigationBarsPadding()
+              .imePadding()
+              .padding(horizontal = 12.dp, vertical = 8.dp),
+  ) {
+    // Ingested file chips
+    if (state.ingestedFiles.isNotEmpty()) {
+      val chipScroll = rememberScrollState()
+      Row(
+          modifier = Modifier.fillMaxWidth().horizontalScroll(chipScroll),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        state.ingestedFiles.forEach { file ->
+          Row(
+              modifier =
+                  Modifier.clip(RoundedCornerShape(8.dp))
+                      .background(palette.accentSoft)
+                      .border(1.dp, palette.accentSoftStrong, RoundedCornerShape(8.dp))
+                      .padding(start = 9.dp, top = 5.dp, bottom = 5.dp),
+              verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+                Icons.Outlined.Description,
+                contentDescription = null,
+                tint = palette.accent,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = file.displayName,
+                style = MonoPillStyle,
+                color = palette.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 5.dp),
+            )
+            Icon(
+                Icons.Outlined.Close,
+                contentDescription = "Remove ${file.displayName}",
+                tint = palette.muted,
+                modifier =
+                    Modifier.size(13.dp)
+                        .clickable { onRemoveIngested(file) }
+                        .padding(horizontal = 5.dp),
+            )
+          }
+        }
+      }
+      Spacer(Modifier.height(8.dp))
+    }
+
+    // Input row: > glyph + field + attach + send
+    Row(
+        modifier =
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.surface2)
+                .border(1.dp, palette.borderStrong, RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+      Text(
+          text = ">",
+          style =
+              TextStyle(
+                  fontFamily = JetBrainsMonoFamily,
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 15.sp,
+              ),
+          color = palette.accent,
+          modifier = Modifier.padding(bottom = 12.dp),
+      )
+      BasicTextField(
+          value = state.composerText,
+          onValueChange = onTextChange,
+          textStyle =
+              TextStyle(
+                  fontFamily = PlusJakartaFamily,
+                  fontSize = 14.5.sp,
+                  lineHeight = 20.sp,
+                  color = palette.text,
+              ),
+          cursorBrush = SolidColor(palette.accent),
+          maxLines = 5,
+          modifier =
+              Modifier.weight(1f)
+                  .padding(start = 9.dp, top = 10.dp, bottom = 10.dp)
+                  .testTag("composer_input"),
+          decorationBox = { inner ->
+            Box {
+              if (state.composerText.isEmpty()) {
+                Text(
+                    text = "Ask OpenCode to build anything…",
+                    style = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 14.sp, color = palette.faint),
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+              }
+              inner()
+            }
+          },
+      )
+      IconAction(
+          icon = Icons.Outlined.AttachFile,
+          contentDescription = "Attach file",
+          onClick = onAttachFile,
+      )
+      Box(
+          modifier =
+              Modifier.size(36.dp)
+                  .clip(RoundedCornerShape(11.dp))
+                  .background(
+                      when {
+                        state.isSending || state.isSessionBusy ->
+                            Brush.horizontalGradient(listOf(palette.surface3, palette.surface3))
+                        state.composerText.isNotBlank() ->
+                            Brush.horizontalGradient(
+                                listOf(palette.accent.copy(alpha = 0.85f), palette.accent),
+                            )
+                        else ->
+                            Brush.horizontalGradient(listOf(palette.surface3, palette.surface3))
+                      }
+                  )
+                  .clickable(
+                      enabled = state.composerText.isNotBlank() && !state.isSending,
+                      onClick = onSend,
+                  )
+                  .testTag("composer_send"),
+          contentAlignment = Alignment.Center,
+      ) {
+        if (state.isSessionBusy && !state.isSending) {
+          Icon(
+              Icons.Outlined.Stop,
+              contentDescription = "Stop generating",
+              tint = palette.red,
+              modifier = Modifier.size(18.dp).clickable(onClick = onStop),
+          )
+        } else {
+          Icon(
+              Icons.Outlined.Send,
+              contentDescription = "Send prompt",
+              tint =
+                  when {
+                    state.isSending -> palette.faint
+                    state.composerText.isNotBlank() -> Color(0xFF07110D)
+                    else -> palette.faint
+                  },
+              modifier = Modifier.size(16.dp),
+          )
+        }
+      }
+    }
+
+    // Mode toggle row
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Box(
+          modifier =
+              Modifier.testTag("composer_mode_toggle")
+                  .clip(RoundedCornerShape(9.dp))
+                  .background(palette.surface2)
+                  .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                  .clickable(onClick = onToggleMode)
+                  .padding(horizontal = 12.dp, vertical = 6.dp),
+      ) {
+        Text(
+            text = "Switch to ${if (state.selectedAgentId.equals("build", true)) "Plan" else "Build"}",
+            style =
+                TextStyle(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 11.sp,
+                ),
+            color = palette.accent,
+        )
+      }
+      Spacer(Modifier.weight(1f))
+      Text(
+          text = if (state.isSessionBusy) "OpenCode is working…" else "",
+          style = MonoPillStyle,
+          color = palette.muted,
+      )
+    }
+  }
+}
+

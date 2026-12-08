@@ -14,7 +14,8 @@
 - **Exact 10-Byte Package Relocation (`dev.ocodex`) + `targetSdk = 28`**: Swaps `com.termux` → `dev.ocodex` byte-for-byte without shifting ELF binary offsets, allowing native `execve()` inside `/data/data/dev.ocodex/files/usr/` on Android 10–16 (distributed via GitHub Releases / F-Droid).
 - **Real First-Install Setup & Download (`TermuxBootstrapManager` + `RuntimeSetupManager`)**: Lean ~15 MB APK! On first launch, downloads & patches Termux `bootstrap-aarch64.zip` (~32 MB), installs APT/dpkg auto-patching hooks (`99-ocodex-relocate` + `dpkg` wrapper), downloads & SHA-256 verifies native Android Bionic **OpenCode v2.4.6** (`bd-loser/opencode-bionic`, ~68 MB), and boots the Go Bridge + OpenCode automatically.
 - **OpenCode Login-Free System Preserved**: Highlights OpenCode's built-in **Free models (no login or API key needed)** right at the top of the model picker, with optional provider API keys via `/api/credential`.
-- **Modern Dark & Light Chat UI (`com.example.ui.chat.*`)**: Built with `Plus Jakarta Sans` + `JetBrains Mono`, frosted app bar with glowing `>_` badge and interactive model/mode pill, slide-in Conversations & Workspace drawer (with search & Markdown export), 2×2 starter cards, syntax-highlighted code blocks with Copy, Play-compliant `OpenDocument` file attach, and Dark/Light/System theme toggle.
+- **Modern Dark & Light Chat UI (`dev.ocodex.ui.chat.*`)**: Built with `Plus Jakarta Sans` + `JetBrains Mono`, frosted app bar with glowing `>_` badge and interactive model/mode pill, slide-in Conversations & Workspace drawer (with search & Markdown export), starter cards, syntax-highlighted code blocks with Copy, full-detail expandable tool-run cards (pretty JSON input, real output, errors, duration), colored diff cards, Play-compliant `OpenDocument` file/image ingest (files are copied into the workspace), and Dark/Light/System theme toggle.
+- **Workspace Tool Panels (v4)**: Slide-over **Files** panel (browse, search names & contents, create/rename/delete, mono-font code editor with save) and **Git** panel (clone by URL, branch/dirty status, commit, recent commits, colored working diff) — both served by the jail-resolved Go Bridge filesystem/git endpoints (`/api/bridge/fs/*`, `/api/bridge/git/*`, `/api/bridge/opencode/logs`).
 - **Deterministic Signing (No Random Keys)**:
   - **Debug APKs** always sign with the consistent project debug keystore (`debug.keystore.base64`).
   - **Release APKs** always sign with your single persistent upload keystore (`upload` alias) stored securely in GitHub Actions Secrets — never generated randomly.
@@ -34,10 +35,11 @@ OpencodeX/
 ├── scripts/
 │   └── build_bridge.sh         # Tests & cross-compiles libbridge.so into jniLibs/arm64-v8a/
 ├── app/
-│   ├── src/main/java/com/example/
+│   ├── src/main/java/dev/ocodex/
 │   │   ├── engine/             # TermuxBootstrapManager, RuntimeEnvironment, RuntimeSetupManager, EngineManager
-│   │   ├── opencode/           # Native OpenCode v2.4.6 REST API + SSE client (Bearer-authenticated via bridge)
-│   │   └── ui/                 # Midnight/Light OpenCode chat UI, ViewModel, drawer & setup/settings sheets
+│   │   ├── opencode/           # Native OpenCode v2.4.6 REST API + SSE client + bridge workspace client
+│   │   ├── ui/chat/            # Deep Dark Studio chat UI, ViewModel, drawer & setup/settings sheets
+│   │   └── ui/tools/           # Files & Git slide-over tool panels (browser/editor, clone/log/diff/commit)
 │   └── build.gradle.kts        # dev.ocodex (10 chars), targetSdk = 28, compileSdk = 36
 ├── docs/
 │   ├── KEYSTORE_SETUP.md       # First-time persistent release keystore setup guide

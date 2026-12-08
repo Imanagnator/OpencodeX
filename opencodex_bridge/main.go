@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,7 +23,7 @@ import (
 	"opencodex-bridge/pkg/workspace"
 )
 
-const bridgeVersion = "3.0.0"
+const bridgeVersion = "4.0.0"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -167,7 +168,40 @@ func runServer(args []string) int {
 
 	mux.HandleFunc("/api/bridge/files", requireAuth(wsSvc.HandleListFiles))
 	mux.HandleFunc("/api/bridge/exec", requireAuth(wsSvc.HandleExec))
+
+	// Filesystem tool endpoints (jail-resolved inside the app-private home)
+	mux.HandleFunc("/api/bridge/fs/read", requireAuth(wsSvc.HandleReadFile))
+	mux.HandleFunc("/api/bridge/fs/write", requireAuth(wsSvc.HandleWriteFile))
+	mux.HandleFunc("/api/bridge/fs/mkdir", requireAuth(wsSvc.HandleMkdir))
+	mux.HandleFunc("/api/bridge/fs/delete", requireAuth(wsSvc.HandleDeletePath))
+	mux.HandleFunc("/api/bridge/fs/rename", requireAuth(wsSvc.HandleRenamePath))
+	mux.HandleFunc("/api/bridge/fs/search", requireAuth(wsSvc.HandleSearchFiles))
+	mux.HandleFunc("/api/bridge/fs/upload", requireAuth(wsSvc.HandleUploadFile))
+	mux.HandleFunc("/api/bridge/fs/raw", requireAuth(wsSvc.HandleRawFile))
+
+	// Git tool endpoints
 	mux.HandleFunc("/api/bridge/git/status", requireAuth(wsSvc.HandleGitStatus))
+	mux.HandleFunc("/api/bridge/git/clone", requireAuth(wsSvc.HandleGitClone))
+	mux.HandleFunc("/api/bridge/git/log", requireAuth(wsSvc.HandleGitLog))
+	mux.HandleFunc("/api/bridge/git/diff", requireAuth(wsSvc.HandleGitDiff))
+	mux.HandleFunc("/api/bridge/git/commit", requireAuth(wsSvc.HandleGitCommit))
+
+	// Engine logs (ring buffer from the managed opencode serve process)
+	mux.HandleFunc("/api/bridge/opencode/logs", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		tail := 200
+		if v, err := strconv.Atoi(r.URL.Query().Get("tail")); err == nil && v > 0 && v <= 400 {
+			tail = v
+		}
+		st := mgr.Status(true)
+		logs := st.Logs
+		if len(logs) > tail {
+			logs = logs[len(logs)-tail:]
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"logs":    logs,
+			"running": st.Running,
+		})
+	}))
 
 	// AntiGem Path B relay: `/api/opencode/x/...` -> OpenCode `/api/...` (SSE-safe)
 	mux.HandleFunc("/api/opencode/x/", requireAuth(mgr.ServeProxy))

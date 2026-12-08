@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.0.0] - 2026-12-09
+
+### Changed
+- **Complete "Deep Dark Studio" UI redesign:** Replaced the v2.1.0 midnight-cobalt chat with a near-black studio canvas (`#0A0C10`), emerald accent (`#34D9A6`), sharper corner language, and emerald-glass user bubbles. Both dark and light palettes rebuilt around the same emerald identity; Dark / Light / System toggle preserved.
+- **Full agent detail in chat:** Every tool run now renders as a rich, expandable card (tool icon, live status chip, input summary, pretty-printed JSON input, real output block, error block, duration) with copy buttons on every block. Diff cards color added/removed lines. Reasoning ("Thinking") cards show thought duration and expand inline.
+- **Kotlin namespace renamed** from the placeholder `com.example` to `dev.ocodex` across all sources, tests and the Gradle namespace (applicationId stays `dev.ocodex`).
+
+### Added
+- **Files tool panel (slide-over):** Workspace file browser with folder navigation, new file / new folder creation, rename & delete, debounced name + content search, and a full mono-font code editor with save, dirty indicator, truncation and binary read-only handling.
+- **Git tool panel (slide-over):** Clone repositories by URL into the workspace (`git clone --progress` with live error output), branch + dirty status chips, commit box (`git add -A` + commit), recent commits list, and colored unified working-diff viewer. Gracefully explains when git is not installed yet.
+- **File & image ingest:** Attaching any file (up to 20 MB) now copies it into the active workspace under `attachments/` (auto-deduplicated names), shows it as a removable chip in the composer, references its workspace path in the prompt, and inlines text file contents in a fenced block for small text files.
+- **Expanded Go Bridge (`opencodex_bridge`, v4):** New jail-resolved filesystem endpoints (`/api/bridge/fs/read|write|mkdir|delete|rename|search|upload|raw` — atomic writes, 4 MB editor cap, symlink-escape protection, binary detection) and git endpoints (`/api/bridge/git/clone|log|diff|commit` alongside the existing `status`), plus an engine log tail endpoint (`/api/bridge/opencode/logs`). Existing `files`, `exec`, `git/status` and OpenCode relay endpoints unchanged.
+- **Go unit tests** for path jail (escape attempts blocked), write/read/delete roundtrip, binary detection, rename conflicts, protected-root deletion, search (name + content, `node_modules` skipped) and upload ingest.
+
 ## [3.0.0] - 2026-12-08
 
 ### Breaking Changes
