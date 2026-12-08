@@ -1,0 +1,120 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g., v1.0.0). Leave blank to use version.properties."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Debug + Release APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        id: meta
+        run: |
+          source version.properties
+          APP_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag_name }}"
+            if [ -z "$TAG" ]; then
+              TAG="v${APP_VERSION}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify persistent keystore secrets are present
+        env:
+          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.STORE_PASSWORD != '' }}
+          HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
+        run: |
+          if [ "$HAS_KEYSTORE" != "true" ] || [ "$HAS_STORE_PASS" != "true" ] || [ "$HAS_KEY_PASS" != "true" ]; then
+            echo "::error::Missing persistent release keystore secrets (RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD). Refusing to generate a random key. Follow docs/KEYSTORE_SETUP.md first."
+            exit 1
+          fi
+          if [ ! -f debug.keystore.base64 ]; then
+            echo "::error::Missing debug.keystore.base64. Refusing to generate a random debug key."
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode deterministic debug and persistent release keystores
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          base64 --decode debug.keystore.base64 > debug.keystore
+          echo "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > my-upload-key.jks
+          keytool -list -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload > /dev/null
+
+      - name: Run unit tests and build both Debug and Release APKs
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+
+      - name: Prepare release artifacts and checksums
+        run: |
+          mkdir -p dist/release-bundle
+          TAG="${{ steps.meta.outputs.tag }}"
+          DEBUG_APK="OpencodeX-${TAG}-debug.apk"
+          RELEASE_APK="OpencodeX-${TAG}-release.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/release-bundle/${DEBUG_APK}"
+          cp app/build/outputs/apk/release/app-release.apk "dist/release-bundle/${RELEASE_APK}"
+          (cd dist/release-bundle && sha256sum "${DEBUG_APK}" "${RELEASE_APK}" > checksums-sha256.txt)
+          ls -lh dist/release-bundle/
+
+      - name: Clean up decoded keystores
+        if: always()
+        run: rm -f debug.keystore my-upload-key.jks
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpencodeX-${{ steps.meta.outputs.tag }}-apks
+          path: dist/release-bundle/
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: OpencodeX ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/release-bundle/*.apk
+            dist/release-bundle/checksums-sha256.txt
