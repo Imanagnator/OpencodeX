@@ -999,7 +999,7 @@ fun SettingsSheet(
         }
       }
       TextButton(onClick = { onSaveRemotePassword(remotePassword) }, enabled = remotePassword != state.providerConfig.remoteServerPassword) {
-        Icon(Icons.Outlined.Check, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+        Icon(Icons.Filled.Check, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
         Text("  Apply password", color = palette.textDim)
       }
 
