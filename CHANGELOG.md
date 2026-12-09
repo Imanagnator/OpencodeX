@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.2.1] - 2026-12-09
+
+### Fixed
+- **App force-closed immediately on launch (v4.2.0 regression).** The one-time feature tour loaded the app icon with Compose's `painterResource(R.mipmap.ic_launcher)`. On Android 8.0+ that resource resolves to the `<adaptive-icon>` XML (an `AdaptiveIconDrawable`), and `painterResource` only supports raster and vector drawables — for anything else it throws `IllegalStateException: Only VectorDrawables and rasterized drawables can be loaded via painterResource`. Since `minSdk` is 26 and the tour is the very first screen whenever `onboarding_completed` is unset (every fresh install and every device upgrading from v4.1.1 or earlier), the throw hit during the first composition and killed the app before anything rendered. The tour now renders a dedicated plain raster copy of the uploaded artwork (`drawable-nodpi/ic_launcher_full.png`); the launcher icons themselves are untouched.
+
+### Verified
+- `painterResource` is used with `R.mipmap.*` nowhere else in the codebase (repo-wide grep, single former call site); all shipped launcher/notification PNGs validated as well-formed images; adaptive-icon XML references (`ic_launcher_background` vector, foreground/monochrome bitmaps) are consumed only by the system launcher, which supports adaptive icons natively.
+
 ## [4.2.0] - 2026-12-09
 
 ### Added

@@ -312,7 +312,13 @@ private fun TourWelcomePage() {
   val palette = LocalOpencodePalette.current
   Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
     Image(
-        painter = painterResource(R.mipmap.ic_launcher),
+        // v4.2.1 crash fix: `painterResource` cannot load `<adaptive-icon>` resources —
+        // on API 26+ `R.mipmap.ic_launcher` resolves to an AdaptiveIconDrawable and
+        // painterResource() throws IllegalStateException for anything that is not a
+        // raster or vector drawable. This tour is the very first screen after a fresh
+        // install, so that throw force-closed the app on launch. Render the plain
+        // raster copy of the artwork instead; the launcher icons are untouched.
+        painter = painterResource(R.drawable.ic_launcher_full),
         contentDescription = "OpencodeX",
         modifier =
             Modifier.size(104.dp)
