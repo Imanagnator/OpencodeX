@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.3.0] - 2026-12-10
+
+### Fixed
+- **Chat thread order was upside-down (the "1 > 2 > 3" bug).** The OpenCode server answers `GET /session/:id/message` NEWEST-FIRST and the app rendered that list top-to-bottom, so sending "1", "2", "3" in order displayed "3" at the top and "1" just above the composer (user screenshot on v4.2.2). Every server-ordered message list is now normalized to chronological order — oldest at the top, newest at the bottom — at the single ViewModel boundary that loads session messages. Because the whole thread now ends with the newest message, the streaming indicator, the auto-follow scroll and the export action are all automatically correct again (previously the streaming state could even attach to the OLDEST bubble, since it keyed off `lastIndex` of the reversed list). Stable sort keeps messages with tied/missing timestamps in their server order instead of jumping.
+
+### Added
+- **Real Exit button — "Exit OpencodeX (close everything)".** In the conversations drawer footer and in Settings → Reset & exit, behind a confirm dialog. It is a genuine full exit, not "move to back": cancels any in-flight reply, disconnects the SSE stream, stops the local engine (the Go bridge's SIGTERM handler shuts the native OpenCode server down first), stops the foreground service, removes its notification, then finishes the task and ends the app process (`exitProcess(0)`). Idempotent — safe in BYOAK direct mode when no engine is running. Workspace, chats and API keys stay saved on the device.
+- **Official OpencodeX logo inside the app.** The in-app brand mark (top bar, drawer header, chat empty state, full-screen Settings header) now renders the robot artwork — the plain raster copy of the launcher icon — instead of the former generic `>_` terminal glyph, so the app's inner logo matches the launcher icon.
+- **Settings footer version line** (`OpencodeX v4.3.0 · local Go bridge on 127.0.0.1:1244`) so users can report the exact build.
+
+### Improved
+- **Composer Stop button is now a real button.** While a reply streams, the whole 36dp send slot becomes the Stop button (red-tinted, bordered) — previously only the 18dp icon inside it was clickable, a tap target far too small on a phone.
+- **Scroll-to-bottom pill off-by-one fix.** It targeted `threadMessages.lastIndex` in a list whose index 0 is the session pill, so it landed one bubble short of the newest message; it now targets the true last item of the list (also covering the workspace-changes card).
+- **Export chat availability in BYOAK mode.** The drawer's Export action used to be permanently disabled in BYOAK direct mode (it checked the engine session messages only); it now checks the thread that is actually visible.
+
+### Verified
+- Engine boot remains single-flight (v4.2.2 fix untouched); the exit path reuses the same idempotent `stopEngine()`, so repeated stops cannot resurrect the v4.1.x "Local Go bridge & OpenCode stopped." spam.
+- The full-exit sequence ends with `exitProcess(0)` only AFTER the engine and service are stopped, so no bridge, OpenCode or `opencode-pty` process is orphaned (the bridge's signal handler stops OpenCode before exiting).
+
 ## [4.2.2] - 2026-12-09
 
 ### Fixed

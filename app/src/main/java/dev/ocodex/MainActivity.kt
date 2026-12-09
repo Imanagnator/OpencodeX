@@ -20,6 +20,7 @@ import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.ui.OpencodeXViewModel
 import dev.ocodex.ui.chat.OpencodeChatScreen
 import dev.ocodex.ui.theme.OpencodeXTheme
+import kotlin.system.exitProcess
 
 class MainActivity : ComponentActivity() {
   private val viewModel: OpencodeXViewModel by viewModels()
@@ -47,6 +48,18 @@ class MainActivity : ComponentActivity() {
 
     setContent {
       val state by viewModel.uiState.collectAsStateWithLifecycle()
+      // v4.3.0: Exit button handshake — by the time this flag is set, the
+      // ViewModel has already stopped the in-flight reply, the SSE stream, the
+      // local engine (bridge SIGTERM also shuts OpenCode down), the foreground
+      // service and its notification. Finish the task and end the process so
+      // nothing keeps running in the background.
+      val exitRequested by viewModel.exitRequested.collectAsStateWithLifecycle()
+      LaunchedEffect(exitRequested) {
+        if (exitRequested) {
+          finishAffinity()
+          exitProcess(0)
+        }
+      }
       val themeMode = state.providerConfig.themeMode
       val systemDark = isSystemInDarkTheme()
       val useDark =

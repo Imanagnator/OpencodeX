@@ -283,8 +283,12 @@ fun OpencodeChatScreen(
           Surface(
               onClick = {
                 scope.launch {
+                  // v4.3.0: target the true LAST item of the LazyColumn — the
+                  // message list is preceded by the session pill (index 0), so
+                  // scrolling to threadMessages.lastIndex landed one bubble too
+                  // early. totalItemsCount also covers the workspace-diffs item.
                   if (state.threadMessages.isNotEmpty()) {
-                    listState.animateScrollToItem(state.threadMessages.lastIndex)
+                    listState.animateScrollToItem(listState.layoutInfo.totalItemsCount - 1)
                   }
                 }
               },
@@ -411,6 +415,7 @@ fun OpencodeChatScreen(
               viewModel.showToast("No messages to export yet", isError = true)
             }
           },
+          onExitApp = viewModel::exitApplication,
       )
     }
 
@@ -502,6 +507,7 @@ fun OpencodeChatScreen(
           onCopyLogs = viewModel::copyEngineLogs,
           onClearLogs = viewModel::clearEngineLogs,
           onResetAll = viewModel::resetAllLocalSettings,
+          onExitApp = viewModel::exitApplication,
       )
     }
     ActiveOverlay.WELCOME -> {
@@ -865,15 +871,23 @@ private fun ComposerDock(
           contentDescription = "Attach file",
           onClick = onAttachFile,
       )
+      // v4.3.0: while a reply is streaming (session busy, our own POST already
+      // finished) the send slot becomes a full-size Stop button.
+      val stopMode = state.isSessionBusy && !state.isSending
       Box(
           modifier =
               Modifier.size(36.dp)
                   .clip(RoundedCornerShape(11.dp))
                   .background(
                       when {
-                        state.isSending || state.isSessionBusy ->
-                            Brush.horizontalGradient(listOf(palette.surface3, palette.surface3))
-                        state.composerText.isNotBlank() ->
+                        // v4.3.0: while a reply streams the whole 36dp box IS the
+                        // Stop button — previously only the 18dp icon inside was
+                        // clickable, a tap target far too small on a phone.
+                        stopMode ->
+                            Brush.horizontalGradient(
+                                listOf(palette.red.copy(alpha = 0.22f), palette.red.copy(alpha = 0.12f)),
+                            )
+                        state.composerText.isNotBlank() && !state.isSending ->
                             Brush.horizontalGradient(
                                 listOf(palette.accent.copy(alpha = 0.85f), palette.accent),
                             )
@@ -881,19 +895,24 @@ private fun ComposerDock(
                             Brush.horizontalGradient(listOf(palette.surface3, palette.surface3))
                       }
                   )
+                  .border(
+                      1.dp,
+                      if (stopMode) palette.red.copy(alpha = 0.45f) else Color.Transparent,
+                      RoundedCornerShape(11.dp),
+                  )
                   .clickable(
-                      enabled = state.composerText.isNotBlank() && !state.isSending,
-                      onClick = onSend,
+                      enabled = stopMode || (state.composerText.isNotBlank() && !state.isSending),
+                      onClick = if (stopMode) onStop else onSend,
                   )
                   .testTag("composer_send"),
           contentAlignment = Alignment.Center,
       ) {
-        if (state.isSessionBusy && !state.isSending) {
+        if (stopMode) {
           Icon(
               Icons.Outlined.Stop,
-              contentDescription = "Stop generating",
+              contentDescription = stringResource(R.string.cd_stop_streaming),
               tint = palette.red,
-              modifier = Modifier.size(18.dp).clickable(onClick = onStop),
+              modifier = Modifier.size(19.dp),
           )
         } else {
           Icon(

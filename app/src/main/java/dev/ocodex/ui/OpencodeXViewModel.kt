@@ -253,6 +253,13 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private val _uiState = MutableStateFlow(ChatUiState())
   val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
+  // v4.3.0: full-exit handshake. The ViewModel owns everything that must be
+  // stopped (engine, service, notification, in-flight reply); MainActivity
+  // observes this flag and then finishes the task and ends the process — a
+  // composable can neither finish the activity nor call exitProcess cleanly.
+  private val _exitRequested = MutableStateFlow(false)
+  val exitRequested: StateFlow<Boolean> = _exitRequested.asStateFlow()
+
   private val apiClient =
       OpenCodeApiClient(
           baseUrlProvider = { _uiState.value.activeEndpointUrl },
@@ -485,6 +492,29 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   fun restartLocalEngine() {
     disconnectSse()
     OpenCodeForegroundService.restart(appContext)
+  }
+
+  /**
+   * v4.3.0: the Exit button — a REAL full exit, not a "move task to back":
+   * 1. cancel any in-flight reply (BYOAK stream or engine session interrupt),
+   * 2. disconnect the live SSE stream,
+   * 3. stop the local engine — `stopEngine()` destroys the bridge process; the
+   *    Go bridge's SIGTERM handler shuts the native OpenCode server down first,
+   * 4. stop the foreground service and remove its notification,
+   * then flip `exitRequested` so MainActivity finishes the task and ends the
+   * process. Every step is idempotent, so exiting while the engine is already
+   * stopped (BYOAK direct chat) is safe.
+   */
+  fun exitApplication() {
+    if (_exitRequested.value) return
+    viewModelScope.launch {
+      runCatching { stopActiveReply() }
+      disconnectSse()
+      runCatching { OpenCodeEngineManager.stopEngine() }
+      runCatching { OpenCodeForegroundService.stop(appContext) }
+      runCatching { OpenCodeForegroundService.cancelNotification(appContext) }
+      _exitRequested.value = true
+    }
   }
 
   fun clearEngineLogs() {
@@ -841,7 +871,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     val diffs = runCatching { apiClient.getSessionDiffs(sessionId) }.getOrDefault(emptyList())
     _uiState.update { current ->
       if (current.activeSessionId == sessionId) {
-        current.copy(messages = msgs, sessionDiffs = diffs)
+        current.copy(messages = msgs.sortedChronologically(), sessionDiffs = diffs)
       } else {
         current
       }
@@ -2357,3 +2387,16 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     super.onCleared()
   }
 }
+
+/**
+ * v4.3.0 chat-order fix: the OpenCode server answers `GET /session/:id/message`
+ * NEWEST-FIRST, and the thread UI renders the list top-to-bottom — so sending
+ * "1", "2", "3" displayed "3" at the top and "1" above the composer. Every
+ * server-ordered list is normalized to chronological order (oldest at the top,
+ * newest at the bottom — like every chat app) exactly once, at this boundary.
+ * `sortedBy` is a stable sort, so messages whose timestamps tie or are missing
+ * keep their server-relative order instead of jumping around; SSE-appended
+ * messages already arrive in arrival order and are appended at the end.
+ */
+private fun List<OpenCodeMessage>.sortedChronologically(): List<OpenCodeMessage> =
+    sortedBy { it.createdAtMs }

@@ -1,6 +1,7 @@
 package dev.ocodex.ui.chat
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -57,8 +59,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -70,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ocodex.R
 import dev.ocodex.opencode.OpenCodeAssistantPart
 import dev.ocodex.opencode.OpenCodeFileDiff
 import dev.ocodex.opencode.OpenCodeForm
@@ -93,34 +98,32 @@ import java.util.Locale
 // Brand badge
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * The OpencodeX brand mark shown in the app UI (top bar, drawer header, empty
+ * state, settings header). v4.3.0: renders the official OpencodeX robot
+ * artwork — the plain raster copy of the launcher icon — instead of the former
+ * generic ">_" terminal glyph, so the logo inside the app matches the launcher
+ * icon. Kept as one composable so every surface updates together.
+ */
 @Composable
 fun TerminalBrandBadge(
     size: androidx.compose.ui.unit.Dp,
     cornerRadius: androidx.compose.ui.unit.Dp,
-    fontSizeSp: Float,
+    @Suppress("UNUSED_PARAMETER") fontSizeSp: Float = 0f,
 ) {
   val palette = LocalOpencodePalette.current
   Box(
       modifier =
           Modifier.size(size)
-              .background(
-                  androidx.compose.ui.graphics.Brush.linearGradient(
-                      colors = listOf(palette.logoBgStart, palette.logoBgEnd),
-                  ),
-                  RoundedCornerShape(cornerRadius),
-              )
+              .clip(RoundedCornerShape(cornerRadius))
               .border(1.dp, palette.logoBorder, RoundedCornerShape(cornerRadius)),
       contentAlignment = Alignment.Center,
   ) {
-    Text(
-        text = ">_",
-        style =
-            androidx.compose.ui.text.TextStyle(
-                fontFamily = JetBrainsMonoFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = fontSizeSp.sp,
-            ),
-        color = palette.accent,
+    Image(
+        painter = painterResource(R.drawable.ic_launcher_full),
+        contentDescription = "OpencodeX logo",
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
     )
   }
 }

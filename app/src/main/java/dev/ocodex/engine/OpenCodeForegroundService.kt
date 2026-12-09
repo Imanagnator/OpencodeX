@@ -188,5 +188,16 @@ class OpenCodeForegroundService : Service() {
       val intent = Intent(context, OpenCodeForegroundService::class.java).setAction(ACTION_STOP)
       runCatching { context.startService(intent) }
     }
+
+    /**
+     * v4.3.0: removes the engine notification immediately. Used by the Exit
+     * button — startService(ACTION_STOP) is async and the app process may end
+     * before the service handles it, so the notification is cancelled directly
+     * by its fixed ID (cancelling a non-existent notification is a no-op).
+     */
+    fun cancelNotification(context: Context) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      runCatching { nm?.cancel(NOTIFICATION_ID) }
+    }
   }
 }

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.EngineSnapshot
@@ -186,6 +188,9 @@ private fun StudioFullScreen(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+      // v4.3.0: the official OpencodeX robot logo leads the full-screen header.
+      TerminalBrandBadge(size = 27.dp, cornerRadius = 8.dp)
+      Spacer(Modifier.width(10.dp))
       Column(modifier = Modifier.weight(1f)) {
         Text(
             text = title,
@@ -251,10 +256,14 @@ fun ConversationsDrawerPanel(
     onCreateWorkspace: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onExportChat: () -> Unit,
+    onExitApp: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   var showCreateWorkspace by rememberSaveable { mutableStateOf(false) }
   var deleteCandidate by remember { mutableStateOf<OpenCodeSession?>(null) }
+  // v4.3.0: Exit confirmation — exiting stops the engine & service and ends
+  // the process, so it must never fire from a stray tap.
+  var confirmExit by remember { mutableStateOf(false) }
 
   Box(modifier = Modifier.fillMaxSize()) {
     Column(
@@ -482,7 +491,7 @@ fun ConversationsDrawerPanel(
         TextButton(
             onClick = onExportChat,
             modifier = Modifier.weight(1f),
-            enabled = state.messages.isNotEmpty(),
+            enabled = state.messages.isNotEmpty() || state.byoakMessages.isNotEmpty(),
         ) {
           Icon(Icons.Outlined.IosShare, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
           Text("  Export chat", color = palette.textDim)
@@ -494,6 +503,34 @@ fun ConversationsDrawerPanel(
           Icon(Icons.Outlined.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
           Text("  New folder", color = palette.accent)
         }
+      }
+
+      // v4.3.0: real Exit button — stops the engine, bridge, service and its
+      // notification, then closes the app completely (not just “move to back”).
+      Row(
+          modifier =
+              Modifier.fillMaxWidth()
+                  .padding(horizontal = 14.dp)
+                  .padding(bottom = 6.dp)
+                  .clip(RoundedCornerShape(12.dp))
+                  .background(palette.red.copy(alpha = 0.08f))
+                  .border(1.dp, palette.red.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                  .clickable { confirmExit = true }
+                  .padding(horizontal = 14.dp, vertical = 11.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(
+            Icons.Outlined.PowerSettingsNew,
+            contentDescription = null,
+            tint = palette.red,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            "Exit OpencodeX (close everything)",
+            style = MaterialTheme.typography.labelLarge,
+            color = palette.red,
+            modifier = Modifier.padding(start = 8.dp),
+        )
       }
     }
 
@@ -519,6 +556,21 @@ fun ConversationsDrawerPanel(
           onConfirm = {
             deleteCandidate = null
             onDeleteSession(session.id)
+          },
+      )
+    }
+    if (confirmExit) {
+      ConfirmDialog(
+          title = "Exit OpencodeX?",
+          body =
+              "The local engine, Go bridge, notification and the app process are all " +
+                  "stopped — the app closes completely. Your workspace, chats and API keys stay saved on the device.",
+          confirmLabel = "Exit",
+          danger = true,
+          onDismiss = { confirmExit = false },
+          onConfirm = {
+            confirmExit = false
+            onExitApp()
           },
       )
     }
@@ -937,6 +989,7 @@ fun SettingsSheet(
     onCopyLogs: () -> Unit,
     onClearLogs: () -> Unit,
     onResetAll: () -> Unit,
+    onExitApp: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   var remoteUrl by rememberSaveable { mutableStateOf(state.providerConfig.remoteServerUrl) }
@@ -951,6 +1004,8 @@ fun SettingsSheet(
   var showCustomKey by rememberSaveable { mutableStateOf(false) }
   var customModels by rememberSaveable { mutableStateOf("") }
   var confirmReset by remember { mutableStateOf(false) }
+  // v4.3.0: full-exit entry point in Settings (same handshake as the drawer).
+  var confirmExit by remember { mutableStateOf(false) }
 
   StudioFullScreen(
       title = "Settings",
@@ -1385,7 +1440,7 @@ fun SettingsSheet(
       }
 
       // ── Danger zone ──
-      SettingsSection("Reset")
+      SettingsSection("Reset & exit")
       TextButton(onClick = onReplayIntro) {
         Icon(Icons.Outlined.Info, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
         Text("  Show intro tour again", color = palette.textDim)
@@ -1393,6 +1448,23 @@ fun SettingsSheet(
       TextButton(onClick = { confirmReset = true }) {
         Text("Reset all local settings…", color = palette.red)
       }
+      // v4.3.0: real Exit button — stops the engine, bridge, service and its
+      // notification, then closes the app process completely.
+      TextButton(onClick = { confirmExit = true }) {
+        Icon(
+            Icons.Outlined.PowerSettingsNew,
+            contentDescription = null,
+            tint = palette.red,
+            modifier = Modifier.size(14.dp),
+        )
+        Text("  Exit OpencodeX (close everything)", color = palette.red)
+      }
+      Spacer(Modifier.height(8.dp))
+      Text(
+          text = "OpencodeX v${BuildConfig.VERSION_NAME} · local Go bridge on 127.0.0.1:${BuildConfig.BRIDGE_PORT}",
+          style = MonoPillStyle,
+          color = palette.faint,
+      )
       Spacer(Modifier.height(16.dp))
     }
   }
@@ -1407,6 +1479,21 @@ fun SettingsSheet(
         onConfirm = {
           confirmReset = false
           onResetAll()
+        },
+    )
+  }
+  if (confirmExit) {
+    ConfirmDialog(
+        title = "Exit OpencodeX?",
+        body =
+            "The local engine, Go bridge, notification and the app process are all " +
+                "stopped — the app closes completely. Your workspace, chats and API keys stay saved on the device.",
+        confirmLabel = "Exit",
+        danger = true,
+        onDismiss = { confirmExit = false },
+        onConfirm = {
+          confirmExit = false
+          onExitApp()
         },
     )
   }
