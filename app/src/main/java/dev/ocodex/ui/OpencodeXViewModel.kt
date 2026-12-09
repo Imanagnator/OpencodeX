@@ -355,6 +355,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       ActiveOverlay.FIRST_RUN_SETUP -> {
         RuntimeSetupManager.syncInitialState(appContext)
       }
+      // The tour drives its own state; nothing to pre-load here.
+      ActiveOverlay.WELCOME -> Unit
       ActiveOverlay.NONE -> Unit
     }
   }
