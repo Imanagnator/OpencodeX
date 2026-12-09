@@ -28,7 +28,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
@@ -340,7 +342,7 @@ fun ConversationsDrawerPanel(
                       enabled = state.isServerConnected && state.messages.isNotEmpty(),
                   ) {
                     Icon(
-                        Icons.Outlined.Compress,
+                        Icons.Outlined.Clear,
                         contentDescription = "Compact conversation context",
                         tint = palette.faint,
                         modifier = Modifier.size(15.dp),
@@ -351,7 +353,7 @@ fun ConversationsDrawerPanel(
                       enabled = state.isServerConnected && state.messages.isNotEmpty(),
                   ) {
                     Icon(
-                        Icons.Outlined.CallSplit,
+                        Icons.Outlined.AccountTree,
                         contentDescription = "Fork conversation",
                         tint = palette.faint,
                         modifier = Modifier.size(15.dp),
