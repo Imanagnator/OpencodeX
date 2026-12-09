@@ -380,6 +380,89 @@ object OpenCodeJsonParser {
     )
   }
 
+  // ---- Forms (agent questions) & commands ----
+
+  /** Parses `GET /api/form` → `{data: [Form.Info...]}` (or a bare array). */
+  fun parseForms(rawJson: String): List<OpenCodeForm> {
+    val arr = extractArray(rawJson) ?: return emptyList()
+    val result = mutableListOf<OpenCodeForm>()
+    for (i in 0 until arr.length()) {
+      val obj = arr.optJSONObject(i) ?: continue
+      parseFormObject(obj)?.let { result += it }
+    }
+    return result
+  }
+
+  fun parseFormObject(obj: JSONObject): OpenCodeForm? {
+    val id = obj.optString("id").ifBlank { return null }
+    val sessionID = obj.optString("sessionID").ifBlank { return null }
+    val fields = mutableListOf<OpenCodeFormField>()
+    val fieldsArr = obj.optJSONArray("fields")
+    if (fieldsArr != null) {
+      for (i in 0 until fieldsArr.length()) {
+        val f = fieldsArr.optJSONObject(i) ?: continue
+        parseFormFieldObject(f)?.let { fields += it }
+      }
+    }
+    return OpenCodeForm(
+        id = id,
+        sessionID = sessionID,
+        title = obj.optString("title", "Agent question").ifBlank { "Agent question" },
+        fields = fields,
+    )
+  }
+
+  private fun parseFormFieldObject(f: JSONObject): OpenCodeFormField? {
+    val key = f.optString("key").ifBlank { return null }
+    val type = f.optString("type", "string")
+    val options = mutableListOf<OpenCodeFormOption>()
+    val optArr = f.optJSONArray("options")
+    if (optArr != null) {
+      for (j in 0 until optArr.length()) {
+        val o = optArr.optJSONObject(j) ?: continue
+        val value = o.optString("value").ifBlank { continue }
+        options += OpenCodeFormOption(
+            value = value,
+            label = o.optString("label", value),
+            description = o.optString("description", ""),
+        )
+      }
+    }
+    val defaultRaw = f.opt("default")
+    val defaultValue = when (defaultRaw) {
+      null, JSONObject.NULL -> ""
+      is JSONArray -> (0 until defaultRaw.length()).joinToString(",") { defaultRaw.optString(it) }
+      else -> defaultRaw.toString()
+    }
+    return OpenCodeFormField(
+        key = key,
+        type = type,
+        title = f.optString("title", key).ifBlank { key },
+        description = f.optString("description", ""),
+        required = f.optBoolean("required", false),
+        hidden = f.optBoolean("hidden", false),
+        placeholder = f.optString("placeholder", ""),
+        defaultValue = defaultValue,
+        options = options,
+        allowMultiple = type.equals("multiselect", ignoreCase = true),
+        minSelections = if (f.has("minItems") && !f.isNull("minItems")) f.optInt("minItems") else null,
+        maxSelections = if (f.has("maxItems") && !f.isNull("maxItems")) f.optInt("maxItems") else null,
+        externalUrl = f.optString("url", ""),
+    )
+  }
+
+  /** Parses `GET /api/command` → `{data: [{name, description?}...]}` (or a bare array). */
+  fun parseCommands(rawJson: String): List<OpenCodeCommand> {
+    val arr = extractArray(rawJson) ?: return emptyList()
+    val result = mutableListOf<OpenCodeCommand>()
+    for (i in 0 until arr.length()) {
+      val obj = arr.optJSONObject(i) ?: continue
+      val name = obj.optString("name").ifBlank { continue }
+      result += OpenCodeCommand(name = name, description = obj.optString("description", ""))
+    }
+    return result
+  }
+
   fun parseCredentials(rawJson: String): List<OpenCodeCredential> {
     val arr = extractArray(rawJson) ?: return emptyList()
     val result = mutableListOf<OpenCodeCredential>()
@@ -565,6 +648,25 @@ object OpenCodeJsonParser {
               sessionID = payload.optString("sessionID"),
               requestID = payload.optString("requestID"),
               reply = payload.optString("reply", ""),
+          )
+      "form.created" -> {
+        val formObj = payload.optJSONObject("form")
+        if (formObj != null) {
+          parseFormObject(formObj)?.let { OpenCodeSseEvent.FormCreated(it) }
+              ?: OpenCodeSseEvent.Unknown(type)
+        } else {
+          OpenCodeSseEvent.Unknown(type)
+        }
+      }
+      "form.replied" ->
+          OpenCodeSseEvent.FormReplied(
+              formID = payload.optString("id"),
+              sessionID = payload.optString("sessionID"),
+          )
+      "form.cancelled" ->
+          OpenCodeSseEvent.FormCancelled(
+              formID = payload.optString("id"),
+              sessionID = payload.optString("sessionID"),
           )
       "model.updated", "agent.updated", "credential.updated", "credential.switched" ->
           OpenCodeSseEvent.CatalogUpdated(type)

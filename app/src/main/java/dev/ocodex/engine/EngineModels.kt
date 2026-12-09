@@ -67,6 +67,7 @@ data class ProviderConfig(
     val geminiApiKey: String = "",
     val openRouterApiKey: String = "",
     val remoteServerUrl: String = "",
+    val remoteServerPassword: String = "",
     val activeWorkspacePath: String = "",
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val setupCompleted: Boolean = false,

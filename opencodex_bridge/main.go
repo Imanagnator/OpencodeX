@@ -23,7 +23,7 @@ import (
 	"opencodex-bridge/pkg/workspace"
 )
 
-const bridgeVersion = "4.0.1"
+const bridgeVersion = "4.1.0"
 
 func main() {
 	if len(os.Args) > 1 {

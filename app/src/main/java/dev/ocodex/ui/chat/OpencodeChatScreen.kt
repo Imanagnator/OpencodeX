@@ -292,7 +292,15 @@ fun OpencodeChatScreen(
         }
       }
 
-      // ── Permissions ──
+      // ── Agent questions (forms) & permissions ──
+      state.pendingForms.forEach { form ->
+        FormRequestCard(
+            form = form,
+            onReply = { answers -> viewModel.replyForm(form, answers) },
+            onCancel = { viewModel.cancelForm(form) },
+        )
+      }
+
       state.pendingPermissions.forEach { req ->
         PermissionRequestCard(
             request = req,
@@ -308,7 +316,19 @@ fun OpencodeChatScreen(
           onAttachFile = {
             attachFileLauncher.launch(arrayOf("text/*", "application/json", "image/*", "*/*"))
           },
-          onSend = { viewModel.sendPrompt() },
+          onCommandPick = viewModel::updateComposer,
+          onSend = {
+            // A leading slash runs a registered OpenCode command (TUI parity):
+            // "/init", "/review fix the parser", etc.
+            val text = state.composerText.trim()
+            if (text.startsWith("/") && text.length > 1) {
+              val name = text.drop(1).substringBefore(' ').trim()
+              val args = text.drop(1).substringAfter(' ', "").trim()
+              viewModel.runCommand(name, args)
+            } else {
+              viewModel.sendPrompt()
+            }
+          },
           onStop = viewModel::interruptActiveSession,
           onRemoveIngested = viewModel::removeIngestedFile,
       )
@@ -340,6 +360,8 @@ fun OpencodeChatScreen(
           onNewChat = viewModel::startNewChat,
           onSelectSession = viewModel::selectSession,
           onDeleteSession = viewModel::deleteSession,
+          onCompactSession = viewModel::compactActiveSession,
+          onForkSession = viewModel::forkActiveSession,
           onSelectWorkspace = viewModel::selectWorkspaceFolder,
           onCreateWorkspace = viewModel::createWorkspaceFolder,
           onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
@@ -430,6 +452,7 @@ fun OpencodeChatScreen(
           onReconnect = viewModel::reconnectNow,
           onSetTheme = viewModel::setThemeMode,
           onSaveRemoteUrl = viewModel::saveRemoteUrl,
+          onSaveRemotePassword = viewModel::saveRemotePassword,
           onAddApiKey = { provider, key -> viewModel.addProviderApiKey(provider, key, provider) },
           onDeleteCredential = viewModel::deleteCredential,
           onCopyLogs = viewModel::copyEngineLogs,
@@ -567,7 +590,7 @@ private fun StudioTopBar(
               color = palette.accent,
           )
           Text(
-              text = "  ·  ${state.selectedModel?.name ?: if (state.isServerConnected) "auto (free)" else "setup needed"}",
+              text = "  ·  ${state.selectedModel?.name ?: if (state.isServerConnected) "auto (free)" else "connect to load models"}",
               style = MonoPillStyle,
               color = palette.textDim,
               maxLines = 1,
@@ -616,6 +639,7 @@ private fun ComposerDock(
     onTextChange: (String) -> Unit,
     onToggleMode: () -> Unit,
     onAttachFile: () -> Unit,
+    onCommandPick: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
     onRemoveIngested: (dev.ocodex.ui.IngestedFile) -> Unit,
@@ -630,6 +654,65 @@ private fun ComposerDock(
               .imePadding()
               .padding(horizontal = 12.dp, vertical = 8.dp),
   ) {
+    // Slash-command palette (TUI parity): typing "/" lists registered commands.
+    if (state.composerText.startsWith("/") && !state.composerText.contains('\n')) {
+      val query = state.composerText.drop(1).substringBefore(' ').trim().lowercase()
+      val matches =
+          state.commands
+              .filter { cmd ->
+                query.isBlank() ||
+                    cmd.name.lowercase().startsWith(query) ||
+                    cmd.name.lowercase().contains(query)
+              }
+              .take(6)
+      if (matches.isNotEmpty()) {
+        Column(
+            modifier =
+                Modifier.fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surface2)
+                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(vertical = 4.dp),
+        ) {
+          matches.forEach { cmd ->
+            Row(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .clickable { onCommandPick("/${cmd.name} ") }
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                  text = "/${cmd.name}",
+                  style =
+                      TextStyle(
+                          fontFamily = JetBrainsMonoFamily,
+                          fontWeight = FontWeight.SemiBold,
+                          fontSize = 12.sp,
+                      ),
+                  color = palette.accent,
+              )
+              Text(
+                  text = cmd.description.ifBlank { "command" },
+                  style = MonoPillStyle,
+                  color = palette.faint,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.padding(start = 10.dp),
+              )
+            }
+          }
+          Text(
+              text = "Tap a command to fill it — add arguments after the name",
+              style = MonoPillStyle,
+              color = palette.faint,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+          )
+        }
+      }
+    }
+
     // Ingested file chips
     if (state.ingestedFiles.isNotEmpty()) {
       val chipScroll = rememberScrollState()

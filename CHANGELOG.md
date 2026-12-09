@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.1.0] - 2026-12-09
+
+### Fixed
+- **The engine was never truly reachable: OpenCode 2.4.x password auth.** Verified against the real v2.4.6 binary: `opencode serve` is password-protected by default (HTTP Basic auth, user `opencode`, `www-authenticate: Basic`) and prints `server password <random>` to stdout when no password is set. The bridge neither set nor forwarded any credentials, so *every* relayed API call returned 401 — the app stayed "engine stopped", the model catalog stayed empty, and typing anything routed the user into the first-run download sheet. The bridge now generates a strong random password, pins it via `OPENCODE_PASSWORD` in the child env, health-checks with those credentials, and injects `Authorization: Basic …` into every proxied request (the app's bridge Bearer token is still stripped before forwarding).
+- **Health check accepted a 401 as "healthy".** `waitHealthy` treated any status < 500 as ready, so a password-rejecting server booted "healthy". Health now requires a 2xx from `/api/info` (or `/global/health`), and an immediate, clearly-worded failure on 401 (no 45 s timeout wait).
+- **401 request storm (~300 req/s) in device logs.** Root cause: opencode logs each rejected request → the bridge relays the line to the app → the engine snapshot re-emits → the ViewModel auto-connected again on every emission → another 401 → repeat at HTTP roundtrip speed. Two guards: the auto-connect now fires only on real engine state transitions (url/port), and all automatic connect attempts use exponential backoff (1 s → 30 s) with a single scheduled retry chain.
+- **Typing a message yanked the user to the download/setup sheet.** `sendPrompt()` opened the first-run setup overlay whenever the engine wasn't connected. It now keeps the draft in the composer, triggers a reconnect (or boots the engine when stopped) and stays in the chat; the setup sheet remains reachable deliberately via the banner and Settings.
+- **Remote OpenCode servers could never authenticate.** Settings now has a server-password field (Basic auth, user `opencode`); the API + SSE clients send Basic credentials for remote endpoints and keep the bridge Bearer token for the local engine.
+
+### Added
+- **Agent questions / forms (web + desktop UI parity):** OpenCode's `question` tool renders as an "OpenCode is asking you" card supporting all Form.Field types — text/number/integer inputs with validation and placeholders, boolean switches, single-select and multi-select option chips with defaults, and external-link fields. Answers submit via `POST /api/session/:id/form/:formID/reply` with correct JSON types; pending forms are fetched at connect (`GET /api/form`) and update live via `form.created` / `form.replied` / `form.cancelled` SSE events.
+- **Slash commands (TUI/web parity):** Typing `/` in the composer opens a filtered command palette from `GET /api/command`; sending `/name args` runs the command through `POST /api/session/:id/command` in the active session.
+- **Compact & fork session actions:** Drawer actions on the active conversation queue a compaction (`POST /api/session/:id/compact`) or fork the session history into a new conversation (`POST /api/session/:id/fork`), matching the web UI.
+- **Original tribute launcher icon:** New from-scratch "terminal block" glyph (corner brackets + emerald prompt chevron + cursor on `#0A0C10`) as a crisp adaptive-icon vector (also used for themed/monochrome icons), with regenerated legacy mipmap PNGs.
+
+### Verified
+- All client-facing endpoints re-verified live against a real `opencode serve` v2.4.6 (`/api/info`, `/api/model`, `/api/model/default`, `/api/provider`, `/api/agent`, `/api/session*`, `/api/command`, `/api/form`, `/api/permission/request`, `/api/credential`, SSE `/api/event`) — every one answers 200 with Basic auth and 401 without.
+- New bridge unit tests: 401 must fail the boot fast and never publish running state, `OPENCODE_PASSWORD` must be pinned in the child env, and the proxy must strip the bridge Bearer token and inject exactly the pinned Basic credentials (verified by a recording upstream).
+
 ## [4.0.1] - 2026-12-09
 
 ### Fixed

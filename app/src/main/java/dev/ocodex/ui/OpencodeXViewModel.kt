@@ -26,8 +26,11 @@ import dev.ocodex.opencode.GitCommitEntry
 import dev.ocodex.opencode.OpenCodeAgent
 import dev.ocodex.opencode.OpenCodeApiClient
 import dev.ocodex.opencode.OpenCodeAssistantPart
+import dev.ocodex.opencode.OpenCodeCommand
 import dev.ocodex.opencode.OpenCodeCredential
 import dev.ocodex.opencode.OpenCodeFileDiff
+import dev.ocodex.opencode.OpenCodeForm
+import dev.ocodex.opencode.OpenCodeFormAnswers
 import dev.ocodex.opencode.OpenCodeMessage
 import dev.ocodex.opencode.OpenCodeModel
 import dev.ocodex.opencode.OpenCodeModelRef
@@ -145,6 +148,8 @@ data class ChatUiState(
     val providers: List<OpenCodeProvider> = emptyList(),
     val credentials: List<OpenCodeCredential> = emptyList(),
     val pendingPermissions: List<OpenCodePermissionRequest> = emptyList(),
+    val pendingForms: List<OpenCodeForm> = emptyList(),
+    val commands: List<OpenCodeCommand> = emptyList(),
     val workspaceFolders: List<WorkspaceFolder> = emptyList(),
     val activeWorkspacePath: String = "",
     val composerText: String = "",
@@ -196,6 +201,18 @@ data class ChatUiState(
       return fromState.ifBlank { OpenCodeEngineManager.currentBridgeToken() }.ifBlank { null }
     }
 
+  /**
+   * Remote OpenCode servers are password-protected (HTTP Basic, user `opencode`).
+   * In local mode the Go bridge injects those credentials itself, so this is null.
+   */
+  val remoteBasicPassword: String?
+    get() =
+        if (isUsingLocalBridge) {
+          null
+        } else {
+          providerConfig.remoteServerPassword.trim().takeIf { it.isNotEmpty() }
+        }
+
   val showFirstRunSetupBanner: Boolean
     get() = !providerConfig.setupCompleted || (!isServerConnected && engine.state !is EngineState.Starting)
 }
@@ -216,12 +233,14 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           baseUrlProvider = { _uiState.value.activeEndpointUrl },
           authTokenProvider = { _uiState.value.activeBridgeToken },
           useBridgePrefixProvider = { _uiState.value.isUsingLocalBridge },
+          basicPasswordProvider = { _uiState.value.remoteBasicPassword },
       )
   private val sseClient =
       OpenCodeSseClient(
           baseUrlProvider = { _uiState.value.activeEndpointUrl },
           authTokenProvider = { _uiState.value.activeBridgeToken },
           useBridgePrefixProvider = { _uiState.value.isUsingLocalBridge },
+          basicPasswordProvider = { _uiState.value.remoteBasicPassword },
       )
   private val bridgeClient =
       BridgeWorkspaceClient(
@@ -231,7 +250,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   private var sseJob: Job? = null
   private var toastClearJob: Job? = null
+  private var autoRetryJob: Job? = null
   private var lastConnectedEndpoint: String? = null
+  private var lastAutoConnectKey: String? = null
+  private var lastAutoConnectAttemptMs: Long = 0L
+  private var autoConnectFailStreak: Int = 0
 
   init {
     val saved = configStore.load()
@@ -260,8 +283,16 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(engine = snap) }
         val remoteConfigured = _uiState.value.providerConfig.remoteServerUrl.isNotBlank()
         if (snap.state is EngineState.Running) {
-          connectToOpenCodeServer(snap.state.url)
+          // React only to real engine transitions (url/port changes). The snapshot
+          // is re-emitted for EVERY streamed log line too — connecting on each of
+          // those emissions caused the v4.0.x 401 request storm on the device.
+          val key = "${snap.state.url}:${snap.state.port}"
+          if (key != lastAutoConnectKey) {
+            lastAutoConnectKey = key
+            connectToOpenCodeServer(snap.state.url)
+          }
         } else if (!remoteConfigured) {
+          lastAutoConnectKey = null
           disconnectSse()
           _uiState.update { it.copy(isServerConnected = false, isSseLive = false) }
         }
@@ -433,6 +464,19 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  fun saveRemotePassword(password: String) {
+    val updated = _uiState.value.providerConfig.copy(remoteServerPassword = password)
+    configStore.save(updated)
+    _uiState.update { it.copy(providerConfig = updated) }
+    showToast(
+        if (password.isBlank()) "Server password cleared" else "Server password saved",
+    )
+    // Reconnect immediately so the new credentials take effect.
+    if (updated.remoteServerUrl.isNotBlank()) {
+      connectToOpenCodeServer(updated.remoteServerUrl.trimEnd('/'), force = true)
+    }
+  }
+
   fun resetAllLocalSettings() {
     stopLocalEngine()
     configStore.resetAll()
@@ -595,27 +639,57 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     connectToOpenCodeServer(_uiState.value.activeEndpointUrl, force = true)
   }
 
+  private fun autoRetryDelayMs(): Long =
+      (1_000L shl autoConnectFailStreak.coerceAtMost(5)).coerceAtMost(30_000L)
+
   private fun connectToOpenCodeServer(endpoint: String, force: Boolean = false) {
-    if (!force && lastConnectedEndpoint == endpoint && _uiState.value.isServerConnected) return
+    if (!force) {
+      if (lastConnectedEndpoint == endpoint && _uiState.value.isServerConnected) return
+      // Auto attempts are rate-limited with exponential backoff (1s → 30s) so a
+      // failing engine can never turn into another request storm.
+      val now = System.currentTimeMillis()
+      if (now - lastAutoConnectAttemptMs < autoRetryDelayMs()) return
+      lastAutoConnectAttemptMs = now
+    } else {
+      lastAutoConnectAttemptMs = System.currentTimeMillis()
+    }
     lastConnectedEndpoint = endpoint
     viewModelScope.launch {
       _uiState.update { it.copy(isSyncing = true) }
       try {
         val info = apiClient.getServerInfo()
         _uiState.update { it.copy(serverInfo = info, isServerConnected = true) }
+        autoConnectFailStreak = 0
+        autoRetryJob?.cancel()
         reloadCatalog()
         reloadSessions(selectFirstIfNone = true)
         reloadPendingPermissions()
+        reloadPendingForms()
         startSseLoop()
       } catch (e: Exception) {
+        autoConnectFailStreak++
         _uiState.update { it.copy(isServerConnected = false) }
         if (force) {
           showToast("Could not connect: ${e.message ?: "connection refused"}", isError = true)
+        } else {
+          scheduleAutoRetry(endpoint)
         }
       } finally {
         _uiState.update { it.copy(isSyncing = false) }
       }
     }
+  }
+
+  private fun scheduleAutoRetry(endpoint: String) {
+    val delayMs = autoRetryDelayMs()
+    autoRetryJob?.cancel()
+    autoRetryJob =
+        viewModelScope.launch {
+          delay(delayMs)
+          if (!_uiState.value.isServerConnected && lastConnectedEndpoint == endpoint) {
+            connectToOpenCodeServer(endpoint)
+          }
+        }
   }
 
   private suspend fun reloadCatalog() {
@@ -625,6 +699,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     val defaultModel = runCatching { apiClient.getDefaultModel(ws) }.getOrNull()
     val providers = runCatching { apiClient.listProviders(ws) }.getOrDefault(emptyList())
     val creds = runCatching { apiClient.listCredentials() }.getOrDefault(emptyList())
+    val cmds = runCatching { apiClient.listCommands(ws) }.getOrDefault(emptyList())
 
     _uiState.update { current ->
       val chosenAgent =
@@ -642,6 +717,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           models = models,
           providers = providers,
           credentials = creds,
+          commands = cmds,
           selectedAgentId = chosenAgent,
           selectedModelRef = chosenModel,
       )
@@ -691,6 +767,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     val ws = _uiState.value.activeWorkspacePath
     val perms = runCatching { apiClient.listPendingPermissions(ws) }.getOrDefault(emptyList())
     _uiState.update { it.copy(pendingPermissions = perms) }
+  }
+
+  private suspend fun reloadPendingForms() {
+    val ws = _uiState.value.activeWorkspacePath
+    val forms = runCatching { apiClient.listPendingForms(ws) }.getOrDefault(emptyList())
+    _uiState.update { it.copy(pendingForms = forms) }
   }
 
   // ---- Sessions & Prompts ----
@@ -780,8 +862,15 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     val text = (overrideText ?: _uiState.value.composerText).trim()
     if (text.isEmpty() || _uiState.value.isSending) return
     if (!_uiState.value.isServerConnected) {
-      openOverlay(ActiveOverlay.FIRST_RUN_SETUP)
-      showToast("Set up and start OpenCode first", isError = true)
+      // v4.0.x jumped straight to the first-run setup sheet here, yanking the user
+      // out of the chat on every submit while the engine was still booting or
+      // reconnecting. Keep the draft in the composer, kick a reconnect / engine
+      // boot, and let the user stay in the chat.
+      showToast("Engine is not connected yet — connecting…", isError = true)
+      when (_uiState.value.engine.state) {
+        is EngineState.Running -> reconnectNow()
+        else -> startLocalEngine()
+      }
       return
     }
     viewModelScope.launch {
@@ -792,25 +881,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         )
       }
       try {
-        val state = _uiState.value
-        val sessionId =
-            state.activeSessionId
-                ?: apiClient
-                    .createSession(
-                        directory = state.activeWorkspacePath,
-                        agentId = state.selectedAgentId,
-                        modelRef = state.selectedModelRef,
-                    )
-                    .also { created ->
-                      _uiState.update {
-                        it.copy(
-                            sessions = listOf(created) + it.sessions,
-                            activeSessionId = created.id,
-                        )
-                      }
-                    }
-                    .id
-
+        val sessionId = ensureActiveSession()
         val optimistic =
             OpenCodeMessage.UserMessage(
                 id = "pending_${System.currentTimeMillis()}",
@@ -836,6 +907,116 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       } finally {
         _uiState.update { it.copy(isSending = false) }
       }
+    }
+  }
+
+  /** Reuses the active session or creates one with the selected agent/model. */
+  private suspend fun ensureActiveSession(): String {
+    val state = _uiState.value
+    state.activeSessionId?.let { return it }
+    val created =
+        apiClient.createSession(
+            directory = state.activeWorkspacePath,
+            agentId = state.selectedAgentId,
+            modelRef = state.selectedModelRef,
+        )
+    _uiState.update {
+      it.copy(
+          sessions = listOf(created) + it.sessions,
+          activeSessionId = created.id,
+      )
+    }
+    return created.id
+  }
+
+  // ---- Agent questions (forms) ----
+
+  fun replyForm(form: OpenCodeForm, answers: OpenCodeFormAnswers) {
+    viewModelScope.launch {
+      try {
+        apiClient.replyForm(form.sessionID, form.id, answers)
+        _uiState.update { state ->
+          state.copy(pendingForms = state.pendingForms.filterNot { it.id == form.id })
+        }
+        showToast("Answer sent")
+      } catch (e: Exception) {
+        showToast("Could not send answer: ${e.message ?: "unknown error"}", isError = true)
+      }
+    }
+  }
+
+  fun cancelForm(form: OpenCodeForm) {
+    viewModelScope.launch {
+      runCatching { apiClient.cancelForm(form.sessionID, form.id) }
+          .onSuccess {
+            _uiState.update { state ->
+              state.copy(pendingForms = state.pendingForms.filterNot { it.id == form.id })
+            }
+          }
+          .onFailure { e -> showToast("Could not dismiss: ${e.message}", isError = true) }
+    }
+  }
+
+  // ---- Slash commands ----
+
+  /** Runs a registered command (`/name arguments`) in the active session. */
+  fun runCommand(name: String, arguments: String) {
+    if (!_uiState.value.isServerConnected) {
+      showToast("Engine is not connected yet — connecting…", isError = true)
+      when (_uiState.value.engine.state) {
+        is EngineState.Running -> reconnectNow()
+        else -> startLocalEngine()
+      }
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update { it.copy(isSending = true) }
+      try {
+        val sessionId = ensureActiveSession()
+        apiClient.runCommand(sessionId, name, arguments)
+        _uiState.update { it.copy(isSessionBusy = true) }
+        delay(350)
+        reloadMessages(sessionId)
+        showToast("/$name sent")
+      } catch (e: Exception) {
+        showToast("Command failed: ${e.message ?: "unknown error"}", isError = true)
+      } finally {
+        _uiState.update { it.copy(isSending = false) }
+      }
+    }
+  }
+
+  // ---- Session maintenance (web-UI parity) ----
+
+  fun compactActiveSession() {
+    val sid = _uiState.value.activeSessionId ?: return
+    if (!_uiState.value.isServerConnected) {
+      showToast("Engine is not connected", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      runCatching { apiClient.compactSession(sid) }
+          .onSuccess { showToast("Compacting this session…") }
+          .onFailure { showToast("Compact failed: ${it.message}", isError = true) }
+    }
+  }
+
+  fun forkActiveSession() {
+    val sid = _uiState.value.activeSessionId ?: return
+    if (!_uiState.value.isServerConnected) {
+      showToast("Engine is not connected", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      runCatching { apiClient.forkSession(sid) }
+          .onSuccess { created ->
+            _uiState.update {
+              it.copy(sessions = listOf(created) + it.sessions, activeSessionId = created.id)
+            }
+            reloadMessages(created.id)
+            showToast("Forked — now working on the copy")
+          }
+          .onFailure { showToast("Fork failed: ${it.message}", isError = true) }
     }
   }
 
@@ -1644,6 +1825,22 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       is OpenCodeSseEvent.PermissionReplied -> {
         _uiState.update { state ->
           state.copy(pendingPermissions = state.pendingPermissions.filterNot { it.id == event.requestID })
+        }
+      }
+      is OpenCodeSseEvent.FormCreated -> {
+        _uiState.update { state ->
+          val others = state.pendingForms.filterNot { it.id == event.form.id }
+          state.copy(pendingForms = others + event.form)
+        }
+      }
+      is OpenCodeSseEvent.FormReplied -> {
+        _uiState.update { state ->
+          state.copy(pendingForms = state.pendingForms.filterNot { it.id == event.formID })
+        }
+      }
+      is OpenCodeSseEvent.FormCancelled -> {
+        _uiState.update { state ->
+          state.copy(pendingForms = state.pendingForms.filterNot { it.id == event.formID })
         }
       }
       is OpenCodeSseEvent.CatalogUpdated -> {

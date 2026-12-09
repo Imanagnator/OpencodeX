@@ -9,6 +9,7 @@ import java.net.URL
 import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 class OpenCodeApiException(
@@ -19,11 +20,17 @@ class OpenCodeApiException(
 /**
  * Pure Native HTTP client talking directly to OpenCode v2.4.6's local (or remote) HTTP server.
  * Zero WebView, zero mocks, zero proxy layers — direct `/api/...` protocol calls.
+ *
+ * Auth: OpenCode 2.4.x serves HTTP Basic auth (username `opencode`). When talking through the
+ * local bridge, the bridge injects those credentials upstream and the app only sends its bridge
+ * Bearer token. When talking to a remote OpenCode server directly, `basicPasswordProvider`
+ * supplies the server password and the client sends `Authorization: Basic ...` itself.
  */
 class OpenCodeApiClient(
     private val baseUrlProvider: () -> String,
     private val authTokenProvider: () -> String? = { null },
     private val useBridgePrefixProvider: () -> Boolean = { false },
+    private val basicPasswordProvider: () -> String? = { null },
 ) {
 
   private fun baseUrl(): String = baseUrlProvider().trimEnd('/')
@@ -191,6 +198,76 @@ class OpenCodeApiClient(
         Unit
       }
 
+  // ---- Forms / agent questions (Form.Info schema) ----
+
+  suspend fun listPendingForms(directory: String?): List<OpenCodeForm> =
+      withContext(Dispatchers.IO) {
+        val body = request("GET", buildUrl("/api/form", locationQuery(directory)))
+        OpenCodeJsonParser.parseForms(body)
+      }
+
+  /** Submits the user's answers: POST /api/session/:id/form/:formID/reply (204). */
+  suspend fun replyForm(sessionID: String, formID: String, answers: OpenCodeFormAnswers) =
+      withContext(Dispatchers.IO) {
+        val answer = JSONObject()
+        for ((key, value) in answers) {
+          when (value) {
+            is List<*> -> answer.put(key, JSONArray(value.map { it.toString() }))
+            is Boolean -> answer.put(key, value)
+            is Int -> answer.put(key, value)
+            is Long -> answer.put(key, value)
+            is Double -> answer.put(key, value)
+            is Float -> answer.put(key, value.toDouble())
+            else -> answer.put(key, value.toString())
+          }
+        }
+        val payload = JSONObject().put("answer", answer)
+        request("POST", buildUrl("/api/session/$sessionID/form/$formID/reply"), payload.toString())
+        Unit
+      }
+
+  /** Cancels/discards a pending question without answering (DELETE form). */
+  suspend fun cancelForm(sessionID: String, formID: String) =
+      withContext(Dispatchers.IO) {
+        request("DELETE", buildUrl("/api/session/$sessionID/form/$formID"))
+        Unit
+      }
+
+  // ---- Slash commands, compact, fork ----
+
+  suspend fun listCommands(directory: String?): List<OpenCodeCommand> =
+      withContext(Dispatchers.IO) {
+        val body = request("GET", buildUrl("/api/command", locationQuery(directory)))
+        OpenCodeJsonParser.parseCommands(body)
+      }
+
+  /** Runs a registered command: POST /api/session/:id/command with {name, text=arguments}. */
+  suspend fun runCommand(sessionID: String, name: String, arguments: String) =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject().put("name", name.trim()).put("text", arguments.trim())
+        request(
+            "POST",
+            buildUrl("/api/session/$sessionID/command", locationQuery(null)),
+            payload.toString(),
+        )
+        Unit
+      }
+
+  /** Queues a compaction summary: POST /api/session/:id/compact with {}. */
+  suspend fun compactSession(sessionID: String) =
+      withContext(Dispatchers.IO) {
+        request("POST", buildUrl("/api/session/$sessionID/compact"), "{}")
+        Unit
+      }
+
+  /** Forks a session: POST /api/session/:id/fork with {} (full history). */
+  suspend fun forkSession(sessionID: String): OpenCodeSession =
+      withContext(Dispatchers.IO) {
+        val body = request("POST", buildUrl("/api/session/$sessionID/fork"), "{}")
+        OpenCodeJsonParser.parseSingleSession(body)
+      }
+
   suspend fun listCredentials(): List<OpenCodeCredential> =
       withContext(Dispatchers.IO) {
         val body = request("GET", buildUrl("/api/credential"))
@@ -234,9 +311,17 @@ class OpenCodeApiClient(
             readTimeout = 20_000
             useCaches = false
             setRequestProperty("Accept", "application/json")
-            val token = authTokenProvider()?.trim().orEmpty()
-            if (token.isNotEmpty()) {
-              setRequestProperty("Authorization", "Bearer $token")
+            val basicPassword = basicPasswordProvider()?.trim().orEmpty()
+            if (basicPassword.isNotEmpty()) {
+              // Remote mode: OpenCode servers require HTTP Basic auth (user "opencode").
+              val raw = "opencode:$basicPassword"
+              val encoded = android.util.Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+              setRequestProperty("Authorization", "Basic $encoded")
+            } else {
+              val token = authTokenProvider()?.trim().orEmpty()
+              if (token.isNotEmpty()) {
+                setRequestProperty("Authorization", "Bearer $token")
+              }
             }
             if (jsonBody != null) {
               doOutput = true

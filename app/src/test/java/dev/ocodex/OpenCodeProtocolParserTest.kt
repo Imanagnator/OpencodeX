@@ -129,4 +129,112 @@ class OpenCodeProtocolParserTest {
     assertEquals("bash", req.action)
     assertEquals(listOf("git status"), req.resources)
   }
+
+  @Test
+  fun `parses forms with every field type and defaults`() {
+    val json =
+        """
+        {
+          "data": [
+            {
+              "id": "frm_01",
+              "sessionID": "ses_1",
+              "title": "Deployment options",
+              "fields": [
+                { "key": "target", "type": "string", "title": "Target env", "required": true,
+                  "default": "staging",
+                  "options": [
+                    { "value": "staging", "label": "Staging", "description": "Test cluster" },
+                    { "value": "prod", "label": "Production" }
+                  ] },
+                { "key": "region", "type": "multiselect", "title": "Regions", "minItems": 1,
+                  "options": [ { "value": "us", "label": "US" }, { "value": "eu", "label": "EU" } ],
+                  "default": ["eu"] },
+                { "key": "replicas", "type": "integer", "title": "Replicas", "default": 3, "required": true },
+                { "key": "dryrun", "type": "boolean", "title": "Dry run", "default": true },
+                { "key": "note", "type": "string", "title": "Note", "placeholder": "optional" },
+                { "key": "dash", "type": "external", "title": "Dashboard", "url": "https://example.test" },
+                { "key": "secret", "type": "string", "title": "Hidden", "hidden": true }
+              ]
+            }
+          ]
+        }
+        """.trimIndent()
+
+    val forms = OpenCodeJsonParser.parseForms(json)
+    assertEquals(1, forms.size)
+    val form = forms[0]
+    assertEquals("frm_01", form.id)
+    assertEquals("ses_1", form.sessionID)
+    assertEquals("Deployment options", form.title)
+    // hidden fields are preserved for the API but the UI filters them out
+    assertEquals(7, form.fields.size)
+    val target = form.fields[0]
+    assertEquals("string", target.type)
+    assertTrue(target.required)
+    assertEquals("staging", target.defaultValue)
+    assertEquals(2, target.options.size)
+    assertEquals("Test cluster", target.options[0].description)
+    val region = form.fields[1]
+    assertTrue(region.allowMultiple)
+    assertEquals(1, region.minSelections)
+    val replicas = form.fields[2]
+    assertEquals("integer", replicas.type)
+    assertEquals("3", replicas.defaultValue)
+    val dryrun = form.fields[3]
+    assertEquals("boolean", dryrun.type)
+    assertEquals("true", dryrun.defaultValue)
+    val note = form.fields[4]
+    assertEquals("optional", note.placeholder)
+    val dash = form.fields[5]
+    assertEquals("external", dash.type)
+    assertEquals("https://example.test", dash.externalUrl)
+  }
+
+  @Test
+  fun `parses form created replied and cancelled SSE events`() {
+    val created =
+        OpenCodeJsonParser.parseSseEvent(
+            """{"type":"form.created","data":{"form":{"id":"frm_9","sessionID":"ses_9","title":"Pick one","fields":[{"key":"choice","type":"string","title":"Choice","options":[{"value":"a","label":"A"}]}]}}}"""
+        )
+    assertTrue(created is OpenCodeSseEvent.FormCreated)
+    val form = (created as OpenCodeSseEvent.FormCreated).form
+    assertEquals("frm_9", form.id)
+    assertEquals("ses_9", form.sessionID)
+    assertEquals(1, form.fields.size)
+
+    val replied =
+        OpenCodeJsonParser.parseSseEvent(
+            """{"type":"form.replied","data":{"id":"frm_9","sessionID":"ses_9","answer":{}}}"""
+        )
+    assertTrue(replied is OpenCodeSseEvent.FormReplied)
+    assertEquals("frm_9", (replied as OpenCodeSseEvent.FormReplied).formID)
+
+    val cancelled =
+        OpenCodeJsonParser.parseSseEvent(
+            """{"type":"form.cancelled","data":{"id":"frm_9","sessionID":"ses_9"}}"""
+        )
+    assertTrue(cancelled is OpenCodeSseEvent.FormCancelled)
+    assertEquals("frm_9", (cancelled as OpenCodeSseEvent.FormCancelled).formID)
+  }
+
+  @Test
+  fun `parses registered commands`() {
+    val json =
+        """
+        {
+          "data": [
+            { "name": "init", "description": "guided AGENTS.md setup" },
+            { "name": "review" },
+            { "name": "", "description": "skipped" }
+          ]
+        }
+        """.trimIndent()
+    val commands = OpenCodeJsonParser.parseCommands(json)
+    assertEquals(2, commands.size)
+    assertEquals("init", commands[0].name)
+    assertEquals("guided AGENTS.md setup", commands[0].description)
+    assertEquals("review", commands[1].name)
+    assertEquals("", commands[1].description)
+  }
 }

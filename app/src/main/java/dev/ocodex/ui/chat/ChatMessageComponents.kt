@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Check
@@ -32,16 +34,20 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,19 +55,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ocodex.opencode.OpenCodeAssistantPart
 import dev.ocodex.opencode.OpenCodeFileDiff
+import dev.ocodex.opencode.OpenCodeForm
+import dev.ocodex.opencode.OpenCodeFormAnswers
+import dev.ocodex.opencode.OpenCodeFormField
 import dev.ocodex.opencode.OpenCodeMessage
 import dev.ocodex.opencode.OpenCodePermissionRequest
 import dev.ocodex.opencode.PermissionDecision
@@ -912,6 +925,370 @@ private fun SmallActionButton(
         style = MaterialTheme.typography.labelLarge,
         color = fg,
     )
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Agent question (form) card — OpenCode 2.4.6 Form.Info schema
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+fun FormRequestCard(
+    form: OpenCodeForm,
+    onReply: (OpenCodeFormAnswers) -> Unit,
+    onCancel: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  val uriHandler = LocalUriHandler.current
+  val visibleFields = remember(form.id, form.fields) { form.fields.filterNot { it.hidden } }
+
+  val textValues = remember(form.id) { mutableStateMapOf<String, String>() }
+  val boolValues = remember(form.id) { mutableStateMapOf<String, Boolean>() }
+  val singleValues = remember(form.id) { mutableStateMapOf<String, String>() }
+  val multiValues = remember(form.id) { mutableStateMapOf<String, Set<String>>() }
+  var validationError by remember(form.id) { mutableStateOf<String?>(null) }
+
+  // Seed field defaults exactly once per form identity.
+  LaunchedEffect(form.id, visibleFields) {
+    for (f in visibleFields) {
+      when {
+        f.type == "boolean" -> boolValues[f.key] = f.defaultValue.equals("true", ignoreCase = true)
+        f.allowMultiple ->
+            multiValues[f.key] =
+                f.defaultValue
+                    .split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() && f.options.any { o -> o.value == it } }
+                    .toSet()
+        f.options.isNotEmpty() -> {
+          if (f.defaultValue.isNotBlank() && f.options.any { it.value == f.defaultValue }) {
+            singleValues[f.key] = f.defaultValue
+          }
+        }
+        f.type != "external" -> if (f.defaultValue.isNotBlank()) textValues[f.key] = f.defaultValue
+      }
+    }
+  }
+
+  fun collectAnswers(): OpenCodeFormAnswers? {
+    val answers = mutableMapOf<String, Any>()
+    for (f in visibleFields) {
+      when {
+        f.type == "boolean" -> answers[f.key] = boolValues[f.key] ?: false
+        f.allowMultiple -> {
+          val sel = multiValues[f.key] ?: emptySet()
+          if (f.required && sel.isEmpty()) {
+            validationError = "\"${f.title}\" needs at least one selection"
+            return null
+          }
+          if (sel.isNotEmpty()) answers[f.key] = sel.toList()
+        }
+        f.type == "number" || f.type == "integer" -> {
+          val raw = textValues[f.key]?.trim().orEmpty()
+          if (raw.isEmpty()) {
+            if (f.required) {
+              validationError = "\"${f.title}\" is required"
+              return null
+            }
+          } else {
+            if (f.type == "integer") {
+              val whole = raw.toLongOrNull()
+              if (whole == null) {
+                validationError = "\"${f.title}\" must be a whole number"
+                return null
+              }
+              answers[f.key] = whole
+            } else {
+              val num = raw.toDoubleOrNull()
+              if (num == null) {
+                validationError = "\"${f.title}\" must be a number"
+                return null
+              }
+              answers[f.key] = num
+            }
+          }
+        }
+        f.type == "external" -> Unit // completed outside this device; never blocks submit
+        else -> {
+          val raw = (singleValues[f.key] ?: textValues[f.key]?.trim().orEmpty()).trim()
+          if (raw.isEmpty()) {
+            if (f.required) {
+              validationError = "\"${f.title}\" is required"
+              return null
+            }
+          } else {
+            answers[f.key] = raw
+          }
+        }
+      }
+    }
+    return answers
+  }
+
+  Column(
+      modifier =
+          Modifier.fillMaxWidth()
+              .padding(horizontal = 16.dp, vertical = 6.dp)
+              .clip(RoundedCornerShape(14.dp))
+              .background(palette.accentSoft)
+              .border(1.dp, palette.accentSoftStrong, RoundedCornerShape(14.dp))
+              .padding(14.dp)
+              .testTag("form_card_${form.id}"),
+  ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Icon(
+          Icons.Outlined.HelpOutline,
+          contentDescription = null,
+          tint = palette.accent,
+          modifier = Modifier.size(16.dp),
+      )
+      Text(
+          text = "OpenCode is asking you",
+          style = MaterialTheme.typography.titleSmall,
+          color = palette.text,
+          modifier = Modifier.padding(start = 8.dp),
+      )
+    }
+    Text(
+        text = form.title,
+        style = MaterialTheme.typography.bodyMedium,
+        color = palette.textDim,
+        modifier = Modifier.padding(top = 7.dp),
+    )
+
+    visibleFields.forEach { field ->
+      Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Text(
+              text = field.title,
+              style = MaterialTheme.typography.labelLarge,
+              color = palette.text,
+          )
+          if (field.required) {
+            Text(
+                text = " *",
+                style = MaterialTheme.typography.labelLarge,
+                color = palette.red,
+            )
+          }
+        }
+        if (field.description.isNotBlank()) {
+          Text(
+              text = field.description,
+              style = MaterialTheme.typography.bodySmall,
+              color = palette.muted,
+              modifier = Modifier.padding(top = 2.dp),
+          )
+        }
+        when {
+          field.type == "boolean" -> {
+            val checked = boolValues[field.key] ?: false
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Switch(
+                  checked = checked,
+                  onCheckedChange = { boolValues[field.key] = it },
+                  colors =
+                      SwitchDefaults.colors(
+                          checkedTrackColor = palette.accent,
+                          checkedThumbColor = palette.bg,
+                          uncheckedTrackColor = palette.surface2,
+                          uncheckedThumbColor = palette.muted,
+                      ),
+              )
+              Text(
+                  text = if (checked) "Yes" else "No",
+                  style = MonoPillStyle,
+                  color = palette.textDim,
+                  modifier = Modifier.padding(start = 10.dp),
+              )
+            }
+          }
+          field.type == "multiselect" -> {
+            val selected = multiValues[field.key] ?: emptySet()
+            Column(modifier = Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              field.options.forEach { option ->
+                val active = option.value in selected
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) palette.accentSoft else palette.surface2)
+                            .border(
+                                1.dp,
+                                if (active) palette.accent else palette.border,
+                                RoundedCornerShape(10.dp),
+                            )
+                            .clickable {
+                              val next = selected.toMutableSet()
+                              if (active) next.remove(option.value) else next.add(option.value)
+                              multiValues[field.key] = next
+                            }
+                            .padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  if (active) {
+                    Icon(
+                        Icons.Outlined.Check,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                  }
+                  Column(modifier = Modifier.padding(start = if (active) 7.dp else 0.dp)) {
+                    Text(
+                        text = option.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (active) palette.accent else palette.textDim,
+                    )
+                    if (option.description.isNotBlank()) {
+                      Text(
+                          text = option.description,
+                          style = MaterialTheme.typography.bodySmall,
+                          color = palette.muted,
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+          field.type == "external" -> {
+            Row(modifier = Modifier.padding(top = 6.dp)) {
+              SmallActionButton(
+                  label = "Open link",
+                  fg = palette.accent,
+                  bg = palette.surface2,
+                  border = palette.border,
+                  onClick = {
+                    runCatching { uriHandler.openUri(field.externalUrl) }
+                  },
+              )
+            }
+          }
+          field.options.isNotEmpty() -> {
+            val selected = singleValues[field.key].orEmpty()
+            Column(modifier = Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              field.options.forEach { option ->
+                val active = option.value == selected
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) palette.accentSoft else palette.surface2)
+                            .border(
+                                1.dp,
+                                if (active) palette.accent else palette.border,
+                                RoundedCornerShape(10.dp),
+                            )
+                            .clickable { singleValues[field.key] = option.value }
+                            .padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  if (active) {
+                    Icon(
+                        Icons.Outlined.Check,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                  }
+                  Column(modifier = Modifier.padding(start = if (active) 7.dp else 0.dp)) {
+                    Text(
+                        text = option.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (active) palette.accent else palette.textDim,
+                    )
+                    if (option.description.isNotBlank()) {
+                      Text(
+                          text = option.description,
+                          style = MaterialTheme.typography.bodySmall,
+                          color = palette.muted,
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+          else -> {
+            BasicTextField(
+                value = textValues[field.key].orEmpty(),
+                onValueChange = { textValues[field.key] = it },
+                singleLine = true,
+                keyboardOptions =
+                    KeyboardOptions(
+                        keyboardType =
+                            when (field.type) {
+                              "number", "integer" -> KeyboardType.Number
+                              else -> KeyboardType.Text
+                            },
+                    ),
+                textStyle =
+                    TextStyle(fontFamily = PlusJakartaFamily, fontSize = 14.sp, color = palette.text),
+                cursorBrush = SolidColor(palette.accent),
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.surface2)
+                        .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 11.dp, vertical = 10.dp),
+                decorationBox = { inner ->
+                  Box {
+                    if ((textValues[field.key].isNullOrEmpty()) && field.placeholder.isNotBlank()) {
+                      Text(
+                          text = field.placeholder,
+                          style = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 13.5.sp, color = palette.faint),
+                      )
+                    }
+                    inner()
+                  }
+                },
+            )
+          }
+        }
+      }
+    }
+
+    validationError?.let { err ->
+      Text(
+          text = err,
+          style = MaterialTheme.typography.bodySmall,
+          color = palette.red,
+          modifier = Modifier.padding(top = 8.dp),
+      )
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      SmallActionButton(
+          label = "Dismiss",
+          fg = palette.textDim,
+          bg = palette.surface2,
+          border = palette.border,
+          onClick = onCancel,
+          modifier = Modifier.weight(1f),
+      )
+      SmallActionButton(
+          label = "Send answer",
+          fg = palette.accent,
+          bg = palette.surface3,
+          border = palette.accent,
+          onClick = {
+            val answers = collectAnswers()
+            if (answers != null) {
+              validationError = null
+              onReply(answers)
+            }
+          },
+          modifier = Modifier.weight(1.6f),
+      )
+    }
   }
 }
 

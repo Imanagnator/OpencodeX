@@ -3,6 +3,8 @@ package opencode
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -68,6 +70,13 @@ type Manager struct {
 	WorkspaceDir string
 	BinOverride  string
 
+	// OpenCode 2.4.x `serve` is password-protected by default (HTTP Basic auth,
+	// username "opencode"). We pin our own random password via the
+	// OPENCODE_PASSWORD env var so no password is ever generated/printed by the
+	// child, and every health check + proxied request is authenticated.
+	serverPassword     string
+	upstreamAuthHeader string // precomputed "Basic ..." header value
+
 	mu          sync.Mutex
 	cmd         *exec.Cmd
 	exited      chan struct{}
@@ -83,12 +92,30 @@ type Manager struct {
 }
 
 func NewManager(prefixDir, homeDir, workspaceDir, binOverride string) *Manager {
-	return &Manager{
+	m := &Manager{
 		PrefixDir:    prefixDir,
 		HomeDir:      homeDir,
 		WorkspaceDir: workspaceDir,
 		BinOverride:  strings.TrimSpace(binOverride),
 	}
+	if pw, err := generateServerPassword(); err == nil && pw != "" {
+		m.serverPassword = pw
+		m.upstreamAuthHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte("opencode:"+pw))
+	}
+	return m
+}
+
+// ServerPassword exposes the pinned OPENCODE_PASSWORD value (tests + diagnostics only;
+// it is never published through any HTTP endpoint).
+func (m *Manager) ServerPassword() string { return m.serverPassword }
+
+// generateServerPassword returns a URL-safe 32-character random password.
+func generateServerPassword() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func (m *Manager) ResolveBinary() (string, error) {
@@ -146,6 +173,12 @@ func (m *Manager) buildEnv() []string {
 			}
 			envMap[k] = v
 		}
+	}
+
+	if m.serverPassword != "" {
+		// Pin the Basic-auth password (username "opencode") so the child never
+		// generates a random one that clients could not discover.
+		envMap["OPENCODE_PASSWORD"] = m.serverPassword
 	}
 
 	envMap["PREFIX"] = m.PrefixDir
@@ -407,8 +440,13 @@ func (m *Manager) ServeProxy(w http.ResponseWriter, r *http.Request) {
 			reqCopy.URL.RawPath = "/api/" + strings.TrimPrefix(reqCopy.URL.RawPath, "/api/opencode/x/")
 		}
 	}
-	// Strip bridge auth header before forwarding to local loopback OpenCode server
+	// Strip bridge auth header before forwarding to local loopback OpenCode server,
+	// then inject the pinned OpenCode Basic credentials — OpenCode 2.4.x rejects
+	// unauthenticated requests with 401 (Basic realm="Secure Area").
 	reqCopy.Header.Del("Authorization")
+	if m.upstreamAuthHeader != "" {
+		reqCopy.Header.Set("Authorization", m.upstreamAuthHeader)
+	}
 	rp.ServeHTTP(w, reqCopy)
 }
 
@@ -435,8 +473,14 @@ func (m *Manager) probeVersion(bin string) string {
 	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "opencode"))
 }
 
+// waitHealthy polls the child until its API answers. OpenCode 2.4.x serves the
+// API password-protected, so the probe sends the pinned Basic credentials and a
+// request only counts as healthy on a 2xx answer — a 401 (wrong/absent password)
+// or 404 (not the API) is NOT healthy. The old "anything below 500" check made a
+// 401 storm count as a healthy boot, which is exactly what shipped in v4.0.1.
 func (m *Manager) waitHealthy(ctx context.Context, port int, exited <-chan struct{}) error {
 	client := &http.Client{Timeout: 1200 * time.Millisecond}
+	auth := m.upstreamAuthHeader
 	urls := []string{
 		fmt.Sprintf("http://127.0.0.1:%d/api/info", port),
 		fmt.Sprintf("http://127.0.0.1:%d/global/health", port),
@@ -451,12 +495,25 @@ func (m *Manager) waitHealthy(ctx context.Context, port int, exited <-chan struc
 			return errors.New("opencode serve exited before becoming healthy")
 		case <-ticker.C:
 			for _, u := range urls {
-				resp, err := client.Get(u)
-				if err == nil {
-					_ = resp.Body.Close()
-					if resp.StatusCode >= 200 && resp.StatusCode < 500 {
-						return nil
-					}
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+				if err != nil {
+					continue
+				}
+				req.Header.Set("Accept", "application/json")
+				if auth != "" {
+					req.Header.Set("Authorization", auth)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					continue
+				}
+				_ = resp.Body.Close()
+				code := resp.StatusCode
+				if code == http.StatusUnauthorized {
+					return errors.New("opencode serve rejected the bridge credentials (HTTP 401) — OPENCODE_PASSWORD mismatch")
+				}
+				if code >= 200 && code < 300 {
+					return nil
 				}
 			}
 		}

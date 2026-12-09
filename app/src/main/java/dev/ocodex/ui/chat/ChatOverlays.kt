@@ -41,8 +41,10 @@ import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -161,13 +163,17 @@ private fun StudioSheet(
 }
 
 @Composable
-private fun IconButtonLike(onClick: () -> Unit, content: @Composable () -> Unit) {
+private fun IconButtonLike(
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
   Box(
       modifier =
           Modifier.size(36.dp)
               .clip(CircleShape)
               .background(Color.Transparent)
-              .clickable(onClick = onClick),
+              .clickable(enabled = enabled, onClick = onClick),
       contentAlignment = Alignment.Center,
   ) {
     content()
@@ -186,6 +192,8 @@ fun ConversationsDrawerPanel(
     onNewChat: () -> Unit,
     onSelectSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
+    onCompactSession: () -> Unit,
+    onForkSession: () -> Unit,
     onSelectWorkspace: (String) -> Unit,
     onCreateWorkspace: (String) -> Unit,
     onOpenSettings: () -> Unit,
@@ -327,6 +335,28 @@ fun ConversationsDrawerPanel(
                   )
                 }
                 if (active) {
+                  IconButtonLike(
+                      onClick = onCompactSession,
+                      enabled = state.isServerConnected && state.messages.isNotEmpty(),
+                  ) {
+                    Icon(
+                        Icons.Outlined.Compress,
+                        contentDescription = "Compact conversation context",
+                        tint = palette.faint,
+                        modifier = Modifier.size(15.dp),
+                    )
+                  }
+                  IconButtonLike(
+                      onClick = onForkSession,
+                      enabled = state.isServerConnected && state.messages.isNotEmpty(),
+                  ) {
+                    Icon(
+                        Icons.Outlined.CallSplit,
+                        contentDescription = "Fork conversation",
+                        tint = palette.faint,
+                        modifier = Modifier.size(15.dp),
+                    )
+                  }
                   IconButtonLike(onClick = { deleteCandidate = session }) {
                     Icon(
                         Icons.Outlined.Delete,
@@ -841,6 +871,7 @@ fun SettingsSheet(
     onReconnect: () -> Unit,
     onSetTheme: (AppThemeMode) -> Unit,
     onSaveRemoteUrl: (String) -> Unit,
+    onSaveRemotePassword: (String) -> Unit,
     onAddApiKey: (String, String) -> Unit,
     onDeleteCredential: (String) -> Unit,
     onCopyLogs: () -> Unit,
@@ -849,6 +880,8 @@ fun SettingsSheet(
 ) {
   val palette = LocalOpencodePalette.current
   var remoteUrl by rememberSaveable { mutableStateOf(state.providerConfig.remoteServerUrl) }
+  var remotePassword by rememberSaveable { mutableStateOf(state.providerConfig.remoteServerPassword) }
+  var showPassword by rememberSaveable { mutableStateOf(false) }
   var keyProvider by rememberSaveable { mutableStateOf("anthropic") }
   var keyValue by rememberSaveable { mutableStateOf("") }
   var confirmReset by remember { mutableStateOf(false) }
@@ -927,8 +960,30 @@ fun SettingsSheet(
           textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
           modifier = Modifier.fillMaxWidth(),
       )
+      OutlinedTextField(
+          value = remotePassword,
+          onValueChange = { remotePassword = it },
+          singleLine = true,
+          placeholder = { Text("server password (user: opencode)", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+          visualTransformation =
+              if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+          trailingIcon = {
+            IconButton(onClick = { showPassword = !showPassword }) {
+              Icon(
+                  Icons.Outlined.Visibility,
+                  contentDescription = if (showPassword) "Hide password" else "Show password",
+                  tint = palette.muted,
+                  modifier = Modifier.size(18.dp),
+              )
+            }
+          },
+          modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+      )
       Text(
-          text = "Leave empty to use the on-device engine. Tools (Files & Git) only work on-device.",
+          text =
+              "Leave URL empty to use the on-device engine. OpenCode servers require their " +
+                  "password here (Basic auth, user \"opencode\"). Tools (Files & Git) only work on-device.",
           style = MonoPillStyle,
           color = palette.faint,
           modifier = Modifier.padding(top = 5.dp),
@@ -940,6 +995,10 @@ fun SettingsSheet(
             Text("Use local engine", color = palette.textDim)
           }
         }
+      }
+      TextButton(onClick = { onSaveRemotePassword(remotePassword) }, enabled = remotePassword != state.providerConfig.remoteServerPassword) {
+        Icon(Icons.Outlined.Check, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+        Text("  Apply password", color = palette.textDim)
       }
 
       // ── API keys ──

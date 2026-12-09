@@ -163,6 +163,51 @@ data class OpenCodeFileDiff(
     val diffText: String = "",
 )
 
+/** One selectable option inside a string/multiselect form field. */
+data class OpenCodeFormOption(
+    val value: String,
+    val label: String,
+    val description: String = "",
+)
+
+/**
+ * A single question/field of an agent-authored form (OpenCode 2.4.6 `question` tool /
+ * `Form.Field` schema). `type` is one of: string, number, integer, boolean,
+ * multiselect, external.
+ */
+data class OpenCodeFormField(
+    val key: String,
+    val type: String,
+    val title: String,
+    val description: String = "",
+    val required: Boolean = false,
+    val hidden: Boolean = false,
+    val placeholder: String = "",
+    val defaultValue: String = "",
+    val options: List<OpenCodeFormOption> = emptyList(),
+    val allowMultiple: Boolean = false,
+    val minSelections: Int? = null,
+    val maxSelections: Int? = null,
+    val externalUrl: String = "",
+)
+
+/** A pending agent question the user must answer (SSE `form.created`). */
+data class OpenCodeForm(
+    val id: String,
+    val sessionID: String,
+    val title: String,
+    val fields: List<OpenCodeFormField>,
+)
+
+/** A registered custom command exposed by `GET /api/command` (slash command). */
+data class OpenCodeCommand(
+    val name: String,
+    val description: String = "",
+)
+
+/** The user's answers for a form: field key → string | number | boolean | list. */
+typealias OpenCodeFormAnswers = Map<String, Any>
+
 sealed interface OpenCodeSseEvent {
   data object ServerConnected : OpenCodeSseEvent
   data class SessionCreated(val sessionID: String) : OpenCodeSseEvent
@@ -240,6 +285,9 @@ sealed interface OpenCodeSseEvent {
       val requestID: String,
       val reply: String,
   ) : OpenCodeSseEvent
+  data class FormCreated(val form: OpenCodeForm) : OpenCodeSseEvent
+  data class FormReplied(val formID: String, val sessionID: String) : OpenCodeSseEvent
+  data class FormCancelled(val formID: String, val sessionID: String) : OpenCodeSseEvent
   data class CatalogUpdated(val kind: String) : OpenCodeSseEvent
   data class Unknown(val type: String) : OpenCodeSseEvent
 }
