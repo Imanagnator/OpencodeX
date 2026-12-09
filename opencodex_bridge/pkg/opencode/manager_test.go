@@ -314,3 +314,34 @@ func TestStartKillsChildWhenContextCancelled(t *testing.T) {
 		t.Fatal("no running state may survive a cancelled start")
 	}
 }
+
+// TestAndroidWatcherNoiseIsFiltered pins the v4.1.1 log-noise contract: OpenCode 2.4.6
+// config discovery keeps "entries" watches on every ancestor directory of its config
+// candidates (up to "/" and "/etc"), which the Android sandbox always rejects with EACCES,
+// and @parcel/watcher has no native Android backend so every directory watch first logs
+// "watcher backend not supported". Both families are permanent, harmless noise on Android
+// and must be suppressed by the bridge — while everything actionable stays visible.
+func TestAndroidWatcherNoiseIsFiltered(t *testing.T) {
+	benign := []string{
+		`timestamp=2026-12-09T04:43:07.142Z level=ERROR run=x message="watcher backend not supported" directory=/data/user/0/dev.ocodex/files/home/.config/opencode platform=android http.span=313 role=server`,
+		`timestamp=2026-12-09T04:43:07.153Z level=ERROR run=x message="failed to watch directory" path=/ error="Error: EACCES: permission denied, watch '/'" http.span=324 role=server`,
+		`timestamp=2026-12-09T04:43:07.155Z level=ERROR run=x message="failed to watch directory" path=/data error="Error: EACCES: permission denied, watch '/data'" http.span=326 role=server`,
+	}
+	for _, line := range benign {
+		if !isBenignAndroidWatchNoise(line) {
+			t.Fatalf("expected benign filter to match: %s", line)
+		}
+	}
+	keep := []string{
+		`timestamp=... level=WARN run=x message="process daemon unavailable; spawning shell command instead" error="Executable not found in $PATH: \"opencode-pty\"" role=server`,
+		`timestamp=... level=INFO run=x message="watcher started" path=/data/user/0/dev.ocodex/files/home/workspace type=entries backend=node ignores=0 role=server`,
+		`timestamp=... level=ERROR run=x message="failed to watch directory" path=/home/me error="Error: ENOENT: no such file or directory, watch '/home/me'" role=server`,
+		`timestamp=... level=ERROR run=x message="failed to subscribe" directory=/x cause=... role=server`,
+		`server listening on http://127.0.0.1:4096`,
+	}
+	for _, line := range keep {
+		if isBenignAndroidWatchNoise(line) {
+			t.Fatalf("filter must NOT match an actionable log line: %s", line)
+		}
+	}
+}

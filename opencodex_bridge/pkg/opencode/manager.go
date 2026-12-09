@@ -325,10 +325,20 @@ func (m *Manager) Start(ctx context.Context) error {
 	go func() {
 		sc := bufio.NewScanner(stdoutPipe)
 		sc.Buffer(make([]byte, 32*1024), 512*1024)
+		suppressed := 0
 		for sc.Scan() {
 			line := sc.Text()
+			if isBenignAndroidWatchNoise(line) {
+				suppressed++
+				continue
+			}
 			fmt.Println("[opencode]", line)
 			m.appendLog(line)
+		}
+		if suppressed > 0 {
+			summary := fmt.Sprintf("suppressed %d benign Android file-watcher log lines (ancestor-dir EACCES / backend fallback — inherent to the Android sandbox, see bridge source)", suppressed)
+			fmt.Println("[opencode]", summary)
+			m.appendLog(summary)
 		}
 		waitErr := cmd.Wait()
 		if waitErr != nil {
@@ -368,6 +378,26 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.lastFailAt = time.Time{}
 	m.mu.Unlock()
 	return nil
+}
+
+// isBenignAndroidWatchNoise filters two OpenCode 2.4.6 log families that are unfixable
+// sandbox noise on Android (verified against the upstream sources and real device logs):
+//
+//  1. "watcher backend not supported" — @parcel/watcher has no native Android binding,
+//     so OpenCode always falls back to the node fs.watch backend by design.
+//
+//  2. "failed to watch directory" with EACCES on ancestor directories — config discovery
+//     (packages/core/src/config/watch.ts) keeps an "entries" watch on the parent of every
+//     config candidate up to "/" and "/etc"; the Android sandbox can never grant watches
+//     above the app's own directories. Every real watch inside $HOME/$PREFIX starts fine.
+//
+// Everything else — including the "process daemon unavailable" warning and any watch
+// error that is NOT EACCES — stays visible.
+func isBenignAndroidWatchNoise(line string) bool {
+	if strings.Contains(line, `"watcher backend not supported"`) {
+		return true
+	}
+	return strings.Contains(line, `"failed to watch directory"`) && strings.Contains(line, "EACCES")
 }
 
 // killAndWait force-terminates a spawned-but-unhealthy `opencode serve` child and

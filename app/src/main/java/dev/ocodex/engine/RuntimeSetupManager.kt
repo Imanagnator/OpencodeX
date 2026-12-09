@@ -77,6 +77,11 @@ data class SetupSnapshot(
                 detail = "Fetch SHA-256 verified Android Bionic OpenCode (~68 MB) from bd-loser/opencode-bionic",
             ),
             SetupStepItem(
+                id = "install_pty_daemon",
+                title = "Install OpenCode process daemon (opencode-pty)",
+                detail = "Fetch SHA-1 verified @opencode/pty-linux-arm64-musl (~3 MB) so background commands survive restarts",
+            ),
+            SetupStepItem(
                 id = "boot_engine",
                 title = "Start Go Bridge (:1244) & OpenCode server",
                 detail = "Launch background bridge + native opencode serve & verify live API",
@@ -338,6 +343,35 @@ object RuntimeSetupManager {
           )
         } else {
           updateStep("download_opencode_bionic", SetupStepStatus.DONE, "Native Bionic OpenCode already installed in files/usr/bin", 1f)
+        }
+        updateOverall(0.80f)
+
+        // Step 4b: Install OpenCode's process daemon (opencode-pty). Verified on v2.4.6:
+        // neither the Bionic .deb nor the upstream musl tarball ship it, so fetch the
+        // official npm static ARM64 musl binary. Non-fatal: OpenCode falls back to direct
+        // spawns with a "process daemon unavailable" warning when it is missing.
+        updateStep("install_pty_daemon", SetupStepStatus.RUNNING, "Ensuring opencode-pty process daemon…", 0.3f)
+        val ptyRes =
+            TermuxBootstrapManager.installPtyDaemonIfNeeded(usrDir, onLog = { msg ->
+              OpenCodeEngineManager.appendLog(LogLevel.INFO, msg)
+            })
+        if (ptyRes.isSuccess) {
+          val pty = ptyRes.getOrNull()
+          updateStep(
+              "install_pty_daemon",
+              SetupStepStatus.DONE,
+              if (pty != null)
+                  "Process daemon installed (${String.format("%.1f", pty.length() / 1_048_576.0)} MB, SHA-1 verified)"
+              else "Process daemon already installed in files/usr/bin",
+              1f,
+          )
+        } else {
+          updateStep(
+              "install_pty_daemon",
+              SetupStepStatus.WARNING,
+              "opencode-pty unavailable (${ptyRes.exceptionOrNull()?.message ?: "download failed"}) — OpenCode will spawn shell commands directly",
+              1f,
+          )
         }
         updateOverall(0.86f)
 

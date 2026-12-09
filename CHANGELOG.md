@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.1.1] - 2026-12-09
+
+### Fixed
+- **OpenCode process daemon (`opencode-pty`) was missing on device.** Verified against the real artifacts: the Bionic OpenCode `.deb` (`bd-loser/opencode-bionic` v2.4.6, ships only `usr/bin/opencode`) and the upstream `opencode-linux-arm64-musl.tar.gz` (ships only `opencode`) both lack the daemon, so every shell command logged `process daemon unavailable; spawning shell command instead` (`Executable not found in $PATH: "opencode-pty"`) and background commands died with the server instead of surviving restarts. The app now installs the official npm `@opencode/pty-linux-arm64-musl@0.6.0` daemon (static ARM64 musl ELF — runs unmodified on Android) into `$PREFIX/bin/opencode-pty`: SHA-1 verified against the registry `dist.shasum`, extracted with a streaming ustar parser, chmod 0755. Installed one-time at engine boot (covers already-set-up devices) and as a dedicated setup step for fresh installs; also pinned via `OPENCODE_PTY_BIN` in the child env (`packages/core/src/persistent-pty/daemon.ts` resolves `process.env.OPENCODE_PTY_BIN || "opencode-pty"`). Non-fatal by design: if the download fails, OpenCode falls back to direct spawns exactly as before.
+- **Permanent Android watcher log spam.** Verified against the v2.4.6 sources: config discovery (`packages/core/src/config/watch.ts`) keeps an "entries" watch on the parent of every config candidate up to `/` and `/etc`, which the Android sandbox always rejects with `EACCES: permission denied`, and `@parcel/watcher` has no native Android backend so every directory watch logs `watcher backend not supported` first. Both families are harmless by design and unfixable inside the sandbox; the bridge now suppresses exactly those two line shapes (any other watch error, and the daemon warning, stay visible) and emits one summary line (`suppressed N benign Android file-watcher log lines …`) so nothing is silently hidden.
+
+### Verified
+- Filter behavior pinned by a new bridge unit test (`TestAndroidWatcherNoiseIsFiltered`): EACCES ancestor watches + backend-fallback lines suppressed; non-EACCES watch failures, daemon warnings, watcher-started lines and server startup lines stay visible.
+
 ## [4.1.0] - 2026-12-09
 
 ### Fixed

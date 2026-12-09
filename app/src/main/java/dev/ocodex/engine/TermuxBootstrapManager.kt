@@ -2,11 +2,20 @@ package dev.ocodex.engine
 
 import android.system.Os
 import dev.ocodex.BuildConfig
+import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 
 /**
@@ -365,6 +374,257 @@ object TermuxBootstrapManager {
               File(usrDir, "libexec/opencode/opencode.bin"),
           )
           .firstOrNull { it.isFile }
+
+  /** Official npm version of OpenCode's process daemon, pinned by `opencode` v2.4.6 (`packages/core/package.json` -> `@opencode/pty: 0.6.0`). */
+  const val PTY_DAEMON_VERSION = "0.6.0"
+
+  /** Upstream npm package shipping the static ARM64 musl `opencode-pty` binary (runs unmodified on Android's ARM64 kernel). */
+  const val PTY_DAEMON_TARBALL_URL =
+      "https://registry.npmjs.org/@opencode/pty-linux-arm64-musl/-/pty-linux-arm64-musl-$PTY_DAEMON_VERSION.tgz"
+
+  /** SHA-1 (`dist.shasum`) published by the npm registry for that exact tarball, re-verified 2026-12-09 by downloading the artifact and comparing `sha1sum`. */
+  const val PTY_DAEMON_TARBALL_SHA1 = "d12fbfc14e5ab59fd72f2cb4f988175fe9ab3eae"
+
+  fun ptyDaemonBinary(usrDir: File): File = File(usrDir, "bin/opencode-pty")
+
+  /**
+   * Ensures OpenCode's process daemon (`opencode-pty`) is installed in `$PREFIX/bin`.
+   *
+   * Verified against the real artifacts on 2026-12-09: neither the Bionic OpenCode `.deb`
+   * (bd-loser/opencode-bionic v2.4.6, ships only `usr/bin/opencode`) nor the upstream
+   * `opencode-linux-arm64-musl.tar.gz` (ships only `opencode`) contain the daemon, so on
+   * device every shell command logs `process daemon unavailable; spawning shell command
+   * instead` (`Executable not found in $PATH: "opencode-pty"`) and background commands die
+   * with the server instead of surviving restarts.
+   *
+   * The daemon comes from the official npm package `@opencode/pty-linux-arm64-musl` —
+   * a statically linked ARM64 musl ELF (no dynamic loader needed), extracted from the
+   * registry tarball after SHA-1 verification.
+   *
+   * Returns the installed binary, or `null` when a valid daemon was already present.
+   * Failures are returned as [Result.failure] — callers MUST treat this as non-fatal:
+   * OpenCode gracefully falls back to direct spawns when the daemon is missing.
+   */
+  fun installPtyDaemonIfNeeded(
+      usrDir: File,
+      cacheDir: File = File(usrDir, "tmp"),
+      onLog: (String) -> Unit = {},
+  ): Result<File?> =
+      runCatching {
+        val target = ptyDaemonBinary(usrDir)
+        if (target.isFile && target.length() > 1_000_000L && hasElfMagic(target)) {
+          return@runCatching null
+        }
+        cacheDir.mkdirs()
+        val tarball = File(cacheDir, "opencode-pty-$PTY_DAEMON_VERSION.tgz")
+        try {
+          onLog("Downloading opencode-pty $PTY_DAEMON_VERSION process daemon (static ARM64 musl, ~3 MB)…")
+          downloadTo(
+              urlStr = PTY_DAEMON_TARBALL_URL,
+              destination = tarball,
+              minValidBytes = 1_000_000L,
+          )
+          val actualSha = sha1Hex(tarball)
+          if (!actualSha.equals(PTY_DAEMON_TARBALL_SHA1, ignoreCase = true)) {
+            throw IllegalStateException(
+                "SHA-1 mismatch for opencode-pty tarball (expected $PTY_DAEMON_TARBALL_SHA1, got $actualSha)")
+          }
+          val binary =
+              extractGzipTarEntry(tarball) { name -> name == "package/bin/opencode-pty" }
+                  ?: throw IllegalStateException("package/bin/opencode-pty not found inside the npm tarball")
+          if (binary.size < 1_000_000) {
+            throw IllegalStateException("extracted opencode-pty too small (${binary.size} bytes)")
+          }
+          if (!hasElfMagic(binary)) {
+            throw IllegalStateException("extracted opencode-pty is not an ELF binary")
+          }
+          target.parentFile?.mkdirs()
+          if (target.exists() || isSymlink(target)) {
+            target.delete()
+          }
+          target.writeBytes(binary)
+          chmod0755(target)
+          onLog(
+              "Installed opencode-pty daemon (${String.format("%.1f", binary.size / 1_048_576.0)} MB, SHA-1 verified) -> ${target.absolutePath}")
+          target
+        } finally {
+          tarball.delete()
+        }
+      }
+
+  private fun hasElfMagic(file: File): Boolean =
+      runCatching {
+        FileInputStream(file).use { input ->
+          val magic = ByteArray(4)
+          var read = 0
+          while (read < 4) {
+            val n = input.read(magic, read, 4 - read)
+            if (n < 0) break
+            read += n
+          }
+          read == 4 && magic[0] == 0x7F.toByte() && magic[1] == 'E'.code.toByte() &&
+              magic[2] == 'L'.code.toByte() && magic[3] == 'F'.code.toByte()
+        }
+      }.getOrDefault(false)
+
+  private fun hasElfMagic(data: ByteArray): Boolean =
+      data.size >= 4 && data[0] == 0x7F.toByte() && data[1] == 'E'.code.toByte() &&
+          data[2] == 'L'.code.toByte() && data[3] == 'F'.code.toByte()
+
+  private fun sha1Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-1")
+    FileInputStream(file).use { input ->
+      val buf = ByteArray(64 * 1024)
+      var read: Int
+      while (input.read(buf).also { read = it } != -1) {
+        md.update(buf, 0, read)
+      }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+  }
+
+  /** Streams a real download to [destination] through a temp file, following redirects. */
+  private fun downloadTo(
+      urlStr: String,
+      destination: File,
+      minValidBytes: Long,
+  ) {
+    var conn: HttpURLConnection? = null
+    val tempFile = File(destination.parentFile, "${destination.name}.part")
+    try {
+      conn =
+          (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            connectTimeout = 10_000
+            readTimeout = 30_000
+            setRequestProperty("User-Agent", "OpencodeX-Android/${BuildConfig.VERSION_NAME}")
+          }
+      val status = conn.responseCode
+      if (status !in 200..299) throw IOException("HTTP $status for $urlStr")
+      BufferedInputStream(conn.inputStream).use { input ->
+        FileOutputStream(tempFile).use { output ->
+          val buffer = ByteArray(64 * 1024)
+          var read: Int
+          while (input.read(buffer).also { read = it } != -1) {
+            output.write(buffer, 0, read)
+          }
+        }
+      }
+      if (tempFile.length() < minValidBytes) {
+        throw IOException("downloaded file too small (${tempFile.length()} bytes)")
+      }
+      if (destination.exists()) destination.delete()
+      if (!tempFile.renameTo(destination)) {
+        tempFile.copyTo(destination, overwrite = true)
+        tempFile.delete()
+      }
+    } finally {
+      conn?.disconnect()
+      if (tempFile.exists()) tempFile.delete()
+    }
+  }
+
+  private fun readFully(input: InputStream, buf: ByteArray) {
+    var off = 0
+    while (off < buf.size) {
+      val read = input.read(buf, off, buf.size - off)
+      if (read < 0) throw IOException("unexpected EOF inside tar payload")
+      off += read
+    }
+  }
+
+  private fun skipFully(input: InputStream, count: Long) {
+    var remaining = count
+    val skipBuf = ByteArray(64 * 1024)
+    while (remaining > 0) {
+      val skipped = input.read(skipBuf, 0, minOf(skipBuf.size.toLong(), remaining).toInt())
+      if (skipped < 0) throw IOException("unexpected EOF while skipping tar entry")
+      remaining -= skipped
+    }
+  }
+
+  private fun parseTarString(header: ByteArray, offset: Int, length: Int): String? {
+    var end = offset
+    val limit = offset + length
+    while (end < limit && header[end] != 0.toByte()) end++
+    if (end == offset) return null
+    return String(header, offset, end - offset, StandardCharsets.UTF_8).trimEnd()
+  }
+
+  /** Octal size field: leading zeros/spaces allowed, terminated by space/zero/NUL. */
+  private fun parseTarOctal(header: ByteArray, offset: Int, length: Int): Long? {
+    var value = 0L
+    var any = false
+    for (i in offset until offset + length) {
+      val b = header[i].toInt() and 0xFF
+      if (b == 0 || b == ' '.code) {
+        if (any) break else continue
+      }
+      if (b < '0'.code || b > '7'.code) return null
+      any = true
+      value = value * 8 + (b - '0'.code)
+    }
+    return if (any) value else null
+  }
+
+  /**
+   * Streams a gzipped POSIX/ustar tar archive and returns the bytes of the first regular
+   * file whose entry name satisfies [predicate]. Handles ustar name splitting (name +
+   * 155-byte prefix), GNU 'L' long-name entries, and reads through other entries without
+   * buffering the whole archive. Entry payloads are padded to 512-byte boundaries.
+   */
+  private fun extractGzipTarEntry(
+      tarGz: File,
+      predicate: (name: String) -> Boolean,
+  ): ByteArray? {
+    GZIPInputStream(BufferedInputStream(FileInputStream(tarGz)), 64 * 1024).use { gz ->
+      val header = ByteArray(512)
+      var longName: String? = null
+      while (true) {
+        var off = 0
+        while (off < 512) {
+          val read = gz.read(header, off, 512 - off)
+          if (read < 0) {
+            if (off == 0) return null
+            throw IOException("truncated tar header ($off/512 bytes)")
+          }
+          off += read
+        }
+        if (header.all { it == 0.toByte() }) return null // end-of-archive marker
+        val size = parseTarOctal(header, 124, 12)
+            ?: throw IOException("invalid tar size field for entry")
+        val paddedSize = (size + 511) / 512 * 512
+        val typeByte = header[156]
+        val baseName = parseTarString(header, 0, 100).orEmpty()
+        val prefix = parseTarString(header, 345, 155)
+        val name = if (!prefix.isNullOrEmpty() && baseName.isNotEmpty()) "$prefix/$baseName" else baseName
+        when {
+          typeByte == 'L'.code.toByte() -> {
+            // GNU long name: the payload is the name of the NEXT entry.
+            val buf = ByteArray(size.toInt())
+            readFully(gz, buf)
+            skipFully(gz, paddedSize - size)
+            longName = buf.toString(StandardCharsets.UTF_8).trimEnd('\u0000', '\n')
+          }
+          (typeByte == '0'.code.toByte() || typeByte == 0.toByte()) -> {
+            val effectiveName = longName ?: name
+            longName = null
+            if (predicate(effectiveName)) {
+              val buf = ByteArray(size.toInt())
+              readFully(gz, buf)
+              return buf
+            }
+            skipFully(gz, paddedSize)
+          }
+          else -> {
+            longName = null
+            skipFully(gz, paddedSize)
+          }
+        }
+      }
+    }
+  }
 
   fun ensureResolvConf(usrDir: File) {
     val etcDir = File(usrDir, "etc").apply { mkdirs() }

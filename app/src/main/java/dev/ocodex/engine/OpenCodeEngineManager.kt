@@ -130,6 +130,22 @@ object OpenCodeEngineManager {
     }
 
     return try {
+      // v4.1.1: one-time install of OpenCode's process daemon (opencode-pty) so background
+      // shell commands survive server restarts. Verified on v2.4.6: without it every spawn
+      // logs "process daemon unavailable; spawning shell command instead". Non-fatal by
+      // design — OpenCode falls back to direct spawns when the daemon cannot be fetched.
+      runCatching {
+        TermuxBootstrapManager.installPtyDaemonIfNeeded(RuntimeEnvironment.prefixDir(app)) { msg ->
+          appendLog(LogLevel.INFO, msg)
+        }
+      }
+          .onFailure {
+            appendLog(
+                LogLevel.WARN,
+                "opencode-pty process daemon unavailable (${it.message}) — OpenCode will spawn shell commands directly; background commands will not survive restarts",
+            )
+          }
+
       val env = RuntimeEnvironment.prepareEnvironment(app, proxyPort = 0, config = cfg)
       val prefixDir = RuntimeEnvironment.prefixDir(app)
       val homeDir = RuntimeEnvironment.homeDir(app)

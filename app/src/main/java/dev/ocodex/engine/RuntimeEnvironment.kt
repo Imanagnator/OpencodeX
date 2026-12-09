@@ -223,6 +223,15 @@ object RuntimeEnvironment {
     env["ANDROID_ROOT"] = "/system"
     env["ANDROID_DATA"] = "/data"
 
+    // v4.1.1: point OpenCode at its process daemon by absolute path. Verified against
+    // v2.4.6 sources (packages/core/src/persistent-pty/daemon.ts): the client resolves
+    // `process.env.OPENCODE_PTY_BIN || "opencode-pty"`; an absolute pin removes any
+    // dependence on $PATH lookup for the daemon spawn.
+    val ptyBin = File(usr, "bin/opencode-pty")
+    if (ptyBin.isFile && ptyBin.length() > 0L) {
+      env["OPENCODE_PTY_BIN"] = ptyBin.absolutePath
+    }
+
     if (certFile.isFile && certFile.length() > 1024L) {
       val caPath = certFile.absolutePath
       env["SSL_CERT_FILE"] = caPath
