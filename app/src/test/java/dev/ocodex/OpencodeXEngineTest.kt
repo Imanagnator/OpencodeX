@@ -176,7 +176,9 @@ class OpencodeXEngineTest {
     assertFalse(snap.isRunning)
     assertFalse(snap.isCompleted)
     assertTrue(snap.needsBundledApk)
-    assertEquals(5, snap.steps.size)
+    // 6 steps since v4.1.1: verify bridge, bootstrap, apt hooks, OpenCode .deb,
+    // opencode-pty process daemon, boot engine.
+    assertEquals(6, snap.steps.size)
   }
 
   @Test
