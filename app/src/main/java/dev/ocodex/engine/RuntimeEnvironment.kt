@@ -398,6 +398,92 @@ object RuntimeEnvironment {
     result.sortedBy { it.id }
   }.getOrDefault(emptyList())
 
+  /** Returns the stored API key of a custom provider entry (empty when absent). */
+  fun readCustomAiProviderApiKey(context: Context, providerId: String): String = runCatching {
+    val id = providerId.trim().lowercase()
+    val file = configFile(context)
+    if (!file.isFile) return@runCatching ""
+    val root = runCatching { JSONObject(file.readText(StandardCharsets.UTF_8)) }.getOrNull()
+        ?: return@runCatching ""
+    val entry = root.optJSONObject("provider")?.optJSONObject(id) ?: return@runCatching ""
+    entry.optJSONObject("options")?.optString("apiKey").orEmpty()
+  }.getOrDefault("")
+
+  // ── v4.2.2: BYOAK direct chat (OpenCode stays the primary agent) ──
+
+  /**
+   * Documented OpenAI-compatible base URLs for the well-known providers whose
+   * public APIs speak the `/chat/completions` wire format (verified against the
+   * providers' published API references). Anthropic is intentionally absent:
+   * its native API is NOT OpenAI-compatible, so its key works in OpenCode mode
+   * (env-var injection) but not in BYOAK direct mode.
+   */
+  val WELL_KNOWN_PROVIDER_BASE_URLS: Map<String, String> =
+      mapOf(
+          "openai" to "https://api.openai.com/v1",
+          "groq" to "https://api.groq.com/openai/v1",
+          "deepseek" to "https://api.deepseek.com/v1",
+          "xai" to "https://api.x.ai/v1",
+          "mistral" to "https://api.mistral.ai/v1",
+          "together" to "https://api.together.xyz/v1",
+          "openrouter" to "https://openrouter.ai/api/v1",
+          // Google's documented OpenAI-compatibility layer for Gemini models.
+          "gemini" to "https://generativelanguage.googleapis.com/v1beta/openai",
+      )
+
+  /**
+   * Resolves the user's BYOAK direct-chat selection into a concrete endpoint.
+   * Custom providers come from opencode.json (base URL + stored key + model
+   * list); well-known providers use their documented OpenAI-compatible base
+   * URL plus the key saved in Settings. Returns null when the selection is
+   * incomplete (no provider, no key, or no model) — the UI explains that.
+   */
+  fun resolveByoakDirectConfig(
+      context: Context,
+      config: ProviderConfig,
+      requireModel: Boolean = true,
+  ): ByoakDirectConfig? {
+    val id = config.byoakProviderId.trim().lowercase()
+    if (id.isBlank()) return null
+    val custom = readCustomAiProviders(context).firstOrNull { it.id == id }
+    if (custom != null) {
+      val model = config.byoakModel.trim().ifBlank { custom.modelIds.firstOrNull().orEmpty() }
+      // requireModel=false powers the GET /models listing (model not chosen yet).
+      if (model.isBlank() && requireModel) return null
+      val key = readCustomAiProviderApiKey(context, id)
+      return ByoakDirectConfig(
+          providerId = id,
+          displayName = custom.name,
+          baseUrl = custom.baseUrl.trimEnd('/'),
+          apiKey = key,
+          model = model,
+      )
+    }
+    val baseUrl = WELL_KNOWN_PROVIDER_BASE_URLS[id] ?: return null
+    val key =
+        when (id) {
+          "openai" -> config.openAiApiKey
+          "groq" -> config.groqApiKey
+          "deepseek" -> config.deepseekApiKey
+          "xai" -> config.xaiApiKey
+          "mistral" -> config.mistralApiKey
+          "together" -> config.togetherApiKey
+          "openrouter" -> config.openRouterApiKey
+          "gemini" -> config.geminiApiKey
+          else -> ""
+        }
+    if (key.isBlank()) return null
+    val model = config.byoakModel.trim()
+    if (model.isBlank() && requireModel) return null
+    return ByoakDirectConfig(
+        providerId = id,
+        displayName = id,
+        baseUrl = baseUrl,
+        apiKey = key,
+        model = model,
+    )
+  }
+
   private fun ensureFallbackCaBundle(caFile: File) {
     if (caFile.isFile && caFile.length() > 10_000L) return
     runCatching {
@@ -443,12 +529,12 @@ object RuntimeEnvironment {
     gitConfig.writeText(
         """
         [safe]
-        	directory = *
+                directory = *
         [init]
-        	defaultBranch = main
+                defaultBranch = main
         [user]
-        	name = OpencodeX User
-        	email = user@opencodex.local
+                name = OpencodeX User
+                email = user@opencodex.local
         """
             .trimIndent() + "\n",
         StandardCharsets.UTF_8,

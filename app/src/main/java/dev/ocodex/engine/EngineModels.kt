@@ -61,6 +61,26 @@ enum class AppThemeMode(val wireValue: String) {
   }
 }
 
+/**
+ * v4.2.2: which agent brain answers the chat composer.
+ *
+ * - [OPENCODE] is the app's PRIMARY and DEFAULT system: the full local coding
+ *   agent (tools, files, git, sessions, slash commands).
+ * - [BYOAK_DIRECT] is an opt-in plain-chat mode: the app streams straight from
+ *   an OpenAI-compatible endpoint with the user's own API key — no engine
+ *   round-trip, no agent tools. Switchable only in Settings; the local engine
+ *   keeps booting as the app's backbone (Files/Git panels, engine mode chat).
+ */
+enum class AgentMode(val wireValue: String) {
+  OPENCODE("opencode"),
+  BYOAK_DIRECT("byoak");
+
+  companion object {
+    fun fromWire(value: String?): AgentMode =
+        entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: OPENCODE
+  }
+}
+
 data class ProviderConfig(
     val anthropicApiKey: String = "",
     val openAiApiKey: String = "",
@@ -82,6 +102,26 @@ data class ProviderConfig(
     // v4.2.0: one-time feature tour. False for every existing user exactly once,
     // then persisted so the tour never nags again.
     val onboardingCompleted: Boolean = false,
+    // v4.2.2: agent system switch (Settings). OPENCODE is the default/primary.
+    val agentMode: AgentMode = AgentMode.OPENCODE,
+    // v4.2.2: BYOAK direct-chat target (provider id from the well-known list or
+    // a custom provider id, plus the model to request). Empty until configured.
+    val byoakProviderId: String = "",
+    val byoakModel: String = "",
+)
+
+/**
+ * v4.2.2: fully-resolved endpoint for BYOAK direct chat (OpenAI-compatible
+ * /chat/completions with streaming). Built by RuntimeEnvironment from the
+ * saved provider keys / custom providers; `null` until the user picked both a
+ * provider (with a key) and a model.
+ */
+data class ByoakDirectConfig(
+    val providerId: String,
+    val displayName: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val model: String,
 )
 
 /**

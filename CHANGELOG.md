@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.2.2] - 2026-12-09
+
+### Fixed
+- **Engine boot race — two supervisors killed each other's bridge (the "not working" boot loop).** Verified against the real device log: two `startEngineBlocking` calls ran concurrently (app-open auto-boot colliding with a send-fallback boot / setup-completion boot / service restart), the old entry check only short-circuited a *fully* Running engine, so both spawned `libbridge.so`; the loser failed to bind `127.0.0.1:1244` (`address already in use`), its supervisor logged `Bridge exited while booting OpenCode`, and its failure path called the global `stopEngine()` — **killing the winner's healthy bridge and OpenCode**. That produced the observed cascade: repeated launches, `Local Go bridge & OpenCode stopped.` spam, a bogus `did not become ready within 50s`, and eventually two separate full boots. Fixes:
+  - Engine boots are now single-flight: the entire boot sequence is serialized behind a boot lock; a second caller waits, then early-returns when the first boot reached Running (or performs a serial retry when it failed — exactly what the send-fallback wants).
+  - `stopEngine()` no longer logs/changes state when nothing was running, so racing supervisors cannot stack identical "stopped." lines.
+  - The bridge stdout reader only reports "exited unexpectedly" while its process is still the registered bridge — a failed bind (superseded boot) no longer logs scary WARN lines for a bridge that never served traffic.
+- **Go bridge version string** now matches the app (`opencodex-bridge 4.2.2` in the boot log instead of the stale `4.1.1`).
+
+### Added
+- **Full-screen Settings tab.** Settings now opens as a real full-screen page (own header + close, scrollable, all sections in one place: agent system, engine controls, re-run setup, theme, remote server, BYOAK keys, custom providers, logs, reset) instead of the small 560dp bottom popup. The other sheets (first-run setup, model picker) keep their original popup style.
+- **Agent system switch — OpenCode stays the default and primary.** Settings → Agent system:
+  - **OpenCode (default · primary)** — the full local coding engine, exactly as before.
+  - **BYOAK direct chat** (opt-in) — the composer streams straight from the user's own OpenAI-compatible API with no engine round-trip: well-known providers with a saved key (OpenAI, Groq, DeepSeek, xAI, Mistral, Together, OpenRouter, Google Gemini's compatibility layer) or any custom provider saved in the BYOAK section. Provider picker + model picker (real `GET {base}/models` fetch with a manual-ID fallback), persisted across restarts. Anthropic is documented as engine-only (its API is not OpenAI-compatible).
+  - Direct chat is real streaming SSE (`chat/completions`, `stream:true`), shares the same chat UI, renders in a separate thread, exports with the drawer's export action, and obeys the token-bleed rules: exactly one POST per send, no automatic retries ever, history capped to the last 40 messages, working Stop button (the composer stop routes to the active system), failures reported honestly and empty reply bubbles removed.
+  - In BYOAK mode slash commands show a clear "engine feature" toast instead of silently failing; OpenCode mode is untouched.
+
 ## [4.2.1] - 2026-12-09
 
 ### Fixed

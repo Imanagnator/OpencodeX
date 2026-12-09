@@ -24,6 +24,9 @@ class RuntimeConfigStore(context: Context) {
           setupCompleted = prefs.getBoolean(KEY_SETUP_COMPLETED, false),
           setupCompletedAtMs = prefs.getLong(KEY_SETUP_COMPLETED_AT, 0L),
           onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false),
+          agentMode = AgentMode.fromWire(prefs.getString(KEY_AGENT_MODE, AgentMode.OPENCODE.wireValue)),
+          byoakProviderId = prefs.getString(KEY_BYOAK_PROVIDER, "").orEmpty(),
+          byoakModel = prefs.getString(KEY_BYOAK_MODEL, "").orEmpty(),
       )
 
   fun save(config: ProviderConfig) {
@@ -45,6 +48,9 @@ class RuntimeConfigStore(context: Context) {
         .putBoolean(KEY_SETUP_COMPLETED, config.setupCompleted)
         .putLong(KEY_SETUP_COMPLETED_AT, config.setupCompletedAtMs)
         .putBoolean(KEY_ONBOARDING_COMPLETED, config.onboardingCompleted)
+        .putString(KEY_AGENT_MODE, config.agentMode.wireValue)
+        .putString(KEY_BYOAK_PROVIDER, config.byoakProviderId.trim().lowercase())
+        .putString(KEY_BYOAK_MODEL, config.byoakModel.trim())
         .apply()
   }
 
@@ -66,6 +72,20 @@ class RuntimeConfigStore(context: Context) {
 
   fun setOnboardingCompleted(completed: Boolean) {
     prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, completed).apply()
+  }
+
+  /** v4.2.2: persists the agent-system switch without touching other settings. */
+  fun setAgentMode(mode: AgentMode) {
+    prefs.edit().putString(KEY_AGENT_MODE, mode.wireValue).apply()
+  }
+
+  /** v4.2.2: persists the BYOAK direct-chat provider/model pair. */
+  fun setByoakTarget(providerId: String, model: String) {
+    prefs
+        .edit()
+        .putString(KEY_BYOAK_PROVIDER, providerId.trim().lowercase())
+        .putString(KEY_BYOAK_MODEL, model.trim())
+        .apply()
   }
 
   fun resetAll() {
@@ -90,5 +110,8 @@ class RuntimeConfigStore(context: Context) {
     private const val KEY_SETUP_COMPLETED = "setup_completed"
     private const val KEY_SETUP_COMPLETED_AT = "setup_completed_at_ms"
     private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+    private const val KEY_AGENT_MODE = "agent_mode"
+    private const val KEY_BYOAK_PROVIDER = "byoak_provider_id"
+    private const val KEY_BYOAK_MODEL = "byoak_model_id"
   }
 }

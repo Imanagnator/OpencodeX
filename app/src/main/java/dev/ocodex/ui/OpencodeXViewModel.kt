@@ -9,8 +9,10 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.ocodex.BuildConfig
+import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AiProviderEntry
 import dev.ocodex.engine.AppThemeMode
+import dev.ocodex.engine.ByoakDirectConfig
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
 import dev.ocodex.engine.OpenCodeEngineManager
@@ -21,6 +23,7 @@ import dev.ocodex.engine.RuntimeEnvironment
 import dev.ocodex.engine.RuntimeSetupManager
 import dev.ocodex.engine.SetupSnapshot
 import dev.ocodex.opencode.BridgeWorkspaceClient
+import dev.ocodex.opencode.ByoakDirectClient
 import dev.ocodex.opencode.FsEntry
 import dev.ocodex.opencode.FsSearchHit
 import dev.ocodex.opencode.GitCommitEntry
@@ -55,6 +58,12 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/**
+ * v4.2.2: BYOAK direct-chat delta flush throttle (ms) — coalesces rapid SSE
+ * deltas so a fast stream does not recompose the thread on every token.
+ */
+private const val BYOAK_FLUSH_INTERVAL_MS = 60L
 
 enum class ActiveOverlay {
   NONE,
@@ -157,6 +166,11 @@ data class ChatUiState(
     val composerText: String = "",
     val providerConfig: ProviderConfig = ProviderConfig(),
     val customProviders: List<AiProviderEntry> = emptyList(),
+    // v4.2.2 BYOAK direct chat: separate thread so the OpenCode session history
+    // is never mixed with the direct-provider conversation.
+    val byoakMessages: List<OpenCodeMessage> = emptyList(),
+    val byoakConfig: ByoakDirectConfig? = null,
+    val byoakModelOptions: List<String> = emptyList(),
     val toastMessage: String? = null,
     val toastIsError: Boolean = false,
     val activePanel: ActivePanel = ActivePanel.NONE,
@@ -166,6 +180,14 @@ data class ChatUiState(
 ) {
   val activeSession: OpenCodeSession?
     get() = sessions.firstOrNull { it.id == activeSessionId }
+
+  /**
+   * v4.2.2: the messages the chat thread renders. OpenCode mode (default) shows
+   * the engine session; BYOAK direct mode shows the direct-provider thread.
+   */
+  val threadMessages: List<OpenCodeMessage>
+    get() =
+        if (providerConfig.agentMode == AgentMode.BYOAK_DIRECT) byoakMessages else messages
 
   val filteredSessions: List<OpenCodeSession>
     get() {
@@ -258,6 +280,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private var lastAutoConnectKey: String? = null
   private var lastAutoConnectAttemptMs: Long = 0L
   private var autoConnectFailStreak: Int = 0
+  // v4.2.2 BYOAK direct chat: the in-flight client (cancel handle) — one at a time.
+  private var byoakClient: ByoakDirectClient? = null
 
   init {
     val saved = configStore.load()
@@ -285,6 +309,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       )
     }
     refreshWorkspaceFolders()
+    resolveByoakConfig()
 
     viewModelScope.launch {
       OpenCodeEngineManager.snapshot.collectLatest { snap ->
@@ -525,6 +550,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       it.copy(
           providerConfig = ProviderConfig(),
           customProviders = emptyList(),
+          byoakMessages = emptyList(),
+          byoakConfig = null,
+          byoakModelOptions = emptyList(),
           activeWorkspacePath = defaultWs,
           activeSessionId = null,
           messages = emptyList(),
@@ -656,9 +684,23 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun exportActiveSessionMarkdown(): String? {
-    val session = _uiState.value.activeSession ?: return null
-    val msgs = _uiState.value.messages
+    // v4.2.2: export exactly what the user sees on screen — the OpenCode engine
+    // session in the default mode, the BYOAK direct thread in direct mode.
+    val byoak = _uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT
+    val msgs =
+        if (byoak) {
+          _uiState.value.byoakMessages
+        } else {
+          _uiState.value.messages
+        }
     if (msgs.isEmpty()) return null
+    val title =
+        if (byoak) {
+          val cfg = _uiState.value.byoakConfig
+          "BYOAK direct chat${cfg?.let { " — ${it.displayName} · ${it.model}" } ?: ""}"
+        } else {
+          _uiState.value.activeSession?.title ?: "OpenCode session"
+        }
     val body =
         msgs.joinToString("\n\n---\n\n") { m ->
           when (m) {
@@ -673,7 +715,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
             is OpenCodeMessage.LedgerNote -> "_${m.summary}_"
           }
         }
-    return "# ${session.title}\n\n$body\n"
+    return "# $title\n\n$body\n"
   }
 
   // ---- Server Connection & Sync ----
@@ -827,12 +869,28 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
             activeSessionId = null,
             messages = emptyList(),
             sessionDiffs = emptyList(),
+            // v4.2.2: in BYOAK direct mode "New chat" clears the direct thread.
+            byoakMessages =
+                if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
+                  emptyList()
+                } else {
+                  it.byoakMessages
+                },
             drawerOpen = false,
         )
       }
       return
     }
     viewModelScope.launch {
+      // v4.2.2: BYOAK direct mode has no engine session — "New chat" just
+      // clears the direct thread instead of talking to the engine.
+      if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
+        _uiState.update {
+          it.copy(byoakMessages = emptyList(), isSessionBusy = false, drawerOpen = false)
+        }
+        showToast("New chat started")
+        return@launch
+      }
       try {
         val state = _uiState.value
         val created =
@@ -904,6 +962,13 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   fun sendPrompt(overrideText: String? = null) {
     val text = (overrideText ?: _uiState.value.composerText).trim()
     if (text.isEmpty() || _uiState.value.isSending) return
+    // v4.2.2: BYOAK direct mode routes the composer straight to the user's own
+    // OpenAI-compatible provider — the local engine is NOT required for this
+    // chat path (that is the point of the opt-in second agent system).
+    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
+      sendByoakPrompt(text, clearComposer = overrideText == null)
+      return
+    }
     if (!_uiState.value.isServerConnected) {
       // v4.0.x jumped straight to the first-run setup sheet here, yanking the user
       // out of the chat on every submit while the engine was still booting or
@@ -1037,6 +1102,15 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     // two concurrent submissions to one session is exactly the duplicated-cost
     // bug class we keep out of this app.
     if (_uiState.value.isSending) return
+    // v4.2.2: slash commands are an OpenCode-engine capability; in BYOAK direct
+    // chat there is no engine session to run them in.
+    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
+      showToast(
+          "Slash commands run with the OpenCode engine — switch the agent system in Settings",
+          isError = true,
+      )
+      return
+    }
     if (!_uiState.value.isServerConnected) {
       showToast("Engine is not connected yet — connecting…", isError = true)
       when (_uiState.value.engine.state) {
@@ -1163,6 +1237,200 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  // ---- v4.2.2 Agent system: OpenCode (default/primary) vs BYOAK direct chat ----
+
+  /** Silent re-resolution of the BYOAK direct endpoint from the saved settings. */
+  private fun resolveByoakConfig() {
+    viewModelScope.launch {
+      val cfg = _uiState.value.providerConfig
+      val resolved =
+          withContext(Dispatchers.IO) {
+            RuntimeEnvironment.resolveByoakDirectConfig(appContext, cfg)
+          }
+      _uiState.update { it.copy(byoakConfig = resolved) }
+    }
+  }
+
+  /** Settings switch: OpenCode stays the primary agent; BYOAK direct is opt-in. */
+  fun setAgentMode(mode: AgentMode) {
+    val updated = _uiState.value.providerConfig.copy(agentMode = mode)
+    configStore.setAgentMode(mode)
+    _uiState.update { it.copy(providerConfig = updated) }
+    viewModelScope.launch {
+      val resolved =
+          withContext(Dispatchers.IO) {
+            RuntimeEnvironment.resolveByoakDirectConfig(appContext, updated)
+          }
+      _uiState.update { it.copy(byoakConfig = resolved) }
+      when (mode) {
+        AgentMode.OPENCODE -> showToast("OpenCode agent (default) — the full coding engine answers")
+        AgentMode.BYOAK_DIRECT ->
+            if (resolved == null) {
+              showToast("BYOAK direct chat — now pick a provider & model below")
+            } else {
+              showToast("BYOAK direct chat — ${resolved.displayName} · ${resolved.model}")
+            }
+      }
+    }
+  }
+
+  /** Switching provider resets the model — every provider has its own model IDs. */
+  fun setByoakProvider(providerId: String) {
+    val updated = _uiState.value.providerConfig.copy(byoakProviderId = providerId, byoakModel = "")
+    configStore.setByoakTarget(providerId, "")
+    _uiState.update { it.copy(providerConfig = updated, byoakModelOptions = emptyList()) }
+    resolveByoakConfig()
+  }
+
+  fun setByoakModel(model: String) {
+    val updated = _uiState.value.providerConfig.copy(byoakModel = model)
+    configStore.setByoakTarget(updated.byoakProviderId, model)
+    _uiState.update { it.copy(providerConfig = updated) }
+    resolveByoakConfig()
+  }
+
+  /** Fetches the endpoint's model list (GET /models) for the BYOAK model picker. */
+  fun fetchByoakModels() {
+    val pc = _uiState.value.providerConfig
+    viewModelScope.launch {
+      val listing =
+          withContext(Dispatchers.IO) {
+            RuntimeEnvironment.resolveByoakDirectConfig(appContext, pc, requireModel = false)
+          }
+      if (listing == null) {
+        showToast("Save a key for this provider first (BYOAK section above)", isError = true)
+        return@launch
+      }
+      val result = withContext(Dispatchers.IO) { ByoakDirectClient(listing).fetchModels() }
+      result
+          .onSuccess { ids ->
+            _uiState.update { it.copy(byoakModelOptions = ids) }
+            showToast("${ids.size} models fetched — tap one to use it")
+          }
+          .onFailure { e ->
+            showToast(
+                "Could not list models: ${e.message ?: "unknown error"} — type the model ID manually",
+                isError = true,
+            )
+          }
+    }
+  }
+
+  /** Composer stop button: routes to whichever agent system is answering. */
+  fun stopActiveReply() {
+    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
+      byoakClient?.cancel()
+    } else {
+      interruptActiveSession()
+    }
+  }
+
+  /**
+   * BYOAK direct send: exactly ONE streaming POST to the user's provider. No
+   * retries anywhere — a retry after a partial stream would double-bill the
+   * user (the app's standing token-bleed rule); failures keep the thread
+   * intact and are reported honestly.
+   */
+  private fun sendByoakPrompt(text: String, clearComposer: Boolean) {
+    val cfg = _uiState.value.byoakConfig
+    if (cfg == null) {
+      showToast("Pick a provider & model for BYOAK chat in Settings first", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+            isSending = true,
+            isSessionBusy = true,
+            composerText = if (clearComposer) "" else it.composerText,
+        )
+      }
+      val userMsg =
+          OpenCodeMessage.UserMessage(
+              id = "byoak_u_${System.currentTimeMillis()}",
+              sessionID = "byoak-direct",
+              text = text,
+              createdAtMs = System.currentTimeMillis(),
+          )
+      val assistantId = "byoak_a_${System.currentTimeMillis()}"
+      val placeholder =
+          OpenCodeMessage.AssistantMessage(
+              id = assistantId,
+              sessionID = "byoak-direct",
+              agentId = "byoak",
+              modelRef = OpenCodeModelRef(providerID = cfg.providerId, id = cfg.model),
+              parts = listOf(OpenCodeAssistantPart.TextPart(ordinal = 0, text = "")),
+              createdAtMs = System.currentTimeMillis(),
+          )
+      _uiState.update { it.copy(byoakMessages = it.byoakMessages + userMsg + placeholder) }
+
+      val historyForRequest = _uiState.value.byoakMessages
+      val client = ByoakDirectClient(cfg)
+      byoakClient = client
+      var lastFlushMs = 0L
+      val buffer = StringBuilder()
+      fun flushBuffer(force: Boolean) {
+        if (buffer.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastFlushMs < BYOAK_FLUSH_INTERVAL_MS) return
+        lastFlushMs = now
+        val chunk = buffer.toString()
+        buffer.setLength(0)
+        _uiState.update { st ->
+          val next =
+              st.byoakMessages.map { msg ->
+                if (msg is OpenCodeMessage.AssistantMessage && msg.id == assistantId) {
+                  val parts =
+                      msg.parts.mapIndexed { i, p ->
+                        if (p is OpenCodeAssistantPart.TextPart && i == 0) {
+                          p.copy(text = p.text + chunk)
+                        } else p
+                      }
+                  msg.copy(parts = parts)
+                } else msg
+              }
+          st.copy(byoakMessages = next)
+        }
+      }
+
+      val result =
+          withContext(Dispatchers.IO) {
+            client.streamChat(historyForRequest) { piece ->
+              buffer.append(piece)
+              flushBuffer(force = false)
+            }
+          }
+      flushBuffer(force = true)
+      byoakClient = null
+      _uiState.update { it.copy(isSending = false, isSessionBusy = false) }
+      result
+          .onSuccess { /* deltas already painted the reply into the thread */ }
+          .onFailure { e ->
+            val stoppedByUser = e.message?.contains("Stopped by user") == true
+            val assistantBlank =
+                _uiState.value.byoakMessages.any { m ->
+                  m is OpenCodeMessage.AssistantMessage &&
+                      m.id == assistantId &&
+                      m.parts.filterIsInstance<OpenCodeAssistantPart.TextPart>().all {
+                        it.text.isBlank()
+                      }
+                }
+            if (assistantBlank) {
+              // Nothing arrived — remove the empty bubble instead of showing a
+              // dead message stub.
+              _uiState.update { st ->
+                st.copy(byoakMessages = st.byoakMessages.filterNot { it.id == assistantId })
+              }
+            }
+            if (stoppedByUser) {
+              showToast("Stopped")
+            } else {
+              showToast("BYOAK request failed: ${e.message ?: "unknown error"}", isError = true)
+            }
+          }
+    }
+  }
+
   // ---- Optional Provider API Keys (BYOAK) ----
 
   /**
@@ -1210,6 +1478,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           }
       configStore.save(next)
       _uiState.update { it.copy(providerConfig = next) }
+      // v4.2.2: the key may complete a BYOAK direct provider — re-resolve.
+      resolveByoakConfig()
 
       // 2) Best-effort live registration on the running server so it is listed
       //    under credentials. Failure is non-fatal and reported honestly.
@@ -1265,6 +1535,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch {
       val list = withContext(Dispatchers.IO) { RuntimeEnvironment.readCustomAiProviders(appContext) }
       _uiState.update { it.copy(customProviders = list) }
+      // v4.2.2: provider list changed → the BYOAK direct target may now exist.
+      resolveByoakConfig()
     }
   }
 

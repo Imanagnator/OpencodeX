@@ -138,8 +138,10 @@ fun OpencodeChatScreen(
 
   // Jump (animated) to the newest item when a message is appended — but never
   // yank the list while the user is reading back through history.
-  LaunchedEffect(state.messages.size) {
-    if (state.messages.isNotEmpty() && isAtBottom) {
+  // v4.2.2: threadMessages so the auto-follow works in BOTH agent systems
+  // (OpenCode engine session and BYOAK direct chat).
+  LaunchedEffect(state.threadMessages.size) {
+    if (state.threadMessages.isNotEmpty() && isAtBottom) {
       val target = listState.layoutInfo.totalItemsCount - 1
       if (target >= 0) listState.animateScrollToItem(target)
     }
@@ -148,14 +150,14 @@ fun OpencodeChatScreen(
   // While a reply streams, its text grows without changing the item count.
   // Follow the growth only when the reader is already at the bottom.
   val lastMessageTextLength =
-      remember(state.messages) {
-        (state.messages.lastOrNull() as? OpenCodeMessage.AssistantMessage)
+      remember(state.threadMessages) {
+        (state.threadMessages.lastOrNull() as? OpenCodeMessage.AssistantMessage)
             ?.parts
             ?.sumOf { part -> (part as? OpenCodeAssistantPart.TextPart)?.text?.length ?: 0 }
             ?: 0
       }
   LaunchedEffect(lastMessageTextLength) {
-    if (state.messages.isNotEmpty() && isAtBottom && lastMessageTextLength > 0) {
+    if (state.threadMessages.isNotEmpty() && isAtBottom && lastMessageTextLength > 0) {
       val target = listState.layoutInfo.totalItemsCount - 1
       if (target >= 0) listState.scrollToItem(target)
     }
@@ -197,7 +199,7 @@ fun OpencodeChatScreen(
 
       // ── Chat thread ──
       Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-        if (state.messages.isEmpty()) {
+        if (state.threadMessages.isEmpty()) {
           LazyColumn(
               modifier = Modifier.fillMaxSize().testTag("chat_empty_scroll"),
               contentPadding = PaddingValues(bottom = 20.dp),
@@ -236,10 +238,10 @@ fun OpencodeChatScreen(
               }
             }
 
-            itemsIndexed(state.messages, key = { _, m -> m.id }) { idx, msg ->
+            itemsIndexed(state.threadMessages, key = { _, m -> m.id }) { idx, msg ->
               val isStreaming =
                   state.isSessionBusy &&
-                      idx == state.messages.lastIndex &&
+                      idx == state.threadMessages.lastIndex &&
                       msg is OpenCodeMessage.AssistantMessage
               ChatMessageBubble(
                   message = msg,
@@ -281,8 +283,8 @@ fun OpencodeChatScreen(
           Surface(
               onClick = {
                 scope.launch {
-                  if (state.messages.isNotEmpty()) {
-                    listState.animateScrollToItem(state.messages.lastIndex)
+                  if (state.threadMessages.isNotEmpty()) {
+                    listState.animateScrollToItem(state.threadMessages.lastIndex)
                   }
                 }
               },
@@ -364,7 +366,7 @@ fun OpencodeChatScreen(
               viewModel.sendPrompt()
             }
           },
-          onStop = viewModel::interruptActiveSession,
+          onStop = viewModel::stopActiveReply,
           onRemoveIngested = viewModel::removeIngestedFile,
       )
     }
@@ -486,6 +488,10 @@ fun OpencodeChatScreen(
           onRestartEngine = viewModel::restartLocalEngine,
           onReconnect = viewModel::reconnectNow,
           onSetTheme = viewModel::setThemeMode,
+          onSetAgentMode = viewModel::setAgentMode,
+          onSetByoakProvider = viewModel::setByoakProvider,
+          onSetByoakModel = viewModel::setByoakModel,
+          onFetchByoakModels = viewModel::fetchByoakModels,
           onSaveRemoteUrl = viewModel::saveRemoteUrl,
           onSaveRemotePassword = viewModel::saveRemotePassword,
           onAddApiKey = { provider, key -> viewModel.addProviderApiKey(provider, key, provider) },
@@ -932,7 +938,17 @@ private fun ComposerDock(
       }
       Spacer(Modifier.weight(1f))
       Text(
-          text = if (state.isSessionBusy) "OpenCode is working…" else "",
+          text =
+              if (state.isSessionBusy) {
+                // v4.2.2: name whichever agent system is actually answering.
+                if (state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_DIRECT) {
+                  "BYOAK is answering…"
+                } else {
+                  "OpenCode is working…"
+                }
+              } else {
+                ""
+              },
           style = MonoPillStyle,
           color = palette.muted,
       )

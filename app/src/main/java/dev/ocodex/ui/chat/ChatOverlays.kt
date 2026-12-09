@@ -73,6 +73,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
@@ -161,6 +162,56 @@ private fun StudioSheet(
       )
       content()
     }
+  }
+}
+
+@Composable
+private fun StudioFullScreen(
+    title: String,
+    subtitle: String? = null,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  // v4.2.2: settings is a full-screen tab, not a small bottom popup — the user
+  // asked for a real settings window where everything can be set up in one place.
+  Column(
+      modifier =
+          Modifier.fillMaxSize()
+              .background(palette.bg)
+              .statusBarsPadding()
+              .navigationBarsPadding(),
+  ) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+            text = title,
+            style =
+                TextStyle(
+                    fontFamily = PlusJakartaFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 19.sp,
+                ),
+            color = palette.text,
+        )
+        if (subtitle != null) {
+          Text(
+              text = subtitle,
+              style = MonoPillStyle,
+              color = palette.muted,
+              modifier = Modifier.padding(top = 2.dp),
+          )
+        }
+      }
+      IconButtonLike(onClick = onDismiss) {
+        Icon(Icons.Outlined.Close, contentDescription = "Close", tint = palette.textDim)
+      }
+    }
+    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.border))
+    content()
   }
 }
 
@@ -872,6 +923,10 @@ fun SettingsSheet(
     onRestartEngine: () -> Unit,
     onReconnect: () -> Unit,
     onSetTheme: (AppThemeMode) -> Unit,
+    onSetAgentMode: (AgentMode) -> Unit,
+    onSetByoakProvider: (String) -> Unit,
+    onSetByoakModel: (String) -> Unit,
+    onFetchByoakModels: () -> Unit,
     onSaveRemoteUrl: (String) -> Unit,
     onSaveRemotePassword: (String) -> Unit,
     onAddApiKey: (String, String) -> Unit,
@@ -897,9 +952,9 @@ fun SettingsSheet(
   var customModels by rememberSaveable { mutableStateOf("") }
   var confirmReset by remember { mutableStateOf(false) }
 
-  StudioSheet(
+  StudioFullScreen(
       title = "Settings",
-      subtitle = "engine · theme · keys · logs",
+      subtitle = "agent · engine · keys · logs",
       onDismiss = onDismiss,
   ) {
     Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
@@ -935,6 +990,43 @@ fun SettingsSheet(
       TextButton(onClick = onOpenSetup) {
         Icon(Icons.Outlined.Download, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
         Text("  Set up & download (re-run)", color = palette.textDim)
+      }
+
+      // ── Agent system (v4.2.2) ──
+      SettingsSection("Agent system")
+      Text(
+          text =
+              "OpenCode is the default and PRIMARY agent — the full coding engine with " +
+                  "tools, files, git and sessions. BYOAK direct is an opt-in plain chat " +
+                  "with your own API key (OpenAI-compatible; no agent tools).",
+          style = MonoPillStyle,
+          color = palette.faint,
+      )
+      Spacer(Modifier.height(8.dp))
+      AgentModeCard(
+          title = "OpenCode (default · primary)",
+          body = "Full local coding agent: tools, files, git, slash commands, sessions.",
+          active = state.providerConfig.agentMode == AgentMode.OPENCODE,
+          palette = palette,
+          onClick = { onSetAgentMode(AgentMode.OPENCODE) },
+      )
+      Spacer(Modifier.height(6.dp))
+      AgentModeCard(
+          title = "BYOAK direct chat",
+          body = "Stream straight from your own provider key. Plain conversation — no tools.",
+          active = state.providerConfig.agentMode == AgentMode.BYOAK_DIRECT,
+          palette = palette,
+          onClick = { onSetAgentMode(AgentMode.BYOAK_DIRECT) },
+      )
+      if (state.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
+        Spacer(Modifier.height(10.dp))
+        ByoakTargetPicker(
+            state = state,
+            palette = palette,
+            onSetByoakProvider = onSetByoakProvider,
+            onSetByoakModel = onSetByoakModel,
+            onFetchByoakModels = onFetchByoakModels,
+        )
       }
 
       // ── Theme ──
@@ -1368,6 +1460,186 @@ private fun EngineStatusCard(
         )
       }
     }
+  }
+}
+
+@Composable
+private fun AgentModeCard(
+    title: String,
+    body: String,
+    active: Boolean,
+    palette: dev.ocodex.ui.theme.OpencodePalette,
+    onClick: () -> Unit,
+) {
+  Column(
+      modifier =
+          Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(11.dp))
+              .background(if (active) palette.accentSoft else palette.surface2)
+              .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(11.dp))
+              .clickable(onClick = onClick)
+              .padding(horizontal = 12.dp, vertical = 10.dp),
+  ) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = if (active) palette.accent else palette.text,
+    )
+    Text(
+        text = body,
+        style = MonoPillStyle,
+        color = palette.faint,
+        modifier = Modifier.padding(top = 3.dp),
+    )
+  }
+}
+
+/**
+ * v4.2.2: BYOAK direct-chat target picker — only providers that can actually
+ * answer in direct mode are selectable: well-known ones with a saved key
+ * (Anthropic is excluded — its API is not OpenAI-compatible, it works in the
+ * OpenCode engine via env-var injection) and the user's custom providers.
+ */
+@Composable
+private fun ByoakTargetPicker(
+    state: ChatUiState,
+    palette: dev.ocodex.ui.theme.OpencodePalette,
+    onSetByoakProvider: (String) -> Unit,
+    onSetByoakModel: (String) -> Unit,
+    onFetchByoakModels: () -> Unit,
+) {
+  val wellKnownWithKeys =
+      listOf(
+          "openai" to state.providerConfig.openAiApiKey,
+          "groq" to state.providerConfig.groqApiKey,
+          "deepseek" to state.providerConfig.deepseekApiKey,
+          "xai" to state.providerConfig.xaiApiKey,
+          "mistral" to state.providerConfig.mistralApiKey,
+          "together" to state.providerConfig.togetherApiKey,
+          "openrouter" to state.providerConfig.openRouterApiKey,
+          "gemini" to state.providerConfig.geminiApiKey,
+      )
+          .filter { it.second.isNotBlank() }
+          .map { it.first }
+  val selectable = wellKnownWithKeys + state.customProviders.map { it.id }
+
+  if (selectable.isEmpty()) {
+    Text(
+        text =
+            "No direct-chat provider yet — save an API key above (any except Anthropic: " +
+                "engine-only) or add a custom OpenAI-compatible provider below.",
+        style = MonoPillStyle,
+        color = palette.amber,
+    )
+    return
+  }
+
+  Text(text = "Direct provider", style = MonoPillStyle, color = palette.muted)
+  Spacer(Modifier.height(6.dp))
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    selectable.chunked(3).forEach { row ->
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        row.forEach { provider ->
+          val active = state.providerConfig.byoakProviderId == provider
+          Box(
+              modifier =
+                  Modifier.weight(1f)
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(if (active) palette.accentSoft else palette.surface2)
+                      .border(
+                          1.dp,
+                          if (active) palette.accent else palette.border,
+                          RoundedCornerShape(8.dp),
+                      )
+                      .clickable { onSetByoakProvider(provider) }
+                      .padding(horizontal = 9.dp, vertical = 7.dp),
+              contentAlignment = Alignment.Center,
+          ) {
+            Text(
+                text = provider,
+                style = MonoPillStyle,
+                color = if (active) palette.accent else palette.textDim,
+            )
+          }
+        }
+        if (row.size < 3) repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+      }
+    }
+  }
+
+  Spacer(Modifier.height(10.dp))
+  Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Text(
+        text = "Model: " + state.providerConfig.byoakModel.ifBlank { "(none yet)" },
+        style = MonoPillStyle,
+        color = palette.textDim,
+        modifier = Modifier.weight(1f),
+    )
+    SecondaryButton(
+        label = "Fetch models",
+        icon = Icons.Outlined.Refresh,
+        enabled = true,
+        onClick = onFetchByoakModels,
+    )
+  }
+  if (state.byoakModelOptions.isNotEmpty()) {
+    Spacer(Modifier.height(6.dp))
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      state.byoakModelOptions.take(12).forEach { id ->
+        val active = state.providerConfig.byoakModel == id
+        Text(
+            text = id,
+            style = MonoPillStyle,
+            color = if (active) palette.accent else palette.textDim,
+            modifier =
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (active) palette.accentSoft else palette.surface2)
+                    .clickable { onSetByoakModel(id) }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+      }
+      if (state.byoakModelOptions.size > 12) {
+        Text(
+            text = "… and ${state.byoakModelOptions.size - 12} more — type its ID below",
+            style = MonoPillStyle,
+            color = palette.faint,
+        )
+      }
+    }
+  }
+  var manualModel by rememberSaveable { mutableStateOf("") }
+  Spacer(Modifier.height(6.dp))
+  Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+    OutlinedTextField(
+        value = manualModel,
+        onValueChange = { manualModel = it },
+        singleLine = true,
+        placeholder = { Text("model id — e.g. qwen3-coder", color = palette.faint) },
+        textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+        modifier = Modifier.weight(1f),
+    )
+    SecondaryButton(
+        label = "Use",
+        icon = Icons.Filled.Check,
+        enabled = manualModel.isNotBlank(),
+        onClick = {
+          onSetByoakModel(manualModel.trim())
+          manualModel = ""
+        },
+    )
+  }
+  if (state.byoakConfig != null) {
+    Text(
+        text = "Ready: ${state.byoakConfig.displayName} · ${state.byoakConfig.model} — go back and chat.",
+        style = MonoPillStyle,
+        color = palette.green,
+        modifier = Modifier.padding(top = 6.dp),
+    )
   }
 }
 

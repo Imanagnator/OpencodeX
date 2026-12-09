@@ -31,6 +31,19 @@ object OpenCodeEngineManager {
   private const val OPENCODE_BOOT_TIMEOUT_MS = 50_000L
 
   private val processLock = Any()
+  /**
+   * v4.2.2: serializes engine boots. The old entry check only short-circuited a
+   * FULLY Running engine, so two concurrent callers (app-open auto-boot colliding
+   * with a send-fallback boot, a setup-completion boot, or a service restart)
+   * BOTH spawned `libbridge.so`; the loser could not bind 127.0.0.1:1244
+   * ("address already in use"), its supervisor reported "Bridge exited while
+   * booting OpenCode", and its failure path called stopEngine() — killing the
+   * winner's healthy bridge + OpenCode. Real-device log on v4.2.0/4.1.x showed
+   * exactly this cascade. Holding bootLock for the whole boot makes a second
+   * caller WAIT, then early-return when the first boot reached Running (or a
+   * serial retry when it failed — which is what the send-fallback wants).
+   */
+  private val bootLock = Any()
   private var bridgeProcess: Process? = null
   @Volatile private var intentionalStop = false
   @Volatile private var currentAuthToken: String = ""
@@ -73,12 +86,14 @@ object OpenCodeEngineManager {
    */
   fun startEngineBlocking(context: Context, port: Int = BuildConfig.BRIDGE_PORT): Boolean {
     val app = context.applicationContext
-    synchronized(processLock) {
-      if (bridgeProcess?.isAlive == true && _snapshot.value.state is EngineState.Running) {
-        return true
+    // v4.2.2 single-flight: only one boot sequence may run at a time (see bootLock).
+    synchronized(bootLock) {
+      synchronized(processLock) {
+        if (bridgeProcess?.isAlive == true && _snapshot.value.state is EngineState.Running) {
+          return true
+        }
+        intentionalStop = false
       }
-      intentionalStop = false
-    }
 
     val diag = RuntimeEnvironment.inspect(app)
     val cfg = RuntimeConfigStore(app).load()
@@ -196,7 +211,12 @@ object OpenCodeEngineManager {
                 } catch (_: Exception) {
                 } finally {
                   val exit = runCatching { proc.waitFor() }.getOrDefault(-1)
-                  if (!intentionalStop) {
+                  // v4.2.2: only report an unexpected exit when this process is still
+                  // the registered bridge. A process that lost its registration (failed
+                  // bind, superseded boot, targeted stop) would otherwise log scary
+                  // WARN lines for a bridge that never served traffic.
+                  val stillCurrent = synchronized(processLock) { bridgeProcess === proc }
+                  if (!intentionalStop && stillCurrent) {
                     appendLog(LogLevel.WARN, "Go bridge exited unexpectedly (code=$exit)")
                     _snapshot.update { current ->
                       if (current.state is EngineState.Running) {
@@ -270,13 +290,16 @@ object OpenCodeEngineManager {
       _snapshot.update { it.copy(state = EngineState.Error("Failed to start engine", msg)) }
       false
     }
+    } // end bootLock — v4.2.2 single-flight boot serialization
   }
 
   fun stopEngine() {
     val proc: Process?
+    val hadEngine: Boolean
     synchronized(processLock) {
       intentionalStop = true
       proc = bridgeProcess
+      hadEngine = proc != null || _snapshot.value.state !is EngineState.Stopped
       bridgeProcess = null
       currentAuthToken = ""
     }
@@ -289,8 +312,13 @@ object OpenCodeEngineManager {
       } catch (_: Exception) {
       }
     }
-    appendLog(LogLevel.INFO, "Local Go bridge & OpenCode stopped.")
-    _snapshot.update { it.copy(state = EngineState.Stopped) }
+    // v4.2.2: only log/state-change when something was actually running or in a
+    // non-stopped state — repeated stop calls from racing supervisors used to
+    // stack identical "Local Go bridge & OpenCode stopped." lines in the log.
+    if (hadEngine) {
+      appendLog(LogLevel.INFO, "Local Go bridge & OpenCode stopped.")
+      _snapshot.update { it.copy(state = EngineState.Stopped) }
+    }
   }
 
   fun isEngineAlive(): Boolean = synchronized(processLock) { bridgeProcess?.isAlive == true }
