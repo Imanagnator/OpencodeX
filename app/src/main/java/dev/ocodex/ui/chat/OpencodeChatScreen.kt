@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.ocodex.R
 import dev.ocodex.engine.EngineState
+import dev.ocodex.opencode.OpenCodeAssistantPart
 import dev.ocodex.opencode.OpenCodeMessage
 import dev.ocodex.ui.ActiveOverlay
 import dev.ocodex.ui.ActivePanel
@@ -106,6 +107,9 @@ fun OpencodeChatScreen(
 
   BackHandler(enabled = state.drawerOpen || state.activeOverlay != ActiveOverlay.NONE || state.activePanel != ActivePanel.NONE) {
     when {
+      // Backing out of the one-time tour counts as "seen it" — never trap the
+      // user in an intro they didn't ask to re-enter.
+      state.activeOverlay == ActiveOverlay.WELCOME -> viewModel.completeOnboarding()
       state.activeOverlay != ActiveOverlay.NONE -> viewModel.closeOverlay()
       state.activePanel != ActivePanel.NONE -> viewModel.closePanel()
       state.drawerOpen -> viewModel.setDrawerOpen(false)
@@ -120,9 +124,40 @@ fun OpencodeChatScreen(
     }
   }
 
+  // v4.2.0 chat direction fix: the thread is anchored to the BOTTOM (like every
+  // normal chat app). Short conversations hug the composer and grow upward; the
+  // scroll bar only engages once the content actually overflows.
+  val isAtBottom by remember {
+    derivedStateOf {
+      val info = listState.layoutInfo
+      val total = info.totalItemsCount
+      val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+      total <= 1 || lastVisible >= total - 2
+    }
+  }
+
+  // Jump (animated) to the newest item when a message is appended — but never
+  // yank the list while the user is reading back through history.
   LaunchedEffect(state.messages.size) {
-    if (state.messages.isNotEmpty()) {
-      listState.animateScrollToItem(state.messages.lastIndex)
+    if (state.messages.isNotEmpty() && isAtBottom) {
+      val target = listState.layoutInfo.totalItemsCount - 1
+      if (target >= 0) listState.animateScrollToItem(target)
+    }
+  }
+
+  // While a reply streams, its text grows without changing the item count.
+  // Follow the growth only when the reader is already at the bottom.
+  val lastMessageTextLength =
+      remember(state.messages) {
+        (state.messages.lastOrNull() as? OpenCodeMessage.AssistantMessage)
+            ?.parts
+            ?.sumOf { part -> (part as? OpenCodeAssistantPart.TextPart)?.text?.length ?: 0 }
+            ?: 0
+      }
+  LaunchedEffect(lastMessageTextLength) {
+    if (state.messages.isNotEmpty() && isAtBottom && lastMessageTextLength > 0) {
+      val target = listState.layoutInfo.totalItemsCount - 1
+      if (target >= 0) listState.scrollToItem(target)
     }
   }
 
@@ -184,7 +219,7 @@ fun OpencodeChatScreen(
               state = listState,
               modifier = Modifier.fillMaxSize().testTag("chat_messages_list"),
               contentPadding = PaddingValues(top = 10.dp, bottom = 16.dp),
-              verticalArrangement = Arrangement.spacedBy(12.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
           ) {
             item(key = "session_pill") {
               Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -454,10 +489,21 @@ fun OpencodeChatScreen(
           onSaveRemoteUrl = viewModel::saveRemoteUrl,
           onSaveRemotePassword = viewModel::saveRemotePassword,
           onAddApiKey = { provider, key -> viewModel.addProviderApiKey(provider, key, provider) },
+          onAddCustomProvider = viewModel::addCustomAiProvider,
+          onRemoveCustomProvider = viewModel::removeCustomAiProvider,
+          onReplayIntro = viewModel::replayOnboarding,
           onDeleteCredential = viewModel::deleteCredential,
           onCopyLogs = viewModel::copyEngineLogs,
           onClearLogs = viewModel::clearEngineLogs,
           onResetAll = viewModel::resetAllLocalSettings,
+      )
+    }
+    ActiveOverlay.WELCOME -> {
+      OnboardingTour(
+          state = state,
+          onRunSetup = viewModel::runFirstTimeSetupAndDownload,
+          onOpenSettings = { viewModel.completeOnboarding(ActiveOverlay.SETTINGS) },
+          onComplete = viewModel::completeOnboarding,
       )
     }
     ActiveOverlay.NONE -> Unit

@@ -19,6 +19,9 @@ import org.json.JSONObject
 object RuntimeEnvironment {
   const val BIN_BRIDGE = "libbridge.so"
 
+  /** npm adapter used for every BYOAK custom provider entry (OpenAI-compatible). */
+  const val CUSTOM_PROVIDER_NPM = "@ai-sdk/openai-compatible"
+
   fun filesRoot(context: Context): File = context.applicationContext.filesDir
 
   fun prefixDir(context: Context): File {
@@ -254,6 +257,13 @@ object RuntimeEnvironment {
       env["GEMINI_API_KEY"] = config.geminiApiKey
     }
     if (config.openRouterApiKey.isNotBlank()) env["OPENROUTER_API_KEY"] = config.openRouterApiKey
+    // v4.2.0 BYOAK: the extended well-known provider set. OpenCode resolves the
+    // provider's credential from these standard env-var names at startup.
+    if (config.groqApiKey.isNotBlank()) env["GROQ_API_KEY"] = config.groqApiKey
+    if (config.deepseekApiKey.isNotBlank()) env["DEEPSEEK_API_KEY"] = config.deepseekApiKey
+    if (config.xaiApiKey.isNotBlank()) env["XAI_API_KEY"] = config.xaiApiKey
+    if (config.mistralApiKey.isNotBlank()) env["MISTRAL_API_KEY"] = config.mistralApiKey
+    if (config.togetherApiKey.isNotBlank()) env["TOGETHER_API_KEY"] = config.togetherApiKey
 
     return env
   }
@@ -270,6 +280,123 @@ object RuntimeEnvironment {
     JSONObject(jsonText)
     configFile(context).writeText(jsonText, StandardCharsets.UTF_8)
   }
+
+  // ---- v4.2.0 BYOAK: custom OpenAI-compatible providers in opencode.json ----
+
+  /**
+   * Adds or updates a custom OpenAI-compatible provider under the `provider` map
+   * of `~/.config/opencode/opencode.json`.
+   *
+   * Wire format (verified against the published config schema served for the
+   * bundled engine line):
+   *   "provider": {
+   *     "<id>": {
+   *       "npm": "@ai-sdk/openai-compatible",
+   *       "name": "<display name>",
+   *       "options": { "baseURL": "<url>", "apiKey": "<key>" },
+   *       "models": { "<model-id>": { "name": "<model-id>" } }
+   *     }
+   *   }
+   *
+   * The existing file is MERGED — unrelated keys (schema, autoupdate, ...) are
+   * preserved byte-for-byte where possible, and an existing entry with the same
+   * id is replaced.
+   */
+  fun mergeCustomAiProvider(
+      context: Context,
+      rawId: String,
+      displayName: String,
+      rawBaseUrl: String,
+      apiKey: String,
+      modelIds: List<String>,
+  ): Result<Unit> = runCatching {
+    val id = rawId.trim().lowercase()
+    val baseUrl = rawBaseUrl.trim().trimEnd('/')
+    require(id.matches(Regex("^[a-z0-9][a-z0-9_-]{0,31}$"))) {
+      "Provider ID must be 1-32 chars: lowercase letters, digits, - or _ (got \"$rawId\")"
+    }
+    require(baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
+      "Base URL must start with http:// or https://"
+    }
+    val models = modelIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    require(models.isNotEmpty()) { "Add at least one model ID (comma-separated)" }
+    models.forEach { m ->
+      require(m.matches(Regex("^[A-Za-z0-9._:/-]{1,120}$"))) {
+        "Invalid model ID \"$m\" — allowed: letters, digits, . _ : / -"
+      }
+    }
+
+    val file = configFile(context)
+    val root =
+        if (file.isFile) {
+          runCatching { JSONObject(file.readText(StandardCharsets.UTF_8)) }.getOrElse { JSONObject() }
+        } else {
+          JSONObject()
+        }
+    val providers = root.optJSONObject("provider") ?: JSONObject().also { root.put("provider", it) }
+    val options = JSONObject().put("baseURL", baseUrl)
+    if (apiKey.isNotBlank()) options.put("apiKey", apiKey)
+    val modelMap = JSONObject()
+    models.forEach { m -> modelMap.put(m, JSONObject().put("name", m)) }
+    val entry =
+        JSONObject()
+            .put("npm", CUSTOM_PROVIDER_NPM)
+            .put("name", displayName.trim().ifBlank { id })
+            .put("options", options)
+            .put("models", modelMap)
+    providers.put(id, entry)
+
+    file.parentFile?.mkdirs()
+    file.writeText(root.toString(2), StandardCharsets.UTF_8)
+  }
+
+  /** Removes a custom provider entry; unknown ids are a no-op. */
+  fun removeCustomAiProvider(context: Context, rawId: String): Result<Unit> = runCatching {
+    val id = rawId.trim().lowercase()
+    val file = configFile(context)
+    if (!file.isFile) return@runCatching
+    val root = runCatching { JSONObject(file.readText(StandardCharsets.UTF_8)) }.getOrNull() ?: return@runCatching
+    val providers = root.optJSONObject("provider") ?: return@runCatching
+    if (providers.has(id)) {
+      providers.remove(id)
+      if (providers.length() == 0) root.remove("provider")
+      file.writeText(root.toString(2), StandardCharsets.UTF_8)
+    }
+  }
+
+  /**
+   * Lists the user-added OpenAI-compatible providers currently present in
+   * opencode.json (used by the Settings screen to show and manage them).
+   */
+  fun readCustomAiProviders(context: Context): List<AiProviderEntry> = runCatching {
+    val file = configFile(context)
+    if (!file.isFile) return@runCatching emptyList()
+    val root = runCatching { JSONObject(file.readText(StandardCharsets.UTF_8)) }.getOrNull() ?: return@runCatching emptyList()
+    val providers = root.optJSONObject("provider") ?: return@runCatching emptyList()
+    val result = mutableListOf<AiProviderEntry>()
+    val keys = providers.keys()
+    while (keys.hasNext()) {
+      val id = keys.next()
+      val entry = providers.optJSONObject(id) ?: continue
+      val npm = entry.optString("npm")
+      val options = entry.optJSONObject("options") ?: JSONObject()
+      val baseUrl = options.optString("baseURL")
+      // Only user-defined OpenAI-compatible entries are BYOAK-managed here;
+      // anything else in the file belongs to advanced manual configs.
+      if (npm != CUSTOM_PROVIDER_NPM || baseUrl.isBlank()) continue
+      val modelsJson = entry.optJSONObject("models")
+      val models = mutableListOf<String>()
+      modelsJson?.keys()?.let { k -> while (k.hasNext()) models.add(k.next()) }
+      result += AiProviderEntry(
+          id = id,
+          name = entry.optString("name").ifBlank { id },
+          baseUrl = baseUrl,
+          modelIds = models,
+          hasApiKey = options.optString("apiKey").isNotBlank(),
+      )
+    }
+    result.sortedBy { it.id }
+  }.getOrDefault(emptyList())
 
   private fun ensureFallbackCaBundle(caFile: File) {
     if (caFile.isFile && caFile.length() > 10_000L) return

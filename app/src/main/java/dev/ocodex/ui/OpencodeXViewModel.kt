@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.ocodex.BuildConfig
+import dev.ocodex.engine.AiProviderEntry
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
@@ -57,6 +58,7 @@ import kotlinx.coroutines.withContext
 
 enum class ActiveOverlay {
   NONE,
+  WELCOME,
   MODEL_PICKER,
   SETTINGS,
   FIRST_RUN_SETUP,
@@ -154,6 +156,7 @@ data class ChatUiState(
     val activeWorkspacePath: String = "",
     val composerText: String = "",
     val providerConfig: ProviderConfig = ProviderConfig(),
+    val customProviders: List<AiProviderEntry> = emptyList(),
     val toastMessage: String? = null,
     val toastIsError: Boolean = false,
     val activePanel: ActivePanel = ActivePanel.NONE,
@@ -267,12 +270,17 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       it.copy(
           providerConfig = saved,
           activeWorkspacePath = activeWs,
-          // Open First-Run Setup automatically on fresh install so the user can download & configure everything once
+          // v4.2.0: first launch shows the one-time feature tour (everything once,
+          // then a single Proceed). Returning users who already finished it land
+          // straight in a clean chat; a still-unset-up install after the tour
+          // falls back to the classic setup sheet.
           activeOverlay =
-              if (!saved.setupCompleted && saved.remoteServerUrl.isBlank()) {
-                ActiveOverlay.FIRST_RUN_SETUP
-              } else {
-                ActiveOverlay.NONE
+              when {
+                !saved.onboardingCompleted -> ActiveOverlay.WELCOME
+                !saved.setupCompleted && saved.remoteServerUrl.isBlank() -> {
+                  ActiveOverlay.FIRST_RUN_SETUP
+                }
+                else -> ActiveOverlay.NONE
               },
       )
     }
@@ -339,6 +347,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       ActiveOverlay.SETTINGS -> {
         OpenCodeEngineManager.refreshDiagnostics(appContext)
         refreshWorkspaceFolders()
+        refreshCustomProviders()
         if (_uiState.value.isServerConnected) {
           viewModelScope.launch { reloadCatalog() }
         }
@@ -352,6 +361,35 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun closeOverlay() {
     _uiState.update { it.copy(activeOverlay = ActiveOverlay.NONE) }
+  }
+
+  /**
+   * Finishes the one-time tour: persists the flag so it never shows again and
+   * opens a clean chat (or another requested overlay, e.g. Settings when the
+   * user jumps straight to "add your API key" from the tour).
+   */
+  fun completeOnboarding(thenOpen: ActiveOverlay = ActiveOverlay.NONE) {
+    configStore.setOnboardingCompleted(true)
+    _uiState.update {
+      it.copy(
+          providerConfig = it.providerConfig.copy(onboardingCompleted = true),
+          activeOverlay = thenOpen,
+          drawerOpen = false,
+      )
+    }
+    if (thenOpen == ActiveOverlay.SETTINGS) {
+      OpenCodeEngineManager.refreshDiagnostics(appContext)
+      refreshWorkspaceFolders()
+      refreshCustomProviders()
+      if (_uiState.value.isServerConnected) {
+        viewModelScope.launch { reloadCatalog() }
+      }
+    }
+  }
+
+  /** Replays the tour on demand from Settings ("Show intro again"). */
+  fun replayOnboarding() {
+    _uiState.update { it.copy(activeOverlay = ActiveOverlay.WELCOME, drawerOpen = false) }
   }
 
   fun updateSearchQuery(query: String) {
@@ -484,11 +522,14 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update {
       it.copy(
           providerConfig = ProviderConfig(),
+          customProviders = emptyList(),
           activeWorkspacePath = defaultWs,
           activeSessionId = null,
           messages = emptyList(),
           sessionDiffs = emptyList(),
-          activeOverlay = ActiveOverlay.FIRST_RUN_SETUP,
+          // Everything was erased — including the onboarding flag — so the
+          // one-time tour plays again and ends in a clean chat.
+          activeOverlay = ActiveOverlay.WELCOME,
       )
     }
     RuntimeSetupManager.syncInitialState(appContext)
@@ -880,8 +921,21 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
             composerText = if (overrideText == null) "" else it.composerText,
         )
       }
+      // Session creation is resolved before the guarded block so its id stays in
+      // scope for the delivery re-check below (a `val` inside try{} is not
+      // visible from catch{} in Kotlin).
+      val sessionId =
+          try {
+            ensureActiveSession()
+          } catch (e: Exception) {
+            if (overrideText == null) {
+              _uiState.update { it.copy(composerText = text) }
+            }
+            _uiState.update { it.copy(isSessionBusy = false) }
+            showToast("Could not open a chat: ${e.message ?: "unknown error"}", isError = true)
+            return@launch
+          }
       try {
-        val sessionId = ensureActiveSession()
         val optimistic =
             OpenCodeMessage.UserMessage(
                 id = "pending_${System.currentTimeMillis()}",
@@ -899,11 +953,27 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         delay(350)
         reloadMessages(sessionId)
       } catch (e: Exception) {
-        if (overrideText == null) {
-          _uiState.update { it.copy(composerText = text) }
+        // A failed POST does not always mean a failed prompt: a timeout or a
+        // dropped connection can happen AFTER the engine accepted the request
+        // and started generating. If the session is actually running now, treat
+        // the prompt as delivered and keep the composer clear — restoring the
+        // draft invites a second send of the same text, i.e. the user pays for
+        // the prompt twice. Only restore it when the engine really rejected it.
+        val delivered =
+            runCatching {
+              apiClient.listSessions(_uiState.value.activeWorkspacePath)
+                  .any { it.id == sessionId && it.isBusy }
+            }.getOrDefault(false)
+        if (delivered) {
+          _uiState.update { it.copy(isSessionBusy = true) }
+          showToast("Sent — connection hiccup while confirming; the reply keeps streaming")
+        } else {
+          if (overrideText == null) {
+            _uiState.update { it.copy(composerText = text) }
+          }
+          _uiState.update { it.copy(isSessionBusy = false) }
+          showToast("Request failed: ${e.message ?: "unknown error"}", isError = true)
         }
-        _uiState.update { it.copy(isSessionBusy = false) }
-        showToast("Request failed: ${e.message ?: "unknown error"}", isError = true)
       } finally {
         _uiState.update { it.copy(isSending = false) }
       }
@@ -961,6 +1031,10 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   /** Runs a registered command (`/name arguments`) in the active session. */
   fun runCommand(name: String, arguments: String) {
+    // Guard against firing a command while a prompt/request is still in flight —
+    // two concurrent submissions to one session is exactly the duplicated-cost
+    // bug class we keep out of this app.
+    if (_uiState.value.isSending) return
     if (!_uiState.value.isServerConnected) {
       showToast("Engine is not connected yet — connecting…", isError = true)
       when (_uiState.value.engine.state) {
@@ -1087,7 +1161,24 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  // ---- Optional Provider API Keys ----
+  // ---- Optional Provider API Keys (BYOAK) ----
+
+  /**
+   * Restart the local engine after provider settings changed so the new env vars
+   * / opencode.json entries actually take effect. Skipped while a reply is
+   * streaming — a restart would abort it — in which case the user is told when
+   * the change will apply instead.
+   */
+  private fun maybeApplyProviderChanges() {
+    val st = _uiState.value.engine.state
+    if (st !is EngineState.Running) return
+    if (_uiState.value.isSessionBusy) {
+      showToast("Saved — it applies after the current reply finishes (or tap Restart in Settings)")
+      return
+    }
+    showToast("Restarting engine to apply provider changes…")
+    restartLocalEngine()
+  }
 
   fun addProviderApiKey(integrationId: String, apiKey: String, label: String) {
     val cleanProvider = integrationId.trim().lowercase()
@@ -1097,30 +1188,60 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       return
     }
     viewModelScope.launch {
-      try {
-        if (_uiState.value.isServerConnected) {
+      // 1) Persist locally FIRST. The env-var injection at engine boot is the
+      //    guaranteed delivery path into the model providers — it must never be
+      //    lost because a live HTTP call below failed (that ordering gap was a
+      //    real token-wasting trap: the key silently never reached the engine).
+      val cur = _uiState.value.providerConfig
+      val next =
+          when (cleanProvider) {
+            "anthropic" -> cur.copy(anthropicApiKey = cleanKey)
+            "openai" -> cur.copy(openAiApiKey = cleanKey)
+            "google", "gemini" -> cur.copy(geminiApiKey = cleanKey)
+            "openrouter" -> cur.copy(openRouterApiKey = cleanKey)
+            "groq" -> cur.copy(groqApiKey = cleanKey)
+            "deepseek" -> cur.copy(deepseekApiKey = cleanKey)
+            "xai" -> cur.copy(xaiApiKey = cleanKey)
+            "mistral" -> cur.copy(mistralApiKey = cleanKey)
+            "together" -> cur.copy(togetherApiKey = cleanKey)
+            else -> cur
+          }
+      configStore.save(next)
+      _uiState.update { it.copy(providerConfig = next) }
+
+      // 2) Best-effort live registration on the running server so it is listed
+      //    under credentials. Failure is non-fatal and reported honestly.
+      var registeredLive = false
+      var serverNote = ""
+      if (_uiState.value.isServerConnected) {
+        runCatching {
           apiClient.createApiKeyCredential(
               integrationID = cleanProvider,
               apiKey = cleanKey,
               label = label.ifBlank { cleanProvider },
           )
         }
-        val cur = _uiState.value.providerConfig
-        val next =
-            when (cleanProvider) {
-              "anthropic" -> cur.copy(anthropicApiKey = cleanKey)
-              "openai" -> cur.copy(openAiApiKey = cleanKey)
-              "google", "gemini" -> cur.copy(geminiApiKey = cleanKey)
-              "openrouter" -> cur.copy(openRouterApiKey = cleanKey)
-              else -> cur
+            .onSuccess {
+              registeredLive = true
+              reloadCatalog()
             }
-        configStore.save(next)
-        _uiState.update { it.copy(providerConfig = next) }
-        if (_uiState.value.isServerConnected) reloadCatalog()
-        showToast("Saved key for $cleanProvider")
-      } catch (e: Exception) {
-        showToast("Could not save key: ${e.message ?: "unknown error"}", isError = true)
+            .onFailure { serverNote = " · live registration failed, but the key is saved" }
       }
+
+      // 3) If the engine is already running and idle, reboot it now so the key
+      //    takes effect immediately instead of "the next time you open the app".
+      val running = _uiState.value.engine.state is EngineState.Running
+      if (running && _uiState.value.isSessionBusy) {
+        showToast("Saved key for $cleanProvider — it applies after the current reply finishes")
+        return@launch
+      }
+      if (running) {
+        showToast("Saved key for $cleanProvider — restarting engine…")
+        restartLocalEngine()
+        return@launch
+      }
+      val suffix = if (registeredLive) " · registered live" else if (serverNote.isBlank()) " · applies on engine start" else serverNote
+      showToast("Saved key for $cleanProvider$suffix")
     }
   }
 
@@ -1133,6 +1254,62 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       } catch (e: Exception) {
         showToast("Remove failed: ${e.message ?: "unknown error"}", isError = true)
       }
+    }
+  }
+
+  // ---- v4.2.0 BYOAK: custom OpenAI-compatible providers ----
+
+  private fun refreshCustomProviders() {
+    viewModelScope.launch {
+      val list = withContext(Dispatchers.IO) { RuntimeEnvironment.readCustomAiProviders(appContext) }
+      _uiState.update { it.copy(customProviders = list) }
+    }
+  }
+
+  fun addCustomAiProvider(
+      providerId: String,
+      displayName: String,
+      baseUrl: String,
+      apiKey: String,
+      modelsCsv: String,
+  ) {
+    if (providerId.isBlank() || baseUrl.isBlank() || modelsCsv.isBlank()) {
+      showToast("Provider ID, base URL and at least one model ID are required", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      val result =
+          withContext(Dispatchers.IO) {
+            RuntimeEnvironment.mergeCustomAiProvider(
+                appContext,
+                providerId,
+                displayName,
+                baseUrl,
+                apiKey,
+                modelsCsv.split(','),
+            )
+          }
+      result
+          .onSuccess {
+            refreshCustomProviders()
+            maybeApplyProviderChanges()
+            showToast("Provider ${providerId.trim().lowercase()} saved")
+          }
+          .onFailure { e -> showToast(e.message ?: "Could not save provider", isError = true) }
+    }
+  }
+
+  fun removeCustomAiProvider(providerId: String) {
+    viewModelScope.launch {
+      val result =
+          withContext(Dispatchers.IO) { RuntimeEnvironment.removeCustomAiProvider(appContext, providerId) }
+      result
+          .onSuccess {
+            refreshCustomProviders()
+            maybeApplyProviderChanges()
+            showToast("Provider removed")
+          }
+          .onFailure { e -> showToast("Remove failed: ${e.message ?: "unknown error"}", isError = true) }
     }
   }
 

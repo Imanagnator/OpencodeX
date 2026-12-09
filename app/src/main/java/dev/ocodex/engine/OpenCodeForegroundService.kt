@@ -133,7 +133,9 @@ class OpenCodeForegroundService : Service() {
         )
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        // v4.2.0: dedicated flat white robot glyph — the full-colour launcher
+        // mipmap renders as an unrecognisable blob in the status bar.
+        .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle(getString(R.string.app_name))
         .setContentText(statusText)
         .setOngoing(true)

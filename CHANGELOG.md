@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.2.0] - 2026-12-09
+
+### Added
+- **One-time feature tour (first launch).** On a fresh install — and exactly once for existing users upgrading to v4.2.0 — a 5-page full-screen tour shows everything the app can do (engine setup, BYOAK keys, chat & workspace tools), with a live setup progress page, a jump straight into Settings, Back/Next navigation and a single **Proceed** that lands in a clean chat. The completed flag is persisted (`onboarding_completed`), so it never nags again; **Settings → Show intro tour again** replays it on demand, and system Back counts as "seen it" instead of trapping the user.
+- **Full BYOAK (bring-your-own-API-key) system in Settings:**
+  - **9 well-known providers** — the existing Anthropic / OpenAI / Gemini / OpenRouter plus new Groq, DeepSeek, xAI, Mistral and Together chips. Keys persist locally and are injected as the providers' standard environment variables (`GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `TOGETHER_API_KEY`) at engine boot, same proven path as the original four.
+  - **Custom OpenAI-compatible providers** — provider ID + display name + base URL + API key + model IDs, written (merged, never overwriting unrelated config) into `~/.config/opencode/opencode.json` under the `provider` map with `npm: "@ai-sdk/openai-compatible"` (format verified against the config schema served for the bundled engine line). Ollama, LM Studio, vLLM, internal gateways — anything that speaks the OpenAI API. Managed entries are listed with base URL/model summary and deletable; the engine restarts automatically after changes (never while a reply is streaming).
+- **New launcher icon from the user's artwork.** The uploaded mirrored black/white robot design ships verbatim as the legacy `ic_launcher` / `ic_launcher_round` bitmaps; on modern launchers the adaptive icon renders the extracted white robot glyph (thresholded from the artwork's clean right half, mirrored back to full symmetry) over the Deep Dark `#0A0C10` base, plus a dedicated `ic_launcher_monochrome` layer for themed icons and a flat white `ic_notification` status-bar glyph (replacing the full-colour mipmap that rendered as a blob).
+
+### Fixed
+- **Chat direction was upside-down.** The thread is now anchored to the bottom like every normal chat app: short conversations hug the composer and grow upward; scrolling only engages once content overflows. Auto-follow is also fixed for streaming — the view tracks the growing reply (previously only item-count changes scrolled, and always, even while the user was reading history), and scrolling up to read no longer gets yanked back down.
+- **Duplicate/lost-cost API-call hardening:**
+  - `addProviderApiKey` persisted the key only if the live `POST /api/credential` call succeeded — a failed request threw away the key entirely even though the guaranteed env-var delivery path never needed the server call. Local persistence now happens first; live registration is best-effort and its outcome is reported honestly in the toast.
+  - A prompt whose HTTP POST failed after the engine already accepted it (timeout / dropped connection) restored the composer text and reported failure, inviting the user to send the same prompt twice and pay twice. The send path now re-checks the session: if it is actually running, the prompt is treated as delivered and the composer stays cleared.
+  - `/commands` could be fired while a prompt request was still in flight (no `isSending` guard on `runCommand`).
+
+### Verified
+- `/api/credential` endpoints (`credential.remove`, `POST /api/credential/{id}/activate`, `integration.connect.key`) confirmed present in the OpenCode 2.4.x API docs; the custom-provider wire format confirmed against the published `config.json` schema (`provider` map remains a supported, non-removed surface alongside the newer `providers` encoding).
+
 ## [4.1.1] - 2026-12-09
 
 ### Fixed

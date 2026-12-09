@@ -66,12 +66,35 @@ data class ProviderConfig(
     val openAiApiKey: String = "",
     val geminiApiKey: String = "",
     val openRouterApiKey: String = "",
+    // v4.2.0 BYOAK: additional well-known providers. Keys are injected into the
+    // engine environment on boot (same mechanism as the four originals above).
+    val groqApiKey: String = "",
+    val deepseekApiKey: String = "",
+    val xaiApiKey: String = "",
+    val mistralApiKey: String = "",
+    val togetherApiKey: String = "",
     val remoteServerUrl: String = "",
     val remoteServerPassword: String = "",
     val activeWorkspacePath: String = "",
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val setupCompleted: Boolean = false,
     val setupCompletedAtMs: Long = 0L,
+    // v4.2.0: one-time feature tour. False for every existing user exactly once,
+    // then persisted so the tour never nags again.
+    val onboardingCompleted: Boolean = false,
+)
+
+/**
+ * A user-defined AI provider written into `~/.config/opencode/opencode.json`
+ * under the `provider` map (Bring-Your-Own-API-Key). Rendered in Settings and
+ * removable from there too.
+ */
+data class AiProviderEntry(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val modelIds: List<String>,
+    val hasApiKey: Boolean,
 )
 
 data class EngineSnapshot(

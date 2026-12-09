@@ -575,7 +575,7 @@ fun FirstRunSetupSheet(
 }
 
 @Composable
-private fun LinearProgressRow(progress: Float, palette: dev.ocodex.ui.theme.OpencodePalette) {
+internal fun LinearProgressRow(progress: Float, palette: dev.ocodex.ui.theme.OpencodePalette) {
   Box(
       modifier =
           Modifier.fillMaxWidth()
@@ -596,7 +596,7 @@ private fun LinearProgressRow(progress: Float, palette: dev.ocodex.ui.theme.Open
 }
 
 @Composable
-private fun SetupStepRow(step: SetupStepItem, palette: dev.ocodex.ui.theme.OpencodePalette) {
+internal fun SetupStepRow(step: SetupStepItem, palette: dev.ocodex.ui.theme.OpencodePalette) {
   val icon: ImageVector =
       when (step.status) {
         SetupStepStatus.DONE -> Icons.Filled.Check
@@ -875,6 +875,9 @@ fun SettingsSheet(
     onSaveRemoteUrl: (String) -> Unit,
     onSaveRemotePassword: (String) -> Unit,
     onAddApiKey: (String, String) -> Unit,
+    onAddCustomProvider: (String, String, String, String, String) -> Unit,
+    onRemoveCustomProvider: (String) -> Unit,
+    onReplayIntro: () -> Unit,
     onDeleteCredential: (String) -> Unit,
     onCopyLogs: () -> Unit,
     onClearLogs: () -> Unit,
@@ -886,6 +889,12 @@ fun SettingsSheet(
   var showPassword by rememberSaveable { mutableStateOf(false) }
   var keyProvider by rememberSaveable { mutableStateOf("anthropic") }
   var keyValue by rememberSaveable { mutableStateOf("") }
+  var customId by rememberSaveable { mutableStateOf("") }
+  var customName by rememberSaveable { mutableStateOf("") }
+  var customBaseUrl by rememberSaveable { mutableStateOf("") }
+  var customApiKey by rememberSaveable { mutableStateOf("") }
+  var showCustomKey by rememberSaveable { mutableStateOf(false) }
+  var customModels by rememberSaveable { mutableStateOf("") }
   var confirmReset by remember { mutableStateOf(false) }
 
   StudioSheet(
@@ -1003,26 +1012,69 @@ fun SettingsSheet(
         Text("  Apply password", color = palette.textDim)
       }
 
-      // ── API keys ──
-      SettingsSection("Provider API keys (optional)")
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf("anthropic", "openai", "gemini", "openrouter").forEach { provider ->
-          val active = keyProvider == provider
-          Box(
-              modifier =
-                  Modifier.clip(RoundedCornerShape(8.dp))
-                      .background(if (active) palette.accentSoft else palette.surface2)
-                      .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(8.dp))
-                      .clickable { keyProvider = provider }
-                      .padding(horizontal = 9.dp, vertical = 6.dp),
-          ) {
-            Text(
-                text = provider,
-                style = MonoPillStyle,
-                color = if (active) palette.accent else palette.textDim,
-            )
-          }
-        }
+      // ── BYOAK: well-known provider keys ──
+      SettingsSection("AI providers (BYOAK) — API keys")
+      Text(
+          text =
+              "Paste a key for any supported provider. Keys stay on this device and are " +
+                  "injected into the engine — they apply immediately (the engine restarts " +
+                  "itself, but never while a reply is streaming).",
+          style = MonoPillStyle,
+          color = palette.faint,
+      )
+      Spacer(Modifier.height(8.dp))
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("anthropic", "openai", "gemini", "openrouter", "groq")
+            .chunked(3)
+            .forEach { row ->
+              Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.forEach { provider ->
+                  val active = keyProvider == provider
+                  Box(
+                      modifier =
+                          Modifier.weight(1f)
+                              .clip(RoundedCornerShape(8.dp))
+                              .background(if (active) palette.accentSoft else palette.surface2)
+                              .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                              .clickable { keyProvider = provider }
+                              .padding(horizontal = 9.dp, vertical = 7.dp),
+                      contentAlignment = Alignment.Center,
+                  ) {
+                    Text(
+                        text = provider,
+                        style = MonoPillStyle,
+                        color = if (active) palette.accent else palette.textDim,
+                    )
+                  }
+                }
+                if (row.size < 3) repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+              }
+            }
+        listOf("deepseek", "xai", "mistral", "together")
+            .chunked(4)
+            .forEach { row ->
+              Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.forEach { provider ->
+                  val active = keyProvider == provider
+                  Box(
+                      modifier =
+                          Modifier.weight(1f)
+                              .clip(RoundedCornerShape(8.dp))
+                              .background(if (active) palette.accentSoft else palette.surface2)
+                              .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                              .clickable { keyProvider = provider }
+                              .padding(horizontal = 9.dp, vertical = 7.dp),
+                      contentAlignment = Alignment.Center,
+                  ) {
+                    Text(
+                        text = provider,
+                        style = MonoPillStyle,
+                        color = if (active) palette.accent else palette.textDim,
+                    )
+                  }
+                }
+              }
+            }
       }
       var showKey by rememberSaveable { mutableStateOf(false) }
       OutlinedTextField(
@@ -1035,7 +1087,7 @@ fun SettingsSheet(
           trailingIcon = {
             IconButtonLike(onClick = { showKey = !showKey }) {
               Icon(
-                  Icons.Outlined.Info,
+                  Icons.Outlined.Visibility,
                   contentDescription = if (showKey) "Hide key" else "Show key",
                   tint = palette.muted,
                   modifier = Modifier.size(17.dp),
@@ -1083,6 +1135,131 @@ fun SettingsSheet(
         }
       }
 
+      // ── BYOAK: custom OpenAI-compatible provider ──
+      SettingsSection("Custom AI API (OpenAI-compatible)")
+      Text(
+          text =
+              "Add any endpoint that speaks the OpenAI API — Ollama, LM Studio, vLLM, an " +
+                  "internal gateway, or a provider we don't list. Saved into the engine's " +
+                  "opencode.json; its models appear in the model picker after the restart.",
+          style = MonoPillStyle,
+          color = palette.faint,
+      )
+      Spacer(Modifier.height(8.dp))
+      OutlinedTextField(
+          value = customId,
+          onValueChange = { customId = it },
+          singleLine = true,
+          placeholder = { Text("provider id — e.g. my-gateway (lowercase)", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+          modifier = Modifier.fillMaxWidth(),
+      )
+      OutlinedTextField(
+          value = customName,
+          onValueChange = { customName = it },
+          singleLine = true,
+          placeholder = { Text("display name — e.g. My Gateway", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+          modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+      )
+      OutlinedTextField(
+          value = customBaseUrl,
+          onValueChange = { customBaseUrl = it },
+          singleLine = true,
+          placeholder = { Text("base URL — e.g. http://192.168.1.10:11434/v1", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+          modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+      )
+      OutlinedTextField(
+          value = customApiKey,
+          onValueChange = { customApiKey = it },
+          singleLine = true,
+          placeholder = { Text("API key (leave empty for local servers)", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+          visualTransformation = if (showCustomKey) VisualTransformation.None else PasswordVisualTransformation(),
+          trailingIcon = {
+            IconButtonLike(onClick = { showCustomKey = !showCustomKey }) {
+              Icon(
+                  Icons.Outlined.Visibility,
+                  contentDescription = if (showCustomKey) "Hide key" else "Show key",
+                  tint = palette.muted,
+                  modifier = Modifier.size(17.dp),
+              )
+            }
+          },
+          modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+      )
+      OutlinedTextField(
+          value = customModels,
+          onValueChange = { customModels = it },
+          placeholder = { Text("model IDs, comma separated — e.g. qwen3-coder, glm-4.6", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+          modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+      )
+      PrimaryButton(
+          label = "Save custom provider",
+          enabled = customId.isNotBlank() && customBaseUrl.isNotBlank() && customModels.isNotBlank(),
+          onClick = {
+            onAddCustomProvider(customId.trim(), customName.trim(), customBaseUrl.trim(), customApiKey.trim(), customModels.trim())
+            customId = ""
+            customName = ""
+            customBaseUrl = ""
+            customApiKey = ""
+            customModels = ""
+          },
+          modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+      )
+      if (state.customProviders.isNotEmpty()) {
+        Text(
+            text = "${state.customProviders.size} custom provider(s) — they appear in the model picker",
+            style = MonoPillStyle,
+            color = palette.muted,
+            modifier = Modifier.padding(top = 10.dp),
+        )
+      }
+      state.customProviders.forEach { provider ->
+        Row(
+            modifier =
+                Modifier.fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.surface2)
+                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "${provider.name}  ·  ${provider.id}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text =
+                    buildString {
+                      append(provider.baseUrl)
+                      append("  ·  ")
+                      append(if (provider.hasApiKey) "key set" else "no key")
+                      if (provider.modelIds.isNotEmpty()) {
+                        append("  ·  ")
+                        append(provider.modelIds.take(3).joinToString(", "))
+                        if (provider.modelIds.size > 3) append(" +${provider.modelIds.size - 3}")
+                      }
+                    },
+                style = MonoPillStyle,
+                color = palette.faint,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+          }
+          IconButtonLike(onClick = { onRemoveCustomProvider(provider.id) }) {
+            Icon(Icons.Outlined.Delete, contentDescription = "Remove provider ${provider.id}", tint = palette.faint, modifier = Modifier.size(14.dp))
+          }
+        }
+      }
+
       // ── Logs ──
       SettingsSection("Engine logs (${state.engine.logs.size})")
       if (state.engine.logs.isNotEmpty()) {
@@ -1117,6 +1294,10 @@ fun SettingsSheet(
 
       // ── Danger zone ──
       SettingsSection("Reset")
+      TextButton(onClick = onReplayIntro) {
+        Icon(Icons.Outlined.Info, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+        Text("  Show intro tour again", color = palette.textDim)
+      }
       TextButton(onClick = { confirmReset = true }) {
         Text("Reset all local settings…", color = palette.red)
       }
