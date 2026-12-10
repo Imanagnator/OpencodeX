@@ -4,7 +4,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,7 +19,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -38,10 +36,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ocodex.BuildConfig
@@ -58,32 +61,28 @@ import dev.ocodex.ui.theme.PlusJakartaFamily
 
 /**
  * Separated Settings windows modeled on a dedicated two-pane layout:
- * - Left pane: active category header + dedicated scrollable configuration window
- * - Right rail: vertical category tabs (extensible for future sections)
+ * - Left pane: active category header (icon + full name + subtitle) + dedicated scrollable window
+ * - Right rail: clean icon-only vertical tabs with generous height (extensible for future sections)
  */
 enum class SettingsCategory(
     val id: String,
-    val railLabel: String,
     val windowTitle: String,
     val windowSubtitle: String,
 ) {
   APP_SETTINGS(
       id = "app_settings",
-      railLabel = "App\nSettings",
       windowTitle = "App Settings",
-      windowSubtitle = "theme · agent · system · exit",
+      windowSubtitle = "theme · active agent · status · exit",
   ),
   OPENCODE(
       id = "opencode",
-      railLabel = "OpenCode",
       windowTitle = "OpenCode",
-      windowSubtitle = "engine · server · keys · logs",
+      windowSubtitle = "engine · remote server · credentials · logs",
   ),
   BYOAK_HARNESS(
       id = "byoak_harness",
-      railLabel = "Harness\nBYOAK",
       windowTitle = "BYOAK Harness",
-      windowSubtitle = "agents · key pools · models",
+      windowSubtitle = "agents · key pools · APIs · direct chat",
   ),
 }
 
@@ -141,15 +140,15 @@ fun SettingsScreen(
     Row(modifier = Modifier.fillMaxSize()) {
       // ── Left: Dedicated window for the chosen Settings category ──
       Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-        // Window header ("whatever chosen will be written here")
+        // Window header displaying full icon + name + subtitle of the chosen category
         Row(
             modifier =
                 Modifier.fillMaxWidth()
                     .background(palette.surface)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-          CategoryGlyph(category = selectedCategory, active = true, size = 28.dp)
+          CategoryGlyph(category = selectedCategory, active = true, size = 30.dp)
           Spacer(Modifier.width(10.dp))
           Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -212,6 +211,7 @@ fun SettingsScreen(
               SettingsCategory.OPENCODE -> {
                 OpenCodeSettingsPane(
                     state = state,
+                    onSetAgentMode = onSetAgentMode,
                     onOpenSetup = onOpenSetup,
                     onStartEngine = onStartEngine,
                     onStopEngine = onStopEngine,
@@ -219,9 +219,6 @@ fun SettingsScreen(
                     onReconnect = onReconnect,
                     onSaveRemoteUrl = onSaveRemoteUrl,
                     onSaveRemotePassword = onSaveRemotePassword,
-                    onAddApiKey = onAddApiKey,
-                    onAddCustomProvider = onAddCustomProvider,
-                    onRemoveCustomProvider = onRemoveCustomProvider,
                     onDeleteCredential = onDeleteCredential,
                     onCopyLogs = onCopyLogs,
                     onClearLogs = onClearLogs,
@@ -246,6 +243,9 @@ fun SettingsScreen(
                     onSetByoakProvider = onSetByoakProvider,
                     onSetByoakModel = onSetByoakModel,
                     onFetchByoakModels = onFetchByoakModels,
+                    onAddApiKey = onAddApiKey,
+                    onAddCustomProvider = onAddCustomProvider,
+                    onRemoveCustomProvider = onRemoveCustomProvider,
                 )
               }
             }
@@ -257,10 +257,10 @@ fun SettingsScreen(
       // ── Vertical separator ──
       Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(palette.border))
 
-      // ── Right: Vertical category rail (matches user's sketch) ──
+      // ── Right: Icon-only vertical category rail (full title lives in left window header) ──
       Column(
           modifier =
-              Modifier.width(94.dp)
+              Modifier.width(64.dp)
                   .fillMaxHeight()
                   .background(palette.surface)
                   .testTag("settings_right_rail"),
@@ -276,10 +276,15 @@ fun SettingsScreen(
           Box(
               modifier =
                   Modifier.fillMaxWidth()
-                      .height(84.dp)
+                      .height(96.dp)
                       .background(bg)
-                      .clickable { selectedCategory = category }
+                      .semantics {
+                        contentDescription = category.windowTitle
+                        selected = active
+                      }
+                      .clickable(role = Role.Tab) { selectedCategory = category }
                       .testTag("settings_tab_${category.id}"),
+              contentAlignment = Alignment.Center,
           ) {
             if (active) {
               Box(
@@ -290,33 +295,16 @@ fun SettingsScreen(
                           .background(palette.accent),
               )
             }
-            Column(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-              CategoryGlyph(category = category, active = active, size = 28.dp)
-              Spacer(Modifier.height(6.dp))
-              Text(
-                  text = category.railLabel,
-                  style =
-                      TextStyle(
-                          fontFamily = PlusJakartaFamily,
-                          fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                          fontSize = 11.sp,
-                          lineHeight = 13.5.sp,
-                          textAlign = TextAlign.Center,
-                      ),
-                  color = if (active) palette.text else palette.muted,
-                  maxLines = 2,
-                  overflow = TextOverflow.Ellipsis,
-              )
-            }
+            CategoryGlyph(
+                category = category,
+                active = active,
+                size = 38.dp,
+            )
           }
           Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.border))
         }
 
-        // Open space below tabs (ready for future dedicated settings sections)
+        // Open vertical space below tabs (ready for future dedicated settings sections)
         Spacer(Modifier.weight(1f))
 
         Text(
@@ -324,11 +312,12 @@ fun SettingsScreen(
             style =
                 TextStyle(
                     fontFamily = JetBrainsMonoFamily,
-                    fontSize = 9.5.sp,
+                    fontSize = 9.sp,
                     textAlign = TextAlign.Center,
                 ),
             color = palette.faint,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 12.dp),
         )
       }
     }
@@ -368,9 +357,11 @@ fun SettingsScreen(
 private fun CategoryGlyph(
     category: SettingsCategory,
     active: Boolean,
-    size: androidx.compose.ui.unit.Dp,
+    size: Dp,
 ) {
   val palette = LocalOpencodePalette.current
+  val iconInnerSize = if (size >= 36.dp) 20.dp else 16.dp
+  val corner = if (size >= 36.dp) 11.dp else 9.dp
   when (category) {
     SettingsCategory.APP_SETTINGS -> {
       Box(
@@ -378,14 +369,18 @@ private fun CategoryGlyph(
               Modifier.size(size)
                   .clip(CircleShape)
                   .background(if (active) palette.accentSoftStrong else palette.surface2)
-                  .border(1.dp, if (active) palette.accent else palette.border, CircleShape),
+                  .border(
+                      width = if (active) 1.5.dp else 1.dp,
+                      color = if (active) palette.accent else palette.border,
+                      shape = CircleShape,
+                  ),
           contentAlignment = Alignment.Center,
       ) {
         Icon(
             imageVector = Icons.Outlined.Tune,
-            contentDescription = "App Settings",
+            contentDescription = null,
             tint = if (active) palette.accent else palette.muted,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier.size(iconInnerSize),
         )
       }
     }
@@ -393,7 +388,7 @@ private fun CategoryGlyph(
       AgentIconBadge(
           agentMode = AgentMode.OPENCODE,
           size = size,
-          cornerRadius = 9.dp,
+          cornerRadius = corner,
           borderColor = if (active) palette.accent else palette.border,
           borderWidth = if (active) 1.5.dp else 1.dp,
       )
@@ -402,7 +397,7 @@ private fun CategoryGlyph(
       AgentIconBadge(
           agentMode = AgentMode.BYOAK_HARNESS,
           size = size,
-          cornerRadius = 9.dp,
+          cornerRadius = corner,
           borderColor = if (active) palette.accent else palette.border,
           borderWidth = if (active) 1.5.dp else 1.dp,
       )

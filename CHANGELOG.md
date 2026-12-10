@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.5.1] - 2026-12-10
+
+### Improved
+- **Icon-only Settings right rail with taller category boxes.** Removed the redundant text labels from the right vertical tab rail in Settings (since the left main window header already displays the full section icon and title), slimming the rail to `64dp` for a wider main window and enlarging each tab box (`96dp` tall with `38dp` centered icons and TalkBack labels).
+- **Strict separation of OpenCode vs BYOAK Harness Agent Settings.**
+  - **OpenCode window** now strictly holds only OpenCode features: mode activation banner, local OpenCode engine controls/setup, remote OpenCode server URL/password, live OpenCode server credentials, and OpenCode engine logs.
+  - **BYOAK Harness window** now strictly holds the complete BYOAK system in one dedicated place: BYOAK bridge status card, up to 4 parallel BYOAK Harness agents with 12-key rotating pools & dynamic models, BYOAK Direct Chat, saved BYOAK provider API keys, and custom OpenAI-compatible BYOAK endpoints.
+
+### Fixed
+- **Replaced every remaining instance of the old split black/white OpencodeX logo.** Updated `TerminalBrandBadge` (drawer header & sheets), `OnboardingTour`, `drawable-nodpi/ic_launcher_full.png`, `drawable/ic_launcher_background.xml` (`#141414`), and all five density fallbacks (`mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png` and circular `ic_launcher_round.png`) to use the clean uploaded OpenCode robot artwork consistently everywhere.
+
 ## [4.5.0] - 2026-12-10
 
 ### Added

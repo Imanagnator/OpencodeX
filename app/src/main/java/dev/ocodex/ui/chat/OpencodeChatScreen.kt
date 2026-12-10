@@ -506,7 +506,7 @@ fun OpencodeChatScreen(
           onSelectModel = viewModel::selectModel,
           onOpenSettings = {
             viewModel.openOverlay(
-                if (state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_HARNESS) {
+                if (state.providerConfig.agentMode != dev.ocodex.engine.AgentMode.OPENCODE) {
                   ActiveOverlay.HARNESS_SETUP
                 } else {
                   ActiveOverlay.SETTINGS

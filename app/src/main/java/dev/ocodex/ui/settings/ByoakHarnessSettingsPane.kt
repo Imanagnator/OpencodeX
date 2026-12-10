@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,17 +47,21 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.ByoakHarnessProfile
+import dev.ocodex.engine.EngineState
 import dev.ocodex.engine.RuntimeEnvironment
 import dev.ocodex.ui.ChatUiState
 import dev.ocodex.ui.chat.AgentIconBadge
 import dev.ocodex.ui.chat.AgentModeCard
 import dev.ocodex.ui.chat.ByoakTargetPicker
+import dev.ocodex.ui.chat.ConnectionIndicatorState
 import dev.ocodex.ui.chat.IconButtonLike
 import dev.ocodex.ui.chat.PrimaryButton
 import dev.ocodex.ui.chat.SecondaryButton
 import dev.ocodex.ui.chat.SettingsSection
+import dev.ocodex.ui.chat.colorFor
 import dev.ocodex.ui.chat.maskKey
 import dev.ocodex.ui.theme.JetBrainsMonoFamily
 import dev.ocodex.ui.theme.LocalOpencodePalette
@@ -64,9 +69,11 @@ import dev.ocodex.ui.theme.MonoPillStyle
 import dev.ocodex.ui.theme.PlusJakartaFamily
 
 /**
- * Dedicated BYOAK Harness Agent configuration window:
- * manages up to 4 independent agent profiles (each with up to 12 auto-rotating API keys,
- * dynamic models, custom endpoints, system prompts, and agent tools), plus BYOAK direct chat.
+ * Dedicated BYOAK Harness Agent configuration window — strictly holds ALL BYOAK features:
+ * - Local BYOAK bridge runtime status
+ * - Up to 4 independent BYOAK Harness agents (12-key rotating pools, dynamic models, tools, prompts)
+ * - BYOAK Direct Chat (plain streaming fallback)
+ * - Saved BYOAK provider API keys & custom OpenAI-compatible BYOAK endpoints
  */
 @Composable
 fun ByoakHarnessSettingsPane(
@@ -87,6 +94,9 @@ fun ByoakHarnessSettingsPane(
     onSetByoakProvider: (String) -> Unit,
     onSetByoakModel: (String) -> Unit,
     onFetchByoakModels: () -> Unit,
+    onAddApiKey: (String, String) -> Unit,
+    onAddCustomProvider: (String, String, String, String, String) -> Unit,
+    onRemoveCustomProvider: (String) -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   var selectedId by rememberSaveable { mutableStateOf("") }
@@ -95,6 +105,19 @@ fun ByoakHarnessSettingsPane(
   var newAgentBaseUrl by rememberSaveable { mutableStateOf("") }
   var newAgentDialect by rememberSaveable { mutableStateOf("openai") }
   var newKey by rememberSaveable { mutableStateOf("") }
+
+  // BYOAK Direct / shared provider key fields
+  var directKeyProvider by rememberSaveable { mutableStateOf("openai") }
+  var directKeyValue by rememberSaveable { mutableStateOf("") }
+  var showDirectKey by rememberSaveable { mutableStateOf(false) }
+
+  // Custom BYOAK OpenAI-compatible endpoint fields
+  var customId by rememberSaveable { mutableStateOf("") }
+  var customName by rememberSaveable { mutableStateOf("") }
+  var customBaseUrl by rememberSaveable { mutableStateOf("") }
+  var customApiKey by rememberSaveable { mutableStateOf("") }
+  var showCustomKey by rememberSaveable { mutableStateOf(false) }
+  var customModels by rememberSaveable { mutableStateOf("") }
 
   LaunchedEffect(state.harnessProfiles.size, state.activeHarnessProfileId) {
     if (selectedId.isBlank() || state.harnessProfiles.none { it.id == selectedId }) {
@@ -105,30 +128,65 @@ fun ByoakHarnessSettingsPane(
   val selected = state.harnessProfiles.firstOrNull { it.id == selectedId }
   val isHarnessActive = state.providerConfig.agentMode == AgentMode.BYOAK_HARNESS
 
+  val bridgeIndicator =
+      when {
+        state.engine.state is EngineState.Running -> ConnectionIndicatorState.CONNECTED
+        state.engine.state is EngineState.Starting || state.setup.isRunning -> ConnectionIndicatorState.CONNECTING
+        else -> ConnectionIndicatorState.DISCONNECTED
+      }
+  val bridgeStatusLabel =
+      when (bridgeIndicator) {
+        ConnectionIndicatorState.CONNECTED -> "Bridge connected (127.0.0.1:${BuildConfig.BRIDGE_PORT})"
+        ConnectionIndicatorState.CONNECTING -> "Bridge connecting…"
+        ConnectionIndicatorState.DISCONNECTED -> "Bridge disconnected"
+      }
+
   // ── Mode activation banner ──
   if (!isHarnessActive) {
     PrimaryButton(
         label = "Activate BYOAK Harness in chat",
         enabled = true,
         onClick = { onSetAgentMode(AgentMode.BYOAK_HARNESS) },
-        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
     )
   }
 
-  SettingsSection("What this is")
-  Text(
-      text =
-          "Independent Claude-Code-style agent loop on your own API keys (bash, read, write, edit, glob, grep, todos). " +
-              "Up to 12 keys per agent with automatic rate-limit rotation and up to 4 parallel agents.",
-      style = MonoPillStyle,
-      color = palette.faint,
-  )
+  // ── BYOAK Bridge status card ──
+  Row(
+      modifier =
+          Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(11.dp))
+              .background(palette.surface2)
+              .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+              .padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Box(modifier = Modifier.size(9.dp).background(bridgeIndicator.colorFor(palette), CircleShape))
+    Spacer(Modifier.width(9.dp))
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+          text = bridgeStatusLabel,
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.Medium,
+          color = palette.text,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+          text = "Independent agent loop · 12-key pools · up to 4 parallel agents",
+          style = MonoPillStyle,
+          color = palette.muted,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
 
-  // ── Agent profiles ──
-  SettingsSection("Agents (${state.harnessProfiles.size}/${ByoakHarnessProfile.MAX_PROFILES})")
+  // ── Harness Agent profiles ──
+  SettingsSection("Harness agents (${state.harnessProfiles.size}/${ByoakHarnessProfile.MAX_PROFILES})")
   if (state.harnessProfiles.isEmpty()) {
     Text(
-        text = "No agents yet — create your first one below.",
+        text = "No BYOAK agents yet — create your first one below.",
         style = MonoPillStyle,
         color = palette.amber,
     )
@@ -166,7 +224,12 @@ fun ByoakHarnessSettingsPane(
           Box(modifier = Modifier.size(7.dp).background(palette.green, CircleShape))
         }
         IconButtonLike(onClick = { onDeleteProfile(profile.id) }, enabled = !busy) {
-          Icon(Icons.Outlined.Delete, contentDescription = "Delete agent ${profile.displayName}", tint = palette.faint, modifier = Modifier.size(14.dp))
+          Icon(
+              Icons.Outlined.Delete,
+              contentDescription = "Delete agent ${profile.displayName}",
+              tint = palette.faint,
+              modifier = Modifier.size(14.dp),
+          )
         }
       }
       Text(
@@ -198,8 +261,8 @@ fun ByoakHarnessSettingsPane(
     }
   }
 
-  // ── Create new agent ──
-  SettingsSection("New agent")
+  // ── Create new harness agent ──
+  SettingsSection("New BYOAK agent")
   OutlinedTextField(
       value = newAgentName,
       onValueChange = { newAgentName = it },
@@ -277,7 +340,7 @@ fun ByoakHarnessSettingsPane(
       modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
   )
 
-  // ── Selected profile editor ──
+  // ── Selected harness agent editor ──
   if (selected != null) {
     val pid = selected.id
     SettingsSection("Configure · ${selected.displayName}")
@@ -420,9 +483,9 @@ fun ByoakHarnessSettingsPane(
       }
     }
 
-    // API key pool (+ icon)
+    // 12-key rotating pool (+ icon)
     Text(
-        text = "API keys (${selected.keyCount}/${ByoakHarnessProfile.MAX_KEYS}) — auto-rotates on rate limit",
+        text = "API key pool (${selected.keyCount}/${ByoakHarnessProfile.MAX_KEYS}) — auto-rotates on rate limit",
         style = MonoPillStyle,
         color = palette.muted,
         modifier = Modifier.padding(top = 12.dp),
@@ -557,5 +620,191 @@ fun ByoakHarnessSettingsPane(
         onSetByoakModel = onSetByoakModel,
         onFetchByoakModels = onFetchByoakModels,
     )
+  }
+
+  // ── Saved BYOAK Provider API Keys (for BYOAK Direct Chat & shared provider auth) ──
+  SettingsSection("BYOAK provider API keys")
+  Text(
+      text = "Bring-your-own API keys stored locally on this device for BYOAK Direct Chat and provider auth.",
+      style = MonoPillStyle,
+      color = palette.faint,
+  )
+  Spacer(Modifier.height(8.dp))
+  val wellKnownProviders =
+      listOf("openai", "groq", "deepseek", "xai", "mistral", "together", "openrouter", "gemini", "anthropic")
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    wellKnownProviders.chunked(3).forEach { row ->
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        row.forEach { provider ->
+          val active = directKeyProvider == provider
+          Box(
+              modifier =
+                  Modifier.weight(1f)
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(if (active) palette.accentSoft else palette.surface2)
+                      .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                      .clickable { directKeyProvider = provider }
+                      .padding(horizontal = 6.dp, vertical = 7.dp),
+              contentAlignment = Alignment.Center,
+          ) {
+            Text(
+                text = provider,
+                style = MonoPillStyle,
+                color = if (active) palette.accent else palette.textDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+        if (row.size < 3) repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+      }
+    }
+  }
+  OutlinedTextField(
+      value = directKeyValue,
+      onValueChange = { directKeyValue = it },
+      singleLine = true,
+      placeholder = { Text("paste $directKeyProvider API key", color = palette.faint) },
+      textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp, color = palette.text),
+      visualTransformation = if (showDirectKey) VisualTransformation.None else PasswordVisualTransformation(),
+      trailingIcon = {
+        IconButtonLike(onClick = { showDirectKey = !showDirectKey }) {
+          Icon(
+              Icons.Outlined.Visibility,
+              contentDescription = if (showDirectKey) "Hide key" else "Show key",
+              tint = palette.muted,
+              modifier = Modifier.size(17.dp),
+          )
+        }
+      },
+      modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+  )
+  PrimaryButton(
+      label = "Save BYOAK key",
+      enabled = directKeyValue.isNotBlank(),
+      onClick = {
+        onAddApiKey(directKeyProvider, directKeyValue)
+        directKeyValue = ""
+      },
+      modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+  )
+
+  // ── Custom OpenAI-compatible BYOAK endpoints ──
+  SettingsSection("Custom BYOAK API endpoints")
+  Text(
+      text = "Add any custom OpenAI-compatible gateway (Ollama, LM Studio, vLLM, self-hosted) for BYOAK.",
+      style = MonoPillStyle,
+      color = palette.faint,
+  )
+  Spacer(Modifier.height(8.dp))
+  OutlinedTextField(
+      value = customId,
+      onValueChange = { customId = it },
+      singleLine = true,
+      placeholder = { Text("provider id (e.g. my-gateway)", color = palette.faint) },
+      textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp, color = palette.text),
+      modifier = Modifier.fillMaxWidth(),
+  )
+  OutlinedTextField(
+      value = customName,
+      onValueChange = { customName = it },
+      singleLine = true,
+      placeholder = { Text("display name (e.g. My Gateway)", color = palette.faint) },
+      textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp, color = palette.text),
+      modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+  )
+  OutlinedTextField(
+      value = customBaseUrl,
+      onValueChange = { customBaseUrl = it },
+      singleLine = true,
+      placeholder = { Text("http://192.168.1.10:11434/v1", color = palette.faint) },
+      textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp, color = palette.text),
+      modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+  )
+  OutlinedTextField(
+      value = customApiKey,
+      onValueChange = { customApiKey = it },
+      singleLine = true,
+      placeholder = { Text("API key (optional for local)", color = palette.faint) },
+      textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp, color = palette.text),
+      visualTransformation = if (showCustomKey) VisualTransformation.None else PasswordVisualTransformation(),
+      trailingIcon = {
+        IconButtonLike(onClick = { showCustomKey = !showCustomKey }) {
+          Icon(
+              Icons.Outlined.Visibility,
+              contentDescription = if (showCustomKey) "Hide key" else "Show key",
+              tint = palette.muted,
+              modifier = Modifier.size(17.dp),
+          )
+        }
+      },
+      modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+  )
+  OutlinedTextField(
+      value = customModels,
+      onValueChange = { customModels = it },
+      placeholder = { Text("model IDs (comma separated)", color = palette.faint) },
+      textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp, color = palette.text),
+      modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+  )
+  PrimaryButton(
+      label = "Save custom endpoint",
+      enabled = customId.isNotBlank() && customBaseUrl.isNotBlank() && customModels.isNotBlank(),
+      onClick = {
+        onAddCustomProvider(customId.trim(), customName.trim(), customBaseUrl.trim(), customApiKey.trim(), customModels.trim())
+        customId = ""
+        customName = ""
+        customBaseUrl = ""
+        customApiKey = ""
+        customModels = ""
+      },
+      modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+  )
+  state.customProviders.forEach { provider ->
+    Row(
+        modifier =
+            Modifier.fillMaxWidth()
+                .padding(top = 6.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(palette.surface2)
+                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+            text = "${provider.name}  ·  ${provider.id}",
+            style = MaterialTheme.typography.bodyMedium,
+            color = palette.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text =
+                buildString {
+                  append(provider.baseUrl)
+                  append(" · ")
+                  append(if (provider.hasApiKey) "key set" else "no key")
+                  if (provider.modelIds.isNotEmpty()) {
+                    append(" · ")
+                    append(provider.modelIds.take(2).joinToString(", "))
+                    if (provider.modelIds.size > 2) append(" +${provider.modelIds.size - 2}")
+                  }
+                },
+            style = MonoPillStyle,
+            color = palette.faint,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+      }
+      IconButtonLike(onClick = { onRemoveCustomProvider(provider.id) }) {
+        Icon(
+            Icons.Outlined.Delete,
+            contentDescription = "Remove provider ${provider.id}",
+            tint = palette.faint,
+            modifier = Modifier.size(14.dp),
+        )
+      }
+    }
   }
 }

@@ -99,11 +99,9 @@ import java.util.Locale
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * The OpencodeX brand mark shown in the app UI (top bar, drawer header, empty
- * state, settings header). v4.3.0: renders the official OpencodeX robot
- * artwork — the plain raster copy of the launcher icon — instead of the former
- * generic ">_" terminal glyph, so the logo inside the app matches the launcher
- * icon. Kept as one composable so every surface updates together.
+ * The OpencodeX brand mark shown in the app UI (drawer header, onboarding, legacy headers).
+ * v4.5.1: renders the clean uploaded OpenCode robot artwork (`ic_agent_opencode`) everywhere
+ * so no legacy split black/white icon remains on any screen.
  */
 @Composable
 fun TerminalBrandBadge(
@@ -116,11 +114,12 @@ fun TerminalBrandBadge(
       modifier =
           Modifier.size(size)
               .clip(RoundedCornerShape(cornerRadius))
+              .background(palette.logoBgEnd)
               .border(1.dp, palette.logoBorder, RoundedCornerShape(cornerRadius)),
       contentAlignment = Alignment.Center,
   ) {
     Image(
-        painter = painterResource(R.drawable.ic_launcher_full),
+        painter = painterResource(R.drawable.ic_agent_opencode),
         contentDescription = "OpencodeX logo",
         contentScale = ContentScale.Crop,
         modifier = Modifier.fillMaxSize(),

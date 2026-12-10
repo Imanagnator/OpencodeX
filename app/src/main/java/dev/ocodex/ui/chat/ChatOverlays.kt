@@ -2424,8 +2424,8 @@ internal fun ByoakTargetPicker(
   if (selectable.isEmpty()) {
     Text(
         text =
-            "No direct-chat provider yet — save an API key above (any except Anthropic: " +
-                "engine-only) or add a custom OpenAI-compatible provider below.",
+            "No direct-chat provider yet — save a BYOAK provider API key (any OpenAI-compatible provider) " +
+                "or add a custom BYOAK API endpoint below.",
         style = MonoPillStyle,
         color = palette.amber,
     )
