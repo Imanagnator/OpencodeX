@@ -11,9 +11,7 @@ import dev.ocodex.opencode.OpenCodeAssistantPart
 import dev.ocodex.opencode.OpenCodeMessage
 import dev.ocodex.opencode.OpenCodeModelRef
 import dev.ocodex.opencode.ToolRunStatus
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -179,6 +177,8 @@ class ByoakHarnessTest {
     val last = conversation.getJSONObject(3)
     assertEquals("user", last.getString("role"))
     assertEquals("now verify it", last.getJSONArray("content").getJSONObject(0).getString("text"))
-    assertFalse(JSONObject(conversation.toString()).length() == 0)
+    // The whole conversation must re-serialize into valid JSON of ARRAY shape
+    // (the wire format the harness bridge consumes).
+    assertEquals(4, org.json.JSONArray(conversation.toString()).length())
   }
 }
