@@ -9,6 +9,10 @@
 - **v4.0.0**: Complete "Deep Dark Studio" UI redesign (emerald identity, full-detail expandable tool-run cards, colored diff cards, thinking-duration reasoning); slide-over Files panel (browse/search/create/rename/delete + mono code editor with save) and Git panel (clone by URL, status, commit, log, working diff); 20 MB file/image ingest into workspace `attachments/` with composer chips; Go Bridge v4 jail-resolved fs/git endpoints with 9 new unit tests (path-escape blocked, atomic writes, binary detection); Kotlin namespace `com.example` → `dev.ocodex`.
 - **v4.0.1**: Fixed real-device engine boot failure — bridge passed uppercase `--log-level INFO` which OpenCode 2.4.x rejects (now pinned lowercase via unit-tested `buildServeArgs()`); running state is published to `/api/bridge/health` only after a real health probe (kills the false "OpenCode ready" state); relay re-spawn storms throttled to 1/3 s; failed/aborted boots kill + reap the child (no orphans); 4 new regression tests in `pkg/opencode/manager_test.go` (17 bridge tests green).
 
+- **v4.1.0–v4.3.0**: `opencode-pty` process daemon, one-time onboarding tour, 9 BYOAK providers, single-flight engine boot lock, chronological chat normalization, full-exit sequence, official robot artwork.
+- **v4.4.0**: Full BYOAK Agent Harness (Anthropic Messages + OpenAI-compatible tool loops via `libbridge.so`, 4 parallel agent profiles, 12-key rotating pools, dynamic model fetching, fast bridge-only runtime).
+- **v4.5.0**: Max AI Dark Gray & White default theme + 5-theme selector (`Dark Gray`, `Light`, `Pure Black`, `Emerald Studio`, `System`); dedicated uploaded icons for OpenCode and BYOAK Harness Agent; upper-mid header logo toggle switch between OpenCode and BYOAK Harness Agent; strict Green/Yellow/Red three-state connection indicator; separated two-pane Settings windows (`App Settings`, `OpenCode`, `Harness BYOAK` right rail + dedicated left content window).
+
 ## Next Planned Milestones
 - **v4.1.0**:
   - Real ARM64 device verification & tuning of `pkg install git/ripgrep/node` auto-relocation hooks and `opencode serve` startup logs.

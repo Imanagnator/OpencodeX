@@ -5,7 +5,7 @@
 - **Owner / Maintainer:** Tamal Mitra (`Imanagnator/OpencodeX`)
 - **Application ID & Namespace:** `dev.ocodex` (exact 10 ASCII characters matching `com.termux` for offset-safe ELF relocation; Kotlin namespace renamed from `com.example` to `dev.ocodex` in v4.0.0)
 - **SDK Targets:** `minSdk = 26`, `targetSdk = 28` (allows native `execve()` in app `files/` without PRoot/root; distributed via GitHub Releases / F-Droid), `compileSdk = 36`
-- **Current Release:** `v4.0.1` (`versionCode = 7`, main HEAD `812437e`, tag `v4.0.1`)
+- **Current Release:** `v4.5.0` (`versionCode = 15`, main HEAD `20e27c0`, tag `v4.5.0`)
 - **Engine Architecture (Path B — AntiGem-Style):**
   - Lean APK (~15–20 MB) bundling pure-Go static Android ARM64 bridge (`opencodex_bridge/` -> `jniLibs/arm64-v8a/libbridge.so`, `GOOS=android GOARCH=arm64 CGO_ENABLED=0`) listening on `127.0.0.1:1244` with per-boot random Bearer auth token.
   - First-launch setup downloads official `termux/termux-packages` `bootstrap-aarch64.zip` (~31.6 MB), 10-byte-patches `com.termux` -> `dev.ocodex` in memory during extraction into `/data/data/dev.ocodex/files/usr`, installs APT/dpkg auto-relocation hooks (`patch-prefix`, `relocate-debs`, `99-ocodex-relocate`, `dpkg` wrapper + `dpkg.real`), and downloads + SHA-256 verifies native Android Bionic OpenCode `v2.4.6` (`opencode_2.4.6_aarch64.deb`, ~67.9 MB from `bd-loser/opencode-bionic`).
@@ -33,3 +33,12 @@
 - Preserve OpenCode's **login-free Free models** at the top of the model selector.
 - Never commit PATs, keystores, `.aistudio/`, `jniLibs/`, `bridge-manifest.json`, or `public/assets/aistudio/`.
 - Deterministic signing only (never generate random keys).
+
+## v4.1.0–v4.5.0 Evolution Summary
+- **v4.1.0–v4.3.0:** Added `opencode-pty` setup step, one-time 5-page onboarding tour, 9 well-known BYOAK provider keys + custom `opencode.json` providers, single-flight engine boot lock (eliminating dual-bridge race), chronological chat thread normalization, real full-exit sequence (`stopEngine` + service stop + `exitProcess(0)`), and official in-app robot artwork.
+- **v4.4.0:** Upgraded BYOAK into a full on-device Claude-Code-style agent harness behind `libbridge.so` (`POST /api/bridge/harness/run`, native Anthropic Messages + OpenAI-compatible tool loops, up to 4 concurrent agent profiles, 12-key rotating pools on 429/auth errors, dynamic model fetching, fast bridge-only runtime).
+- **v4.5.0 (Current):**
+  - **Max AI Dark Gray & White Default Theme + 5-Theme Picker:** Matte dark gray (`#141414` / `#1B1B1B` / `#232323`) & pure white (`#FFFFFF`) default palette (`AppThemeMode.DARK`), plus user-selectable `Light`, `Pure Black (AMOLED)`, `Emerald Studio`, and `System`.
+  - **Uploaded OpenCode & BYOAK Icons + Upper-Mid Logo Toggle Switch:** Added `drawable-nodpi/ic_agent_opencode.png` and `ic_agent_byoak.png`; removed logo from in front of `OpencodeX` on the left and placed an interactive two-icon pill switch in the upper-mid center of the chat header toggling between OpenCode and BYOAK Harness Agent.
+  - **Strict Three-State Connection Indicator (`ConnectionStatus.kt`):** Green = Connected, Yellow = Connecting, Red = Disconnected across top bar, engine status card, and App Settings.
+  - **Separated Two-Pane Settings Windows (`ui/settings/`):** Full-screen split layout with left active window (header showing selected section + independent scroll pane) and right vertical category rail (`App Settings`, `OpenCode`, `Harness BYOAK`, cleanly extensible for future dedicated windows).

@@ -1,10 +1,10 @@
 {
   "project": "OpencodeX",
-  "version": "4.0.1",
-  "versionCode": 7,
-  "tag": "v4.0.1",
-  "commit": "812437e",
-  "updatedAt": "2026-12-09",
+  "version": "4.5.0",
+  "versionCode": 15,
+  "tag": "v4.5.0",
+  "commit": "20e27c0498804c8d467b6c5b7a854bdc625f3351",
+  "updatedAt": "2026-12-10",
   "features": [
     {
       "id": "zero-proot-runtime",
@@ -235,8 +235,66 @@
         "opencodex_bridge/pkg/opencode/manager.go",
         "opencodex_bridge/pkg/opencode/manager_test.go"
       ]
+    },
+    {
+      "id": "byoak-agent-harness",
+      "name": "BYOAK Claude-Code-Style Agent Harness (4 parallel agents, 12-key rotating pools, Anthropic + OpenAI dialects, dynamic models)",
+      "status": "shipped",
+      "introducedIn": "4.4.0",
+      "files": [
+        "opencodex_bridge/pkg/harness/",
+        "app/src/main/java/dev/ocodex/opencode/HarnessClient.kt",
+        "app/src/main/java/dev/ocodex/ui/settings/ByoakHarnessSettingsPane.kt"
+      ]
+    },
+    {
+      "id": "max-ai-theme-system",
+      "name": "Max AI Dark Gray & White Default Theme + 5-Theme User Selector (Dark Gray, Light, AMOLED, Emerald Studio, System)",
+      "status": "shipped",
+      "introducedIn": "4.5.0",
+      "files": [
+        "app/src/main/java/dev/ocodex/engine/EngineModels.kt",
+        "app/src/main/java/dev/ocodex/ui/theme/Color.kt",
+        "app/src/main/java/dev/ocodex/ui/theme/Theme.kt",
+        "app/src/main/java/dev/ocodex/ui/settings/AppSettingsPane.kt"
+      ]
+    },
+    {
+      "id": "upper-mid-agent-logo-switch",
+      "name": "Upper-Mid OpenCode / BYOAK Harness Agent Icon Toggle Switch with Uploaded Artwork",
+      "status": "shipped",
+      "introducedIn": "4.5.0",
+      "files": [
+        "app/src/main/res/drawable-nodpi/ic_agent_opencode.png",
+        "app/src/main/res/drawable-nodpi/ic_agent_byoak.png",
+        "app/src/main/java/dev/ocodex/ui/chat/ChatMessageComponents.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/OpencodeChatScreen.kt"
+      ]
+    },
+    {
+      "id": "three-state-connection-indicator",
+      "name": "Unified Three-State Traffic-Light Connection Indicator (Green=Connected, Yellow=Connecting, Red=Disconnected)",
+      "status": "shipped",
+      "introducedIn": "4.5.0",
+      "files": [
+        "app/src/main/java/dev/ocodex/ui/chat/ConnectionStatus.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/OpencodeChatScreen.kt",
+        "app/src/main/java/dev/ocodex/ui/chat/ChatOverlays.kt"
+      ]
+    },
+    {
+      "id": "two-pane-separated-settings",
+      "name": "Separated Two-Pane Settings Windows (Left Active Window + Right Category Rail: App Settings, OpenCode, Harness BYOAK)",
+      "status": "shipped",
+      "introducedIn": "4.5.0",
+      "files": [
+        "app/src/main/java/dev/ocodex/ui/settings/SettingsScreen.kt",
+        "app/src/main/java/dev/ocodex/ui/settings/AppSettingsPane.kt",
+        "app/src/main/java/dev/ocodex/ui/settings/OpenCodeSettingsPane.kt",
+        "app/src/main/java/dev/ocodex/ui/settings/ByoakHarnessSettingsPane.kt"
+      ]
     }
   ],
-  "lastUpdated": "2026-12-09",
-  "currentVersion": "4.0.1"
+  "lastUpdated": "2026-12-10",
+  "currentVersion": "4.5.0"
 }
