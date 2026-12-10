@@ -1,9 +1,9 @@
 {
   "project": "OpencodeX",
-  "version": "4.5.0",
-  "versionCode": 15,
-  "tag": "v4.5.0",
-  "commit": "20e27c0498804c8d467b6c5b7a854bdc625f3351",
+  "version": "4.5.1",
+  "versionCode": 16,
+  "tag": "v4.5.1",
+  "commit": "cdfa3dab152d7c1e7648572541f4e8e7a44174da",
   "updatedAt": "2026-12-10",
   "features": [
     {
@@ -296,5 +296,5 @@
     }
   ],
   "lastUpdated": "2026-12-10",
-  "currentVersion": "4.5.0"
+  "currentVersion": "4.5.1"
 }

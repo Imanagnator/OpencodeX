@@ -13,6 +13,8 @@
 - **v4.4.0**: Full BYOAK Agent Harness (Anthropic Messages + OpenAI-compatible tool loops via `libbridge.so`, 4 parallel agent profiles, 12-key rotating pools, dynamic model fetching, fast bridge-only runtime).
 - **v4.5.0**: Max AI Dark Gray & White default theme + 5-theme selector (`Dark Gray`, `Light`, `Pure Black`, `Emerald Studio`, `System`); dedicated uploaded icons for OpenCode and BYOAK Harness Agent; upper-mid header logo toggle switch between OpenCode and BYOAK Harness Agent; strict Green/Yellow/Red three-state connection indicator; separated two-pane Settings windows (`App Settings`, `OpenCode`, `Harness BYOAK` right rail + dedicated left content window).
 
+- **v4.5.1**: Icon-only taller Settings right rail (`64dp` wide, `96dp` tall boxes), strict OpenCode vs BYOAK Settings separation (moved BYOAK provider keys & custom endpoints out of OpenCode into BYOAK Harness window), and replaced all remaining instances of the old split black/white logo across the drawer, onboarding, and launcher mipmaps.
+
 ## Next Planned Milestones
 - **v4.1.0**:
   - Real ARM64 device verification & tuning of `pkg install git/ripgrep/node` auto-relocation hooks and `opencode serve` startup logs.
