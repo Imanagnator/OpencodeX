@@ -343,7 +343,8 @@ object OpenCodeEngineManager {
   /**
    * v4.4.0: BYOAK agent-harness runtime — starts ONLY the Go bridge
    * (`libbridge.so serve --autostart=false`, no native OpenCode boot) so the
-   * harness endpoints (/api/bridge/harness/*) answer within a couple of
+   * harness endpoints (`/api/bridge/harness/run` and `/api/bridge/harness/models`)
+   * answer within a couple of
    * seconds without waiting for the 50s OpenCode engine boot. The harness
    * tool loop, Files and Git panels all work through the bridge; the OpenCode
    * session machinery is simply not up. Shares the single-flight boot lock
