@@ -18,12 +18,13 @@ import (
 
 	_ "opencodex-bridge/pkg/androidcerts"
 	_ "opencodex-bridge/pkg/androiddns"
+	"opencodex-bridge/pkg/harness"
 	"opencodex-bridge/pkg/opencode"
 	"opencodex-bridge/pkg/relocate"
 	"opencodex-bridge/pkg/workspace"
 )
 
-const bridgeVersion = "4.3.0"
+const bridgeVersion = "4.4.0"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -73,6 +74,7 @@ func runServer(args []string) int {
 		HomeDir:      *home,
 		WorkspaceDir: *wsDir,
 	}
+	harnessSvc := &harness.Service{Workspace: wsSvc}
 
 	startedAt := time.Now()
 	authToken := strings.TrimSpace(*token)
@@ -185,6 +187,12 @@ func runServer(args []string) int {
 	mux.HandleFunc("/api/bridge/git/log", requireAuth(wsSvc.HandleGitLog))
 	mux.HandleFunc("/api/bridge/git/diff", requireAuth(wsSvc.HandleGitDiff))
 	mux.HandleFunc("/api/bridge/git/commit", requireAuth(wsSvc.HandleGitCommit))
+
+	// BYOAK agent harness (Claude-Code-style agentic tool loop on-device):
+	// runs the tool loop with the user's own API keys and streams typed SSE
+	// events; /models lists the provider's catalog with key rotation.
+	mux.HandleFunc("/api/bridge/harness/run", requireAuth(harnessSvc.HandleRun))
+	mux.HandleFunc("/api/bridge/harness/models", requireAuth(harnessSvc.HandleModels))
 
 	// Engine logs (ring buffer from the managed opencode serve process)
 	mux.HandleFunc("/api/bridge/opencode/logs", requireAuth(func(w http.ResponseWriter, r *http.Request) {

@@ -409,7 +409,70 @@ object RuntimeEnvironment {
     entry.optJSONObject("options")?.optString("apiKey").orEmpty()
   }.getOrDefault("")
 
-  // ── v4.2.2: BYOAK direct chat (OpenCode stays the primary agent) ──
+  // ── v4.4.0: BYOAK agent harness (Claude-Code-style agentic loop) ──
+
+  /**
+   * Providers selectable in the BYOAK agent harness. Unlike the v4.2.2 direct
+   * chat list, this one INCLUDES Anthropic: the harness speaks the native
+   * Anthropic Messages API (x-api-key + anthropic-version), which is the wire
+   * format Claude Code itself uses. Every other entry is the provider's
+   * documented OpenAI-compatible base URL. "custom" profiles carry their own
+   * base URL in [ByoakHarnessProfile.customBaseUrl].
+   */
+  val HARNESS_PROVIDER_BASE_URLS: Map<String, Pair<String, String>> =
+      mapOf(
+          // id -> (wire dialect, base URL)
+          "anthropic" to Pair("anthropic", "https://api.anthropic.com"),
+          "openai" to Pair("openai", "https://api.openai.com/v1"),
+          "groq" to Pair("openai", "https://api.groq.com/openai/v1"),
+          "deepseek" to Pair("openai", "https://api.deepseek.com/v1"),
+          "xai" to Pair("openai", "https://api.x.ai/v1"),
+          "mistral" to Pair("openai", "https://api.mistral.ai/v1"),
+          "together" to Pair("openai", "https://api.together.xyz/v1"),
+          "openrouter" to Pair("openai", "https://openrouter.ai/api/v1"),
+          "gemini" to Pair("openai", "https://generativelanguage.googleapis.com/v1beta/openai"),
+      )
+
+  /**
+   * Resolves a harness profile to its concrete endpoint: well-known ids use
+   * the documented base URL; "custom" uses the stored URL. Returns null when
+   * the profile is incomplete (no reachable base URL, no keys, or no model).
+   */
+  fun resolveHarnessProfile(profile: ByoakHarnessProfile, requireModel: Boolean = true): ByoakHarnessProfile? {
+    val wellKnown = HARNESS_PROVIDER_BASE_URLS[profile.providerId.trim().lowercase()]
+    val baseUrl = wellKnown?.second ?: profile.customBaseUrl.trim().trimEnd('/')
+    if (baseUrl.isBlank()) return null
+    val type = wellKnown?.first ?: profile.providerType.ifBlank { ByoakHarnessProfile.TYPE_OPENAI }
+    if (profile.keys.none { it.isNotBlank() }) return null
+    val model = profile.model.trim()
+    if (model.isBlank() && requireModel) return null
+    return profile.copy(baseUrl = baseUrl, providerType = type)
+  }
+
+  /**
+   * The harness system prompt — modeled on Claude Code's agent contract: the
+   * model is a coding agent that works with tools inside the on-device
+   * workspace, keeps going until the task is done, and stays concise.
+   * Profiles may override it entirely.
+   */
+  const val HARNESS_DEFAULT_SYSTEM_PROMPT =
+      "You are the BYOAK agent of OpencodeX, an agentic coding assistant running on an Android device. " +
+          "You work inside the user's private on-device workspace with the native tools: bash (relocated " +
+          "Termux shell: busybox coreutils, git, and anything installed via pkg), read, write, edit, glob, " +
+          "grep and todo_write.\n" +
+          "Guidelines:\n" +
+          "- Plan multi-step work with todo_write and keep statuses updated as you go.\n" +
+          "- Read files before editing them; make exact, minimal edits; verify results (re-read or run a command).\n" +
+          "- Paths are relative to the workspace root; you cannot access anything outside the private app directory.\n" +
+          "- Keep going until the user's task is fully resolved; then answer concisely with what you did and any follow-ups.\n" +
+          "- If something is impossible on this device (no network service, missing binary), say so plainly instead of guessing."
+
+  /** The directory the harness tools operate in: the active workspace. */
+  fun harnessWorkspaceDir(context: Context): String {
+    val saved = RuntimeConfigStore(context).load().activeWorkspacePath
+    return if (saved.isNotBlank() && File(saved).isDirectory) saved
+    else defaultWorkspaceDir(context).absolutePath
+  }
 
   /**
    * Documented OpenAI-compatible base URLs for the well-known providers whose

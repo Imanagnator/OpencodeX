@@ -209,7 +209,16 @@ fun OpencodeChatScreen(
                   showSetupBanner = state.showFirstRunSetupBanner,
                   isSetupRunning = state.setup.isRunning,
                   needsBundledApk = state.setup.needsBundledApk,
-                  activeModelLabel = state.selectedModel?.name ?: "OpenCode Free",
+                  // v4.4.0: name the ACTIVE agent system — OpenCode model in
+                  // engine mode, the harness agent + model in BYOAK harness mode.
+                  activeModelLabel =
+                      when {
+                        state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_HARNESS ->
+                            state.activeHarnessProfile?.let { "${it.displayName} · ${it.model.ifBlank { "no model yet" }}" } ?: "BYOAK agent harness"
+                        state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_DIRECT ->
+                            state.providerConfig.byoakModel.ifBlank { "BYOAK direct chat" }
+                        else -> state.selectedModel?.name ?: "OpenCode Free"
+                      },
                   activeWorkspaceName = shortWorkspaceLabel(state.activeWorkspacePath),
                   onOpenSetup = { viewModel.openOverlay(ActiveOverlay.FIRST_RUN_SETUP) },
                   onPickSuggestion = { prompt -> viewModel.updateComposer(prompt) },
@@ -226,7 +235,14 @@ fun OpencodeChatScreen(
             item(key = "session_pill") {
               Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text(
-                    text = state.activeSession?.title?.take(40) ?: "New session",
+                    // v4.4.0: harness threads are per-agent — show which agent's
+                    // thread this is instead of the engine session title.
+                    text =
+                        when {
+                          state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_HARNESS ->
+                              "${state.activeHarnessProfile?.displayName ?: "Agent"} · agent harness"
+                          else -> state.activeSession?.title?.take(40) ?: "New session"
+                        },
                     style = MonoPillStyle,
                     color = palette.faint,
                     modifier =
@@ -239,8 +255,11 @@ fun OpencodeChatScreen(
             }
 
             itemsIndexed(state.threadMessages, key = { _, m -> m.id }) { idx, msg ->
+              // v4.4.0: isThreadBusy covers BYOAK harness runs so the streaming
+              // indicator attaches to the newest bubble in the active agent's
+              // thread too (isSessionBusy only covers the engine session).
               val isStreaming =
-                  state.isSessionBusy &&
+                  (state.isSessionBusy || state.isThreadBusy) &&
                       idx == state.threadMessages.lastIndex &&
                       msg is OpenCodeMessage.AssistantMessage
               ChatMessageBubble(
@@ -416,6 +435,7 @@ fun OpencodeChatScreen(
             }
           },
           onExitApp = viewModel::exitApplication,
+          onSelectHarnessProfile = viewModel::setActiveHarnessProfile,
       )
     }
 
@@ -481,6 +501,10 @@ fun OpencodeChatScreen(
           onSelectAgent = viewModel::selectAgent,
           onSelectModel = viewModel::selectModel,
           onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
+          onSetHarnessModel = viewModel::setHarnessModelActive,
+          onFetchHarnessModels = viewModel::fetchActiveHarnessModels,
+          onSetByoakModel = viewModel::setByoakModel,
+          onFetchByoakModels = viewModel::fetchByoakModels,
       )
     }
     ActiveOverlay.SETTINGS -> {
@@ -494,6 +518,7 @@ fun OpencodeChatScreen(
           onReconnect = viewModel::reconnectNow,
           onSetTheme = viewModel::setThemeMode,
           onSetAgentMode = viewModel::setAgentMode,
+          onOpenHarnessSetup = { viewModel.openOverlay(ActiveOverlay.HARNESS_SETUP) },
           onSetByoakProvider = viewModel::setByoakProvider,
           onSetByoakModel = viewModel::setByoakModel,
           onFetchByoakModels = viewModel::fetchByoakModels,
@@ -508,6 +533,24 @@ fun OpencodeChatScreen(
           onClearLogs = viewModel::clearEngineLogs,
           onResetAll = viewModel::resetAllLocalSettings,
           onExitApp = viewModel::exitApplication,
+      )
+    }
+    ActiveOverlay.HARNESS_SETUP -> {
+      HarnessSetupSheet(
+          state = state,
+          onDismiss = viewModel::closeOverlay,
+          onAddProfile = viewModel::addHarnessProfile,
+          onDeleteProfile = viewModel::deleteHarnessProfile,
+          onSelectProfile = viewModel::setActiveHarnessProfile,
+          onSetProfileName = viewModel::setHarnessName,
+          onSetProfileProvider = viewModel::setHarnessProvider,
+          onSetProfileCustomBaseUrl = viewModel::setHarnessCustomBaseUrl,
+          onSetProfileModel = viewModel::setHarnessModel,
+          onFetchProfileModels = viewModel::fetchHarnessModels,
+          onAddKey = viewModel::addHarnessKey,
+          onRemoveKey = viewModel::removeHarnessKey,
+          onSetSystemPrompt = viewModel::setHarnessSystemPrompt,
+          onSetToolsEnabled = viewModel::setHarnessToolsEnabled,
       )
     }
     ActiveOverlay.WELCOME -> {
@@ -623,8 +666,24 @@ private fun StudioTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+      // v4.4.0: in BYOAK harness mode the pill shows the ACTIVE agent + its own
+      // model — the OpenCode agent/catalog only apply in engine mode.
+      val harnessMode = state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_HARNESS
+      val directMode = state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_DIRECT
       val modeLabel =
-          state.selectedAgentId.replaceFirstChar { it.uppercase() }
+          when {
+            harnessMode -> state.activeHarnessProfile?.displayName ?: "BYOAK agent"
+            directMode -> "BYOAK direct"
+            else -> state.selectedAgentId.replaceFirstChar { it.uppercase() }
+          }
+      val modelLabel =
+          when {
+            harnessMode ->
+                state.activeHarnessProfile?.model?.takeIf { it.isNotBlank() }
+                    ?: "pick a model (BYOAK harness settings)"
+            directMode -> state.providerConfig.byoakModel.takeIf { it.isNotBlank() } ?: "pick provider & model"
+            else -> state.selectedModel?.name ?: if (state.isServerConnected) "auto (free)" else "connect to load models"
+          }
       Box(
           modifier =
               Modifier.weight(1f)
@@ -648,7 +707,7 @@ private fun StudioTopBar(
               color = palette.accent,
           )
           Text(
-              text = "  ·  ${state.selectedModel?.name ?: if (state.isServerConnected) "auto (free)" else "connect to load models"}",
+              text = "  ·  $modelLabel",
               style = MonoPillStyle,
               color = palette.textDim,
               maxLines = 1,
@@ -873,7 +932,18 @@ private fun ComposerDock(
       )
       // v4.3.0: while a reply is streaming (session busy, our own POST already
       // finished) the send slot becomes a full-size Stop button.
-      val stopMode = state.isSessionBusy && !state.isSending
+      // v4.4.0: harness/direct runs stream for their whole lifetime with our
+      // POST still open — there the thread busy state IS the stop state, so
+      // Stop is reachable the entire run (this also fixes the v4.2.2 gap where
+      // BYOAK direct chat never showed a Stop button). Engine mode keeps the
+      // original semantics: Stop appears once the POST is accepted and the
+      // session streams.
+      val stopMode =
+          when {
+            state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_HARNESS -> state.isThreadBusy
+            state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_DIRECT -> state.isSending
+            else -> state.isSessionBusy && !state.isSending
+          }
       Box(
           modifier =
               Modifier.size(36.dp)
@@ -887,7 +957,7 @@ private fun ComposerDock(
                             Brush.horizontalGradient(
                                 listOf(palette.red.copy(alpha = 0.22f), palette.red.copy(alpha = 0.12f)),
                             )
-                        state.composerText.isNotBlank() && !state.isSending ->
+                        state.composerText.isNotBlank() && !state.isThreadBusy ->
                             Brush.horizontalGradient(
                                 listOf(palette.accent.copy(alpha = 0.85f), palette.accent),
                             )
@@ -901,7 +971,7 @@ private fun ComposerDock(
                       RoundedCornerShape(11.dp),
                   )
                   .clickable(
-                      enabled = stopMode || (state.composerText.isNotBlank() && !state.isSending),
+                      enabled = stopMode || (state.composerText.isNotBlank() && !state.isThreadBusy),
                       onClick = if (stopMode) onStop else onSend,
                   )
                   .testTag("composer_send"),
@@ -920,7 +990,7 @@ private fun ComposerDock(
               contentDescription = "Send prompt",
               tint =
                   when {
-                    state.isSending -> palette.faint
+                    state.isThreadBusy -> palette.faint
                     state.composerText.isNotBlank() -> Color(0xFF07110D)
                     else -> palette.faint
                   },
@@ -958,15 +1028,17 @@ private fun ComposerDock(
       Spacer(Modifier.weight(1f))
       Text(
           text =
-              if (state.isSessionBusy) {
-                // v4.2.2: name whichever agent system is actually answering.
-                if (state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_DIRECT) {
-                  "BYOAK is answering…"
-                } else {
-                  "OpenCode is working…"
-                }
-              } else {
-                ""
+              when {
+                state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_HARNESS && state.isThreadBusy ->
+                    "${state.activeHarnessProfile?.displayName ?: "BYOAK agent"} is working (tools)…"
+                state.isSessionBusy ->
+                    // v4.2.2: name whichever agent system is actually answering.
+                    if (state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_DIRECT) {
+                      "BYOAK is answering…"
+                    } else {
+                      "OpenCode is working…"
+                    }
+                else -> ""
               },
           style = MonoPillStyle,
           color = palette.muted,

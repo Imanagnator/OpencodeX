@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Clear
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -51,6 +53,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -77,10 +80,12 @@ import androidx.compose.ui.unit.sp
 import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
+import dev.ocodex.engine.ByoakHarnessProfile
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
 import dev.ocodex.engine.LogLevel
 import dev.ocodex.engine.ProviderConfig
+import dev.ocodex.engine.RuntimeEnvironment
 import dev.ocodex.engine.SetupSnapshot
 import dev.ocodex.engine.SetupStepItem
 import dev.ocodex.engine.SetupStepStatus
@@ -257,6 +262,7 @@ fun ConversationsDrawerPanel(
     onOpenSettings: () -> Unit,
     onExportChat: () -> Unit,
     onExitApp: () -> Unit,
+    onSelectHarnessProfile: (String) -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   var showCreateWorkspace by rememberSaveable { mutableStateOf(false) }
@@ -347,6 +353,57 @@ fun ConversationsDrawerPanel(
             },
             modifier = Modifier.weight(1f),
         )
+      }
+
+      // v4.4.0: harness agents — each agent profile is its own thread; two
+      // agents can stream at the same time (busy dot) on different key pools.
+      if (state.providerConfig.agentMode == AgentMode.BYOAK_HARNESS && state.harnessProfiles.isNotEmpty()) {
+        SectionHeaderRow("Agent threads")
+        state.harnessProfiles.forEach { profile ->
+          val active = profile.id == state.activeHarnessProfileId
+          val busy = profile.id in state.harnessBusy
+          Row(
+              modifier =
+                  Modifier.fillMaxWidth()
+                      .padding(horizontal = 10.dp, vertical = 2.dp)
+                      .clip(RoundedCornerShape(10.dp))
+                      .background(if (active) palette.accentSoft else Color.Transparent)
+                      .clickable { onSelectHarnessProfile(profile.id) }
+                      .padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+                Icons.Outlined.SmartToy,
+                contentDescription = null,
+                tint = if (busy) palette.green else palette.textDim,
+                modifier = Modifier.size(14.dp),
+            )
+            Column(modifier = Modifier.padding(start = 8.dp).weight(1f)) {
+              Text(
+                  text = profile.displayName,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = if (active) palette.accent else palette.text,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                  text =
+                      buildString {
+                        append(profile.model.ifBlank { "no model" })
+                        append("  ·  ")
+                        append(profile.keyCount).append(" keys")
+                      },
+                  style = MonoPillStyle,
+                  color = palette.faint,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+              )
+            }
+            if (busy) {
+              Box(modifier = Modifier.size(8.dp).background(palette.green, CircleShape))
+            }
+          }
+        }
       }
 
       Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -765,127 +822,359 @@ fun ModelPickerSheet(
     onSelectAgent: (String) -> Unit,
     onSelectModel: (OpenCodeModel) -> Unit,
     onOpenSettings: () -> Unit,
+    onSetHarnessModel: (String) -> Unit,
+    onFetchHarnessModels: () -> Unit,
+    onSetByoakModel: (String) -> Unit,
+    onFetchByoakModels: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   var query by rememberSaveable { mutableStateOf("") }
+  val harnessMode = state.providerConfig.agentMode == AgentMode.BYOAK_HARNESS
+  val directMode = state.providerConfig.agentMode == AgentMode.BYOAK_DIRECT
 
   StudioSheet(
-      title = "Model & mode",
-      subtitle = if (state.isServerConnected) "engine connected" else "engine offline",
+      title =
+          when {
+            harnessMode -> "BYOAK agent model"
+            directMode -> "BYOAK direct model"
+            else -> "Model & mode"
+          },
+      subtitle =
+          when {
+            harnessMode -> state.activeHarnessProfile?.displayName ?: "agent harness"
+            directMode -> "your own provider key"
+            else -> if (state.isServerConnected) "engine connected" else "engine offline"
+          },
       onDismiss = onDismiss,
   ) {
     Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(bottom = 14.dp)) {
-      // Agent mode switcher
-      Row(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        state.agents
-            .filter { !it.hidden && it.mode == "primary" }
-            .ifEmpty { state.agents }
-            .forEach { agent ->
-              val active = agent.id == state.selectedAgentId
-              Box(
-                  modifier =
-                      Modifier.clip(RoundedCornerShape(10.dp))
-                          .background(if (active) palette.accentSoft else palette.surface2)
-                          .border(
-                              1.dp,
-                              if (active) palette.accent else palette.border,
-                              RoundedCornerShape(10.dp),
-                          )
-                          .clickable { onSelectAgent(agent.id) }
-                          .padding(horizontal = 14.dp, vertical = 8.dp),
-              ) {
-                Text(
-                    text = agent.name.ifBlank { agent.id },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (active) palette.accent else palette.textDim,
-                )
+      when {
+        // ── v4.4.0: BYOAK agent harness — dynamic models of the active agent ──
+        harnessMode -> {
+          val profile = state.activeHarnessProfile
+          if (profile == null) {
+            Text(
+                text = "No agent profile yet — create one in Settings → BYOAK agent harness.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.amber,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+          } else {
+            val options = state.harnessModelOptions[profile.id].orEmpty()
+            Text(
+                text = "${profile.displayName} · ${profile.providerId} — the provider's live model list; tap one to use it.",
+                style = MonoPillStyle,
+                color = palette.faint,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+            if (options.isEmpty()) {
+              Text(
+                  text = "Models not fetched yet — tap \"Fetch models\" to load them from ${profile.providerId} (key pool rotates automatically).",
+                  style = MonoPillStyle,
+                  color = palette.muted,
+                  modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+              )
+            } else {
+              val filtered =
+                  options.filter { id ->
+                    query.isBlank() || id.contains(query, ignoreCase = true)
+                  }
+              filtered.forEach { id ->
+                val selected = profile.model == id
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 3.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (selected) palette.accentSoft else Color.Transparent)
+                            .border(
+                                1.dp,
+                                if (selected) palette.accentSoftStrong else Color.Transparent,
+                                RoundedCornerShape(12.dp),
+                            )
+                            .clickable { onSetHarnessModel(id) }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = id,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = profile.providerId,
+                        style = MonoPillStyle,
+                        color = palette.faint,
+                    )
+                  }
+                  if (selected) {
+                    Icon(Icons.Filled.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(16.dp))
+                  }
+                }
               }
             }
-      }
-
-      // Search
-      Row(
-          modifier =
-              Modifier.fillMaxWidth()
-                  .padding(horizontal = 16.dp, vertical = 6.dp)
-                  .background(palette.surface2, RoundedCornerShape(10.dp))
-                  .padding(horizontal = 12.dp),
-          verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Icon(Icons.Outlined.Search, contentDescription = null, tint = palette.muted, modifier = Modifier.size(15.dp))
-        BasicTextField(
-            value = query,
-            onValueChange = { query = it },
-            singleLine = true,
-            textStyle = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 13.sp, color = palette.text),
-            cursorBrush = SolidColor(palette.accent),
-            decorationBox = { inner ->
-              Box(modifier = Modifier.padding(start = 8.dp, top = 8.dp, bottom = 8.dp)) {
-                if (query.isEmpty()) {
-                  Text("Filter models", style = TextStyle(fontSize = 12.5.sp, color = palette.faint))
-                }
-                inner()
-              }
-            },
-            modifier = Modifier.weight(1f),
-        )
-      }
-
-      if (!state.isServerConnected) {
-        Row(
-            modifier =
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .background(palette.amber.copy(alpha = 0.08f), RoundedCornerShape(10.dp))
-                    .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Icon(Icons.Outlined.Info, contentDescription = null, tint = palette.amber, modifier = Modifier.size(15.dp))
-          Text(
-              "Start the local engine to load the live model catalog.",
-              style = MaterialTheme.typography.bodySmall,
-              color = palette.amber,
-              modifier = Modifier.padding(start = 8.dp),
-          )
-        }
-      }
-
-      val models =
-          state.models
-              .filter { model ->
-                query.isBlank() ||
-                    model.name.contains(query, ignoreCase = true) ||
-                    model.id.contains(query, ignoreCase = true) ||
-                    model.providerID.contains(query, ignoreCase = true)
-              }
-              .sortedWith(
-                  compareByDescending<OpenCodeModel> { it.isFree }
-                      .thenBy { it.providerID }
-                      .thenBy { it.name },
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              SecondaryButton(
+                  label = if (options.isEmpty()) "Fetch models" else "Refresh models",
+                  icon = Icons.Outlined.Refresh,
+                  enabled = true,
+                  onClick = onFetchHarnessModels,
+                  modifier = Modifier.weight(1f),
               )
-
-      if (models.isEmpty()) {
-        Text(
-            text = if (state.isServerConnected) "No models match \"${query}\"" else "Models load once the engine is running",
-            style = MaterialTheme.typography.bodySmall,
-            color = palette.faint,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-        )
-      } else {
-        models.forEach { model ->
-          val selected =
-              state.selectedModelRef?.let { ref ->
-                ref.providerID == model.providerID && ref.id == model.id
-              } ?: false
-          ModelRowCard(model = model, selected = selected, onSelect = { onSelectModel(model) })
+            }
+            ManualModelEntry(
+                current = profile.model,
+                palette = palette,
+                onApply = onSetHarnessModel,
+            )
+          }
+          TextButton(onClick = onOpenSettings, modifier = Modifier.padding(start = 8.dp)) {
+            Icon(Icons.Outlined.Settings, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+            Text("  Agent harness setup (keys, providers)", color = palette.textDim)
+          }
         }
-      }
+        // ── v4.2.2 (kept): BYOAK direct chat — dynamic provider models ──
+        directMode -> {
+          val options = state.byoakModelOptions
+          val current = state.providerConfig.byoakModel
+          Text(
+              text = "Live model list from your provider (GET /models). Tap one to use it.",
+              style = MonoPillStyle,
+              color = palette.faint,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+          )
+          if (options.isEmpty()) {
+            Text(
+                text = "Models not fetched yet — tap \"Fetch models\" (a saved key is required).",
+                style = MonoPillStyle,
+                color = palette.muted,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+          } else {
+            options
+                .filter { id -> query.isBlank() || id.contains(query, ignoreCase = true) }
+                .forEach { id ->
+                  val selected = current == id
+                  Row(
+                      modifier =
+                          Modifier.fillMaxWidth()
+                              .padding(horizontal = 12.dp, vertical = 3.dp)
+                              .clip(RoundedCornerShape(12.dp))
+                              .background(if (selected) palette.accentSoft else Color.Transparent)
+                              .border(
+                                  1.dp,
+                                  if (selected) palette.accentSoftStrong else Color.Transparent,
+                                  RoundedCornerShape(12.dp),
+                              )
+                              .clickable { onSetByoakModel(id) }
+                              .padding(horizontal = 12.dp, vertical = 9.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    Text(
+                        text = id,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (selected) {
+                      Icon(Icons.Filled.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(16.dp))
+                    }
+                  }
+                }
+          }
+          Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            SecondaryButton(
+                label = if (options.isEmpty()) "Fetch models" else "Refresh models",
+                icon = Icons.Outlined.Refresh,
+                enabled = true,
+                onClick = onFetchByoakModels,
+                modifier = Modifier.weight(1f),
+            )
+          }
+          ManualModelEntry(
+              current = current,
+              palette = palette,
+              onApply = onSetByoakModel,
+          )
+          TextButton(onClick = onOpenSettings, modifier = Modifier.padding(start = 8.dp)) {
+            Icon(Icons.Outlined.Settings, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+            Text("  Provider API keys & settings", color = palette.textDim)
+          }
+        }
+        // ── OpenCode engine catalog (default · primary) — unchanged ──
+        else -> {
+          // Agent mode switcher
+          Row(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            state.agents
+                .filter { !it.hidden && it.mode == "primary" }
+                .ifEmpty { state.agents }
+                .forEach { agent ->
+                  val active = agent.id == state.selectedAgentId
+                  Box(
+                      modifier =
+                          Modifier.clip(RoundedCornerShape(10.dp))
+                              .background(if (active) palette.accentSoft else palette.surface2)
+                              .border(
+                                  1.dp,
+                                  if (active) palette.accent else palette.border,
+                                  RoundedCornerShape(10.dp),
+                              )
+                              .clickable { onSelectAgent(agent.id) }
+                              .padding(horizontal = 14.dp, vertical = 8.dp),
+                  ) {
+                    Text(
+                        text = agent.name.ifBlank { agent.id },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (active) palette.accent else palette.textDim,
+                    )
+                  }
+                }
+          }
 
-      TextButton(onClick = onOpenSettings, modifier = Modifier.padding(start = 8.dp)) {
-        Icon(Icons.Outlined.Settings, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
-        Text("  Provider API keys & settings", color = palette.textDim)
+          // Search
+          Row(
+              modifier =
+                  Modifier.fillMaxWidth()
+                      .padding(horizontal = 16.dp, vertical = 6.dp)
+                      .background(palette.surface2, RoundedCornerShape(10.dp))
+                      .padding(horizontal = 12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(Icons.Outlined.Search, contentDescription = null, tint = palette.muted, modifier = Modifier.size(15.dp))
+            BasicTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                textStyle = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 13.sp, color = palette.text),
+                cursorBrush = SolidColor(palette.accent),
+                decorationBox = { inner ->
+                  Box(modifier = Modifier.padding(start = 8.dp, top = 8.dp, bottom = 8.dp)) {
+                    if (query.isEmpty()) {
+                      Text("Filter models", style = TextStyle(fontSize = 12.5.sp, color = palette.faint))
+                    }
+                    inner()
+                  }
+                },
+                modifier = Modifier.weight(1f),
+            )
+          }
+
+          if (!state.isServerConnected) {
+            Row(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .background(palette.amber.copy(alpha = 0.08f), RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(Icons.Outlined.Info, contentDescription = null, tint = palette.amber, modifier = Modifier.size(15.dp))
+              Text(
+                  "Start the local engine to load the live model catalog.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = palette.amber,
+                  modifier = Modifier.padding(start = 8.dp),
+              )
+            }
+          }
+
+          val models =
+              state.models
+                  .filter { model ->
+                    query.isBlank() ||
+                        model.name.contains(query, ignoreCase = true) ||
+                        model.id.contains(query, ignoreCase = true) ||
+                        model.providerID.contains(query, ignoreCase = true)
+                  }
+                  .sortedWith(
+                      compareByDescending<OpenCodeModel> { it.isFree }
+                          .thenBy { it.providerID }
+                          .thenBy { it.name },
+                  )
+
+          if (models.isEmpty()) {
+            Text(
+                text = if (state.isServerConnected) "No models match \"${query}\"" else "Models load once the engine is running",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.faint,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            )
+          } else {
+            models.forEach { model ->
+              val selected =
+                  state.selectedModelRef?.let { ref ->
+                    ref.providerID == model.providerID && ref.id == model.id
+                  } ?: false
+              ModelRowCard(model = model, selected = selected, onSelect = { onSelectModel(model) })
+            }
+          }
+
+          TextButton(onClick = onOpenSettings, modifier = Modifier.padding(start = 8.dp)) {
+            Icon(Icons.Outlined.Settings, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+            Text("  Provider API keys & settings", color = palette.textDim)
+          }
+        }
       }
     }
+  }
+}
+
+/**
+ * v4.4.0: manual model-ID entry for the BYOAK pickers — providers without a
+ * model-listing endpoint (or a user who wants a specific variant) can type
+ * the exact ID.
+ */
+@Composable
+private fun ManualModelEntry(
+    current: String,
+    palette: dev.ocodex.ui.theme.OpencodePalette,
+    onApply: (String) -> Unit,
+) {
+  var manual by rememberSaveable { mutableStateOf("") }
+  Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    OutlinedTextField(
+        value = manual,
+        onValueChange = { manual = it },
+        singleLine = true,
+        placeholder = { Text("model ID manually (e.g. claude-sonnet-4-5)", color = palette.faint) },
+        textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+        modifier = Modifier.weight(1f),
+    )
+    TextButton(
+        onClick = {
+          val v = manual.trim()
+          if (v.isNotEmpty()) {
+            onApply(v)
+            manual = ""
+          }
+        },
+        enabled = manual.isNotBlank(),
+    ) {
+      Text("Use", color = palette.accent)
+    }
+  }
+  if (current.isNotBlank()) {
+    Text(
+        text = "In use: $current",
+        style = MonoPillStyle,
+        color = palette.muted,
+        modifier = Modifier.padding(horizontal = 20.dp),
+    )
   }
 }
 
@@ -976,6 +1265,7 @@ fun SettingsSheet(
     onReconnect: () -> Unit,
     onSetTheme: (AppThemeMode) -> Unit,
     onSetAgentMode: (AgentMode) -> Unit,
+    onOpenHarnessSetup: () -> Unit,
     onSetByoakProvider: (String) -> Unit,
     onSetByoakModel: (String) -> Unit,
     onFetchByoakModels: () -> Unit,
@@ -1047,13 +1337,14 @@ fun SettingsSheet(
         Text("  Set up & download (re-run)", color = palette.textDim)
       }
 
-      // ── Agent system (v4.2.2) ──
+      // ── Agent system (v4.2.2; v4.4.0 adds the BYOAK agent harness) ──
       SettingsSection("Agent system")
       Text(
           text =
               "OpenCode is the default and PRIMARY agent — the full coding engine with " +
-                  "tools, files, git and sessions. BYOAK direct is an opt-in plain chat " +
-                  "with your own API key (OpenAI-compatible; no agent tools).",
+                  "tools, files, git and sessions. The BYOAK agent harness runs a " +
+                  "Claude-Code-style agentic tool loop on your own API keys; BYOAK direct " +
+                  "is plain chat with no tools.",
           style = MonoPillStyle,
           color = palette.faint,
       )
@@ -1067,8 +1358,24 @@ fun SettingsSheet(
       )
       Spacer(Modifier.height(6.dp))
       AgentModeCard(
-          title = "BYOAK direct chat",
-          body = "Stream straight from your own provider key. Plain conversation — no tools.",
+          title = "BYOAK agent harness",
+          body =
+              state.activeHarnessProfile?.let {
+                "${it.displayName} · ${it.providerId} · ${it.model.ifBlank { "pick a model" }} · ${it.keyCount}/12 keys"
+              }
+                  ?: "Claude-Code-style agent loop with your own API keys — up to 12 keys per agent with auto-rotation, up to 4 agents in parallel.",
+          active = state.providerConfig.agentMode == AgentMode.BYOAK_HARNESS,
+          palette = palette,
+          onClick = { onSetAgentMode(AgentMode.BYOAK_HARNESS) },
+      )
+      TextButton(onClick = onOpenHarnessSetup) {
+        Icon(Icons.Outlined.SmartToy, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+        Text("  BYOAK agent harness setup — agents, keys, models", color = palette.textDim)
+      }
+      Spacer(Modifier.height(6.dp))
+      AgentModeCard(
+          title = "BYOAK direct chat (plain, no tools)",
+          body = "Stream straight from your own provider key. Plain conversation — no agent tools.",
           active = state.providerConfig.agentMode == AgentMode.BYOAK_DIRECT,
           palette = palette,
           onClick = { onSetAgentMode(AgentMode.BYOAK_DIRECT) },
@@ -1498,6 +1805,505 @@ fun SettingsSheet(
     )
   }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BYOAK agent harness setup (v4.4.0) — the dedicated full-setup window/tab
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Full-screen BYOAK agent harness setup: manage up to 4 agent profiles, each
+ * with its own provider (Anthropic Messages API or any OpenAI-compatible
+ * endpoint), model (fetched dynamically from the provider), system prompt,
+ * tools toggle and an API-key pool of up to 12 keys with automatic rotation
+ * ("if one key hits a limit, use the next"). Keys are added with the + icon.
+ */
+@Composable
+fun HarnessSetupSheet(
+    state: ChatUiState,
+    onDismiss: () -> Unit,
+    onAddProfile: (name: String, providerId: String, customBaseUrl: String, providerType: String) -> Unit,
+    onDeleteProfile: (String) -> Unit,
+    onSelectProfile: (String) -> Unit,
+    onSetProfileName: (String, String) -> Unit,
+    onSetProfileProvider: (String, String) -> Unit,
+    onSetProfileCustomBaseUrl: (String, String) -> Unit,
+    onSetProfileModel: (String, String) -> Unit,
+    onFetchProfileModels: (String) -> Unit,
+    onAddKey: (String, String) -> Unit,
+    onRemoveKey: (String, Int) -> Unit,
+    onSetSystemPrompt: (String, String) -> Unit,
+    onSetToolsEnabled: (String, Boolean) -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  var selectedId by rememberSaveable { mutableStateOf("") }
+  var newAgentName by rememberSaveable { mutableStateOf("") }
+  var newAgentProvider by rememberSaveable { mutableStateOf("anthropic") }
+  var newAgentBaseUrl by rememberSaveable { mutableStateOf("") }
+  var newAgentDialect by rememberSaveable { mutableStateOf("openai") }
+  var newKey by rememberSaveable { mutableStateOf("") }
+
+  // Default the editor to the profile that answers in chat.
+  LaunchedEffect(state.harnessProfiles.size, state.activeHarnessProfileId) {
+    if (selectedId.isBlank() || state.harnessProfiles.none { it.id == selectedId }) {
+      selectedId = state.activeHarnessProfileId.ifBlank { state.harnessProfiles.firstOrNull()?.id.orEmpty() }
+    }
+  }
+
+  val selected = state.harnessProfiles.firstOrNull { it.id == selectedId }
+
+  StudioFullScreen(
+      title = "BYOAK agent harness",
+      subtitle = "agents · API keys · models",
+      onDismiss = onDismiss,
+  ) {
+    Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
+      SettingsSection("What this is")
+      Text(
+          text =
+              "Each agent below is an independent Claude-Code-style harness: it plans with todos, " +
+                  "runs real tools on this device (bash, read, write, edit, glob, grep), and is driven " +
+                  "by YOUR provider keys. Up to 12 keys per agent — if one key hits a rate limit the " +
+                  "run switches to the next automatically. Multiple agents can work at the same time " +
+                  "on different tasks (each has its own chat thread).",
+          style = MonoPillStyle,
+          color = palette.faint,
+      )
+      Spacer(Modifier.height(4.dp))
+      Text(
+          text = "OpenCode remains the app's default and primary agent system — the harness is opt-in.",
+          style = MonoPillStyle,
+          color = palette.muted,
+      )
+
+      // ── Agent profiles ──
+      SettingsSection("Agents (${state.harnessProfiles.size}/${ByoakHarnessProfile.MAX_PROFILES})")
+      if (state.harnessProfiles.isEmpty()) {
+        Text(
+            text = "No agents yet — create your first one below.",
+            style = MonoPillStyle,
+            color = palette.amber,
+        )
+      }
+      state.harnessProfiles.forEach { profile ->
+        val active = profile.id == state.activeHarnessProfileId
+        val busy = profile.id in state.harnessBusy
+        Column(
+            modifier =
+                Modifier.fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (selectedId == profile.id) palette.accentSoft.copy(alpha = 0.5f) else palette.surface2)
+                    .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(11.dp))
+                    .clickable { selectedId = profile.id }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Outlined.SmartToy,
+                contentDescription = null,
+                tint = if (busy) palette.green else palette.textDim,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = profile.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (active) palette.accent else palette.text,
+                modifier = Modifier.padding(start = 8.dp).weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (busy) {
+              Text("running", style = MonoPillStyle, color = palette.green)
+            }
+            IconButtonLike(onClick = { onDeleteProfile(profile.id) }, enabled = !busy) {
+              Icon(Icons.Outlined.Delete, contentDescription = "Delete agent ${profile.displayName}", tint = palette.faint, modifier = Modifier.size(14.dp))
+            }
+          }
+          Text(
+              text =
+                  buildString {
+                    append(profile.providerId)
+                    if (profile.model.isNotBlank()) append("  ·  ").append(profile.model)
+                    append("  ·  ").append(profile.keyCount).append("/").append(ByoakHarnessProfile.MAX_KEYS).append(" keys")
+                    if (!profile.toolsEnabled) append("  ·  tools off")
+                  },
+              style = MonoPillStyle,
+              color = palette.faint,
+              modifier = Modifier.padding(top = 3.dp),
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+          )
+          if (active) {
+            Text(
+                text = "answers in chat",
+                style = MonoPillStyle,
+                color = palette.accent,
+                modifier = Modifier.padding(top = 3.dp),
+            )
+          } else {
+            TextButton(onClick = { onSelectProfile(profile.id) }, enabled = !busy) {
+              Text("Use this agent in chat", color = palette.textDim)
+            }
+          }
+        }
+      }
+
+      // ── Create agent (+) ──
+      SettingsSection("New agent")
+      OutlinedTextField(
+          value = newAgentName,
+          onValueChange = { newAgentName = it },
+          singleLine = true,
+          placeholder = { Text("agent name — e.g. Coder, Researcher", color = palette.faint) },
+          textStyle = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 13.5.sp, color = palette.text),
+          modifier = Modifier.fillMaxWidth(),
+      )
+      Text(text = "Provider", style = MonoPillStyle, color = palette.muted, modifier = Modifier.padding(top = 8.dp))
+      Spacer(Modifier.height(5.dp))
+      val providers = RuntimeEnvironment.HARNESS_PROVIDER_BASE_URLS.keys.toList() + listOf("custom")
+      providers.chunked(5).forEach { row ->
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 2.dp)) {
+          row.forEach { provider ->
+            val active = newAgentProvider == provider
+            Box(
+                modifier =
+                    Modifier.weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) palette.accentSoft else palette.surface2)
+                        .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                        .clickable { newAgentProvider = provider }
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+              Text(text = provider, style = MonoPillStyle, color = if (active) palette.accent else palette.textDim)
+            }
+          }
+          if (row.size < 5) repeat(5 - row.size) { Spacer(Modifier.weight(1f)) }
+        }
+      }
+      if (newAgentProvider == "custom") {
+        OutlinedTextField(
+            value = newAgentBaseUrl,
+            onValueChange = { newAgentBaseUrl = it },
+            singleLine = true,
+            placeholder = { Text("base URL — e.g. http://192.168.1.10:11434/v1", color = palette.faint) },
+            textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        )
+        Text(text = "API dialect", style = MonoPillStyle, color = palette.muted, modifier = Modifier.padding(top = 6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+          listOf("anthropic" to "Anthropic Messages", "openai" to "OpenAI-compatible").forEach { (id, label) ->
+            val active = newAgentDialect == id
+            Box(
+                modifier =
+                    Modifier.weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) palette.accentSoft else palette.surface2)
+                        .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                        .clickable { newAgentDialect = id }
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+              Text(text = label, style = MonoPillStyle, color = if (active) palette.accent else palette.textDim)
+            }
+          }
+        }
+      }
+      Row(
+          modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        PrimaryButton(
+            label = "Add agent",
+            enabled = newAgentName.isNotBlank() && (newAgentProvider != "custom" || newAgentBaseUrl.isNotBlank()),
+            onClick = {
+              onAddProfile(newAgentName, newAgentProvider, newAgentBaseUrl, newAgentDialect)
+              newAgentName = ""
+              newAgentBaseUrl = ""
+              selectedId = ""
+            },
+            modifier = Modifier.weight(1f),
+        )
+      }
+
+      // ── Editor for the selected profile ──
+      if (selected != null) {
+        val pid = selected.id
+        SettingsSection("Configure · ${selected.displayName}")
+
+        Text(text = "Name", style = MonoPillStyle, color = palette.muted)
+        var nameField by rememberSaveable(pid) { mutableStateOf(selected.name) }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedTextField(
+              value = nameField,
+              onValueChange = { nameField = it },
+              singleLine = true,
+              textStyle = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 13.5.sp, color = palette.text),
+              modifier = Modifier.weight(1f),
+          )
+          TextButton(onClick = { onSetProfileName(pid, nameField) }, enabled = nameField.trim() != selected.name) {
+            Text("Save", color = palette.accent)
+          }
+        }
+
+        Text(text = "Provider", style = MonoPillStyle, color = palette.muted, modifier = Modifier.padding(top = 10.dp))
+        Spacer(Modifier.height(5.dp))
+        providers.chunked(5).forEach { row ->
+          Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 2.dp)) {
+            row.forEach { provider ->
+              val active = selected.providerId == provider
+              Box(
+                  modifier =
+                      Modifier.weight(1f)
+                          .clip(RoundedCornerShape(8.dp))
+                          .background(if (active) palette.accentSoft else palette.surface2)
+                          .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                          .clickable { onSetProfileProvider(pid, provider) }
+                          .padding(horizontal = 8.dp, vertical = 7.dp),
+                  contentAlignment = Alignment.Center,
+              ) {
+                Text(text = provider, style = MonoPillStyle, color = if (active) palette.accent else palette.textDim)
+              }
+            }
+            if (row.size < 5) repeat(5 - row.size) { Spacer(Modifier.weight(1f)) }
+          }
+        }
+        if (selected.providerId == "custom") {
+          var baseUrlField by rememberSaveable(pid) { mutableStateOf(selected.customBaseUrl) }
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = baseUrlField,
+                onValueChange = { baseUrlField = it },
+                singleLine = true,
+                placeholder = { Text("base URL", color = palette.faint) },
+                textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { onSetProfileCustomBaseUrl(pid, baseUrlField) }, enabled = baseUrlField.trim() != selected.customBaseUrl) {
+              Text("Save", color = palette.accent)
+            }
+          }
+        }
+
+        // Model (fetched dynamically)
+        Text(text = "Model", style = MonoPillStyle, color = palette.muted, modifier = Modifier.padding(top = 10.dp))
+        val options = state.harnessModelOptions[pid].orEmpty()
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(top = 4.dp),
+        ) {
+          Text(
+              text = selected.model.ifBlank { "(none yet)" },
+              style = MonoPillStyle,
+              color = palette.textDim,
+              modifier = Modifier.weight(1f),
+          )
+          SecondaryButton(
+              label = if (options.isEmpty()) "Fetch models" else "Refresh",
+              icon = Icons.Outlined.Refresh,
+              enabled = true,
+              onClick = { onFetchProfileModels(pid) },
+          )
+        }
+        if (options.isNotEmpty()) {
+          Column(
+              modifier =
+                  Modifier.fillMaxWidth()
+                      .padding(top = 6.dp)
+                      .heightIn(max = 170.dp)
+                      .clip(RoundedCornerShape(10.dp))
+                      .background(palette.surface2)
+                      .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                      .verticalScroll(rememberScrollState()),
+          ) {
+            options.forEach { id ->
+              val active = selected.model == id
+              Row(
+                  modifier =
+                      Modifier.fillMaxWidth()
+                          .clickable { onSetProfileModel(pid, id) }
+                          .padding(horizontal = 12.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                    text = id,
+                    style = MonoPillStyle,
+                    color = if (active) palette.accent else palette.textDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (active) Icon(Icons.Filled.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(14.dp))
+              }
+            }
+          }
+        } else {
+          var manualModel by rememberSaveable(pid) { mutableStateOf("") }
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = manualModel,
+                onValueChange = { manualModel = it },
+                singleLine = true,
+                placeholder = { Text("model ID manually (e.g. claude-sonnet-4-5)", color = palette.faint) },
+                textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                onClick = {
+                  onSetProfileModel(pid, manualModel)
+                  manualModel = ""
+                },
+                enabled = manualModel.isNotBlank(),
+            ) {
+              Text("Use", color = palette.accent)
+            }
+          }
+        }
+
+        // API key pool (+ icon to add)
+        Text(
+            text = "API keys (${selected.keyCount}/${ByoakHarnessProfile.MAX_KEYS}) — auto-rotation on rate limits",
+            style = MonoPillStyle,
+            color = palette.muted,
+            modifier = Modifier.padding(top = 12.dp),
+        )
+        selected.keys.forEachIndexed { index, key ->
+          Row(
+              modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(Icons.Filled.Key, contentDescription = null, tint = palette.muted, modifier = Modifier.size(13.dp))
+            Text(
+                text = "Key ${index + 1} — ${maskKey(key)}",
+                style = MonoPillStyle,
+                color = palette.textDim,
+                modifier = Modifier.padding(start = 8.dp).weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            IconButtonLike(onClick = { onRemoveKey(pid, index) }) {
+              Icon(Icons.Outlined.Delete, contentDescription = "Remove key ${index + 1}", tint = palette.faint, modifier = Modifier.size(14.dp))
+            }
+          }
+        }
+        if (selected.keyCount >= ByoakHarnessProfile.MAX_KEYS) {
+          Text(
+              text = "Key pool is full (12 keys) — remove one to add another.",
+              style = MonoPillStyle,
+              color = palette.amber,
+              modifier = Modifier.padding(top = 4.dp),
+          )
+        } else {
+          Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier.padding(top = 6.dp),
+          ) {
+            var showNewKey by rememberSaveable { mutableStateOf(false) }
+            OutlinedTextField(
+                value = newKey,
+                onValueChange = { newKey = it },
+                singleLine = true,
+                placeholder = { Text("paste API key #${selected.keyCount + 1}", color = palette.faint) },
+                textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 13.sp, color = palette.text),
+                visualTransformation = if (showNewKey) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                  IconButtonLike(onClick = { showNewKey = !showNewKey }) {
+                    Icon(
+                        Icons.Outlined.Visibility,
+                        contentDescription = if (showNewKey) "Hide key" else "Show key",
+                        tint = palette.muted,
+                        modifier = Modifier.size(17.dp),
+                    )
+                  }
+                },
+                modifier = Modifier.weight(1f),
+            )
+            // The + icon the user asked for: adds the next key to the pool.
+            Box(
+                modifier =
+                    Modifier.size(44.dp)
+                        .clip(CircleShape)
+                        .background(if (newKey.isNotBlank()) palette.accentSoft else palette.surface2)
+                        .border(1.dp, if (newKey.isNotBlank()) palette.accent else palette.border, CircleShape)
+                        .clickable(enabled = newKey.isNotBlank()) {
+                          onAddKey(pid, newKey)
+                          newKey = ""
+                        },
+                contentAlignment = Alignment.Center,
+            ) {
+              Icon(Icons.Outlined.Add, contentDescription = "Add API key", tint = if (newKey.isNotBlank()) palette.accent else palette.faint, modifier = Modifier.size(20.dp))
+            }
+          }
+        }
+        if (selected.keyCount > 1) {
+          Text(
+              text = "Rotation order: key 1 → 2 → … (first key is the primary).",
+              style = MonoPillStyle,
+              color = palette.faint,
+              modifier = Modifier.padding(top = 4.dp),
+          )
+        }
+
+        // System prompt (optional)
+        Text(text = "System prompt (optional — overrides the default)", style = MonoPillStyle, color = palette.muted, modifier = Modifier.padding(top = 12.dp))
+        var promptField by rememberSaveable(pid) { mutableStateOf(selected.systemPrompt) }
+        OutlinedTextField(
+            value = promptField,
+            onValueChange = { promptField = it },
+            minLines = 2,
+            maxLines = 5,
+            placeholder = { Text("keep empty to use the built-in coding-agent prompt", color = palette.faint) },
+            textStyle = TextStyle(fontFamily = PlusJakartaFamily, fontSize = 13.sp, color = palette.text),
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        )
+        TextButton(onClick = { onSetSystemPrompt(pid, promptField) }, enabled = promptField.trim() != selected.systemPrompt) {
+          Icon(Icons.Filled.Check, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
+          Text("  Save prompt", color = palette.textDim)
+        }
+
+        // Tools toggle
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Agent tools",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.text,
+            )
+            Text(
+                text = "bash · read · write · edit · glob · grep · todos — turn off for plain chat",
+                style = MonoPillStyle,
+                color = palette.faint,
+            )
+          }
+          Switch(checked = selected.toolsEnabled, onCheckedChange = { onSetToolsEnabled(pid, it) })
+        }
+      }
+
+      Spacer(Modifier.height(10.dp))
+      Text(
+          text = "Keys stay on this device. Runs stream through the local Go bridge — the OpenCode engine itself is NOT needed for the harness.",
+          style = MonoPillStyle,
+          color = palette.faint,
+      )
+      Spacer(Modifier.height(16.dp))
+    }
+  }
+}
+
+/** Masks an API key for the settings list: visible head + tail only. */
+private fun maskKey(key: String): String =
+    if (key.length > 14) {
+      key.take(7) + "…" + key.takeLast(4)
+    } else {
+      "•".repeat(key.length.coerceAtMost(12))
+    }
 
 @Composable
 private fun EngineStatusCard(

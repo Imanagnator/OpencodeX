@@ -66,13 +66,16 @@ enum class AppThemeMode(val wireValue: String) {
  *
  * - [OPENCODE] is the app's PRIMARY and DEFAULT system: the full local coding
  *   agent (tools, files, git, sessions, slash commands).
- * - [BYOAK_DIRECT] is an opt-in plain-chat mode: the app streams straight from
- *   an OpenAI-compatible endpoint with the user's own API key — no engine
- *   round-trip, no agent tools. Switchable only in Settings; the local engine
- *   keeps booting as the app's backbone (Files/Git panels, engine mode chat).
+ * - [BYOAK_HARNESS] (v4.4.0) is the BYOAK agent harness: a Claude-Code-style
+ *   agentic tool loop that runs on-device behind the Go bridge, driven by the
+ *   user's own API keys (up to 12 per agent profile with automatic key
+ *   rotation on rate limits, and multiple profiles that can run in parallel).
+ * - [BYOAK_DIRECT] is the opt-in plain-chat mode kept from v4.2.2: the app
+ *   streams straight from an OpenAI-compatible endpoint with no tools.
  */
 enum class AgentMode(val wireValue: String) {
   OPENCODE("opencode"),
+  BYOAK_HARNESS("byoak_harness"),
   BYOAK_DIRECT("byoak");
 
   companion object {
@@ -125,6 +128,44 @@ data class ByoakDirectConfig(
 )
 
 /**
+ * v4.4.0: one BYOAK agent-harness profile — an independent agent with its own
+ * provider, model, API-key pool (max [ByoakHarnessProfile.MAX_KEYS]) and
+ * optional system prompt. Multiple profiles can run at the same time on
+ * different threads ("2 agents doing different tasks with different APIs").
+ *
+ * [providerId] is a well-known harness provider id (see
+ * [RuntimeEnvironment.HARNESS_PROVIDER_BASE_URLS]) or "custom"; for custom
+ * profiles [customBaseUrl] carries the OpenAI-compatible/Anthropic endpoint.
+ * [providerType] selects the wire dialect: "anthropic" (Messages API) or
+ * "openai" (chat/completions, the OpenAI-compatible surface).
+ */
+data class ByoakHarnessProfile(
+    val id: String,
+    val name: String,
+    val providerId: String,
+    val customBaseUrl: String = "",
+    val providerType: String,
+    val baseUrl: String,
+    val model: String,
+    val keys: List<String> = emptyList(),
+    val systemPrompt: String = "",
+    val toolsEnabled: Boolean = true,
+) {
+  val displayName: String
+    get() = name.ifBlank { "Agent" }
+
+  val keyCount: Int
+    get() = keys.size
+
+  companion object {
+    const val MAX_KEYS = 12
+    const val MAX_PROFILES = 4
+    const val TYPE_ANTHROPIC = "anthropic"
+    const val TYPE_OPENAI = "openai"
+  }
+}
+
+/**
  * A user-defined AI provider written into `~/.config/opencode/opencode.json`
  * under the `provider` map (Bring-Your-Own-API-Key). Rendered in Settings and
  * removable from there too.
@@ -143,6 +184,12 @@ data class EngineSnapshot(
     val logs: List<EngineLogEntry> = emptyList(),
     val activeWorkspacePath: String = "",
     val remoteServerUrl: String = "",
+    /**
+     * v4.4.0: true while only the Go bridge runs (BYOAK agent-harness runtime)
+     * without the native OpenCode engine behind it. The chat works in harness
+     * mode; OpenCode-specific machinery (sessions, SSE catalog) is offline.
+     */
+    val bridgeOnly: Boolean = false,
 )
 
 data class ShellCommandResult(

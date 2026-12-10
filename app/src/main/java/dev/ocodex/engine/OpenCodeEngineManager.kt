@@ -47,11 +47,21 @@ object OpenCodeEngineManager {
   private var bridgeProcess: Process? = null
   @Volatile private var intentionalStop = false
   @Volatile private var currentAuthToken: String = ""
+  /**
+   * v4.4.0: true while the registered bridge process was started WITHOUT
+   * OpenCode (BYOAK agent-harness mode). The full-engine boot uses this to
+   * replace the bridge-only process with the complete stack, and the app skips
+   * the OpenCode SSE handshake while it is set.
+   */
+  @Volatile private var bridgeOnlyMode = false
 
   private val _snapshot = MutableStateFlow(EngineSnapshot())
   val snapshot: StateFlow<EngineSnapshot> = _snapshot.asStateFlow()
 
   fun currentBridgeToken(): String = currentAuthToken
+
+  /** True while the bridge runs in BYOAK-harness-only mode (no OpenCode). */
+  fun isBridgeOnly(): Boolean = bridgeOnlyMode && synchronized(processLock) { bridgeProcess?.isAlive == true }
 
   fun refreshDiagnostics(context: Context) {
     val diag = RuntimeEnvironment.inspect(context)
@@ -90,7 +100,12 @@ object OpenCodeEngineManager {
     synchronized(bootLock) {
       synchronized(processLock) {
         if (bridgeProcess?.isAlive == true && _snapshot.value.state is EngineState.Running) {
-          return true
+          // v4.4.0: a bridge-only process (harness runtime) is not a complete
+          // engine — replace it instead of early-returning.
+          if (!bridgeOnlyMode) return true
+          intentionalStop = true
+          bridgeProcess?.destroy()
+          bridgeProcess = null
         }
         intentionalStop = false
       }
@@ -278,7 +293,8 @@ object OpenCodeEngineManager {
                     proxyPort = ocPort,
                     startedAtMs = System.currentTimeMillis(),
                     authToken = token,
-                )
+                ),
+            bridgeOnly = false,
         )
       }
       true
@@ -317,11 +333,152 @@ object OpenCodeEngineManager {
     // stack identical "Local Go bridge & OpenCode stopped." lines in the log.
     if (hadEngine) {
       appendLog(LogLevel.INFO, "Local Go bridge & OpenCode stopped.")
-      _snapshot.update { it.copy(state = EngineState.Stopped) }
+      _snapshot.update { it.copy(state = EngineState.Stopped, bridgeOnly = false) }
     }
+    bridgeOnlyMode = false
   }
 
   fun isEngineAlive(): Boolean = synchronized(processLock) { bridgeProcess?.isAlive == true }
+
+  /**
+   * v4.4.0: BYOAK agent-harness runtime — starts ONLY the Go bridge
+   * (`libbridge.so serve --autostart=false`, no native OpenCode boot) so the
+   * harness endpoints (/api/bridge/harness/*) answer within a couple of
+   * seconds without waiting for the 50s OpenCode engine boot. The harness
+   * tool loop, Files and Git panels all work through the bridge; the OpenCode
+   * session machinery is simply not up. Shares the single-flight boot lock
+   * and process registry with [startEngineBlocking], so the two boot paths
+   * can never spawn competing bridges (the v4.2.2 lesson).
+   */
+  fun startBridgeOnlyBlocking(context: Context): Boolean {
+    val app = context.applicationContext
+    synchronized(bootLock) {
+      synchronized(processLock) {
+        if (bridgeProcess?.isAlive == true) {
+          // Either a bridge-only runtime (done) or the full engine (its bridge
+          // already serves the harness endpoints) — reuse it.
+          return true
+        }
+        intentionalStop = false
+      }
+
+      val diag = RuntimeEnvironment.inspect(app)
+      if (!diag.isBridgePresent) {
+        val msg = "Go bridge binary (libbridge.so) is not bundled in this build."
+        appendLog(LogLevel.WARN, msg)
+        _snapshot.update { it.copy(state = EngineState.Error("Go bridge not bundled in this build", msg)) }
+        return false
+      }
+
+      val cfg = RuntimeConfigStore(app).load()
+      val activeWs = cfg.activeWorkspacePath.takeIf { File(it).isDirectory } ?: diag.workspaceDir
+      _snapshot.update {
+        it.copy(
+            diagnostics = diag,
+            activeWorkspacePath = activeWs,
+            remoteServerUrl = cfg.remoteServerUrl,
+            state = EngineState.Starting("Starting Go bridge (agent harness runtime)…"),
+        )
+      }
+
+      return try {
+        val env = RuntimeEnvironment.prepareEnvironment(app, proxyPort = 0, config = cfg)
+        val prefixDir = RuntimeEnvironment.prefixDir(app)
+        val homeDir = RuntimeEnvironment.homeDir(app)
+        val workDir = File(activeWs).apply { mkdirs() }
+        val token = generateRandomTokenHex(24)
+        currentAuthToken = token
+        bridgeOnlyMode = true
+
+        val bridgeBin = RuntimeEnvironment.bridgeBinary(app)
+        val command =
+            listOf(
+                bridgeBin.absolutePath,
+                "serve",
+                "--port=${BuildConfig.BRIDGE_PORT}",
+                "--token=$token",
+                "--prefix=${prefixDir.absolutePath}",
+                "--home=${homeDir.absolutePath}",
+                "--workspace=${workDir.absolutePath}",
+                "--autostart=false",
+            )
+
+        appendLog(LogLevel.INFO, "Launching Go bridge (agent harness runtime) on 127.0.0.1:${BuildConfig.BRIDGE_PORT}")
+        val pb = ProcessBuilder(command).directory(workDir).redirectErrorStream(true)
+        pb.environment().clear()
+        pb.environment().putAll(env)
+        pb.environment()["BRIDGE_AUTH_TOKEN"] = token
+
+        val proc = pb.start()
+        synchronized(processLock) { bridgeProcess = proc }
+
+        Thread(
+                {
+                  try {
+                    BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { reader ->
+                      var line: String?
+                      while (reader.readLine().also { line = it } != null) {
+                        val text = line ?: continue
+                        Log.i(TAG, text)
+                        val lvl =
+                            when {
+                              text.contains("ERROR", ignoreCase = true) -> LogLevel.ERROR
+                              text.contains("WARN", ignoreCase = true) -> LogLevel.WARN
+                              else -> LogLevel.STDOUT
+                            }
+                        appendLog(lvl, text)
+                      }
+                    }
+                  } catch (_: Exception) {
+                  } finally {
+                    val exit = runCatching { proc.waitFor() }.getOrDefault(-1)
+                    val stillCurrent = synchronized(processLock) { bridgeProcess === proc }
+                    if (!intentionalStop && stillCurrent) {
+                      appendLog(LogLevel.WARN, "Go bridge exited unexpectedly (code=$exit)")
+                      _snapshot.update { it.copy(state = EngineState.Error("Local bridge stopped unexpectedly (exit $exit)", "Tap Restart in Settings.")) }
+                    }
+                  }
+                },
+                "opencodex-bridge-stdout-harness",
+            )
+            .apply {
+              isDaemon = true
+              start()
+            }
+
+        if (!waitForBridgeHealth(BuildConfig.BRIDGE_PORT, proc, BRIDGE_BOOT_TIMEOUT_MS)) {
+          stopEngine()
+          appendLog(LogLevel.ERROR, "Go bridge (harness runtime) failed to answer health check.")
+          _snapshot.update { it.copy(state = EngineState.Error("Go bridge failed to start", "The agent harness runtime could not be started.")) }
+          return false
+        }
+
+        val bridgeUrl = "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}"
+        appendLog(LogLevel.INFO, "Go bridge (agent harness runtime) ready on $bridgeUrl — OpenCode engine not booted (not needed for the harness)")
+        _snapshot.update {
+          it.copy(
+              state =
+                  EngineState.Running(
+                      url = bridgeUrl,
+                      port = BuildConfig.BRIDGE_PORT,
+                      proxyPort = 0,
+                      startedAtMs = System.currentTimeMillis(),
+                      authToken = token,
+                  ),
+              bridgeOnly = true,
+          )
+        }
+        true
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to start bridge-only runtime", e)
+        stopEngine()
+        val msg = e.message ?: e.javaClass.simpleName
+        appendLog(LogLevel.ERROR, "Harness runtime start error: $msg")
+        _snapshot.update { it.copy(state = EngineState.Error("Failed to start agent harness runtime", msg)) }
+        false
+      }
+    }
+  }
 
   /**
    * Executes a real shell command inside the relocated Termux `$PREFIX/bin/bash`

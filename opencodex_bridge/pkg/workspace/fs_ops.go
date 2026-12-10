@@ -36,6 +36,12 @@ var skippedDirNames = map[string]bool{
 	".mypy_cache":  true,
 }
 
+// SkippedDir reports whether a directory name is excluded from workspace
+// walks (shared by the search endpoint and the agent-harness glob/grep tools).
+func SkippedDir(name string) bool {
+	return skippedDirNames[name]
+}
+
 // ReadRequest / WriteRequest payloads.
 type WriteRequest struct {
 	Path    string `json:"path"`
@@ -80,6 +86,39 @@ type ReadResult struct {
 	SizeBytes int64  `json:"sizeBytes"`
 	Truncated bool   `json:"truncated"`
 	Editable  bool   `json:"editable"`
+}
+
+// JailResolve is the exported form of jailResolve: it maps a user-supplied
+// path onto the app-private jail (HomeDir) and refuses symlink escapes.
+// The agent-harness native tools use the identical jail as the Files panel.
+func (s *Service) JailResolve(requested string) (string, error) {
+	return s.jailResolve(requested)
+}
+
+// ShellEnv is the exported form of shellEnv: the relocated-Termux environment
+// used for every shell execution inside the jail.
+func (s *Service) ShellEnv(dir string) []string {
+	return s.shellEnv(dir)
+}
+
+// ShellPath returns the shell binary used for exec inside the jail
+// ($PREFIX/bin/bash, then sh, then the system shells).
+func (s *Service) ShellPath() string {
+	shell := filepath.Join(s.PrefixDir, "bin", "bash")
+	if _, err := os.Stat(shell); err == nil {
+		return shell
+	}
+	shell = filepath.Join(s.PrefixDir, "bin", "sh")
+	if _, err := os.Stat(shell); err == nil {
+		return shell
+	}
+	// Android always ships /system/bin/sh; dev hosts (go test) have /bin/sh.
+	for _, candidate := range []string{"/system/bin/sh", "/bin/sh"} {
+		if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+			return candidate
+		}
+	}
+	return "/system/bin/sh"
 }
 
 // jailResolve maps a user-supplied path onto the app-private jail (HomeDir).

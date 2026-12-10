@@ -31,7 +31,7 @@ BUILT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cat > "$ASSETS_DIR/bridge-manifest.json" <<EOF
 {
   "bundled": true,
-  "bridgeVersion": "3.0.0",
+  "bridgeVersion": "4.4.0",
   "targetPackage": "dev.ocodex",
   "abi": "arm64-v8a",
   "binary": "libbridge.so",

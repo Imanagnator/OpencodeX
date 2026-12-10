@@ -88,6 +88,79 @@ class RuntimeConfigStore(context: Context) {
         .apply()
   }
 
+  // ── v4.4.0: BYOAK agent-harness profiles ──
+
+  /** Reads the saved agent profiles (JSON list); empty/invalid store = empty list. */
+  fun readHarnessProfiles(): List<ByoakHarnessProfile> = runCatching {
+    val raw = prefs.getString(KEY_HARNESS_PROFILES, null).orEmpty()
+    if (raw.isBlank()) return@runCatching emptyList()
+    val arr = org.json.JSONArray(raw)
+    val out = mutableListOf<ByoakHarnessProfile>()
+    for (i in 0 until arr.length()) {
+      val o = arr.optJSONObject(i) ?: continue
+      val keysJson = o.optJSONArray("keys")
+      val keys = mutableListOf<String>()
+      keysJson?.let { k ->
+        for (j in 0 until k.length()) {
+          val key = k.optString(j).trim()
+          if (key.isNotEmpty()) keys.add(key)
+        }
+      }
+      val providerType =
+          if (o.optString("providerType") == ByoakHarnessProfile.TYPE_ANTHROPIC) {
+            ByoakHarnessProfile.TYPE_ANTHROPIC
+          } else {
+            ByoakHarnessProfile.TYPE_OPENAI
+          }
+      out.add(
+          ByoakHarnessProfile(
+              id = o.optString("id"),
+              name = o.optString("name"),
+              providerId = o.optString("providerId"),
+              customBaseUrl = o.optString("customBaseUrl"),
+              providerType = providerType,
+              baseUrl = o.optString("baseUrl"),
+              model = o.optString("model"),
+              keys = keys,
+              systemPrompt = o.optString("systemPrompt"),
+              toolsEnabled = o.optBoolean("toolsEnabled", true),
+          )
+      )
+    }
+    out
+  }.getOrDefault(emptyList())
+
+  /** Persists the agent profiles; returns false when serialization failed. */
+  fun writeHarnessProfiles(profiles: List<ByoakHarnessProfile>): Boolean = runCatching {
+    val arr = org.json.JSONArray()
+    profiles.forEach { p ->
+      val keys = org.json.JSONArray()
+      p.keys.forEach { keys.put(it) }
+      arr.put(
+          org.json.JSONObject()
+              .put("id", p.id)
+              .put("name", p.name)
+              .put("providerId", p.providerId)
+              .put("customBaseUrl", p.customBaseUrl)
+              .put("providerType", p.providerType)
+              .put("baseUrl", p.baseUrl)
+              .put("model", p.model)
+              .put("keys", keys)
+              .put("systemPrompt", p.systemPrompt)
+              .put("toolsEnabled", p.toolsEnabled)
+      )
+    }
+    prefs.edit().putString(KEY_HARNESS_PROFILES, arr.toString()).apply()
+    true
+  }.getOrDefault(false)
+
+  /** The profile that answers in chat when the agent system is the harness. */
+  fun readActiveHarnessProfileId(): String = prefs.getString(KEY_HARNESS_ACTIVE, "").orEmpty()
+
+  fun setActiveHarnessProfileId(id: String) {
+    prefs.edit().putString(KEY_HARNESS_ACTIVE, id.trim()).apply()
+  }
+
   fun resetAll() {
     prefs.edit().clear().apply()
   }
@@ -113,5 +186,7 @@ class RuntimeConfigStore(context: Context) {
     private const val KEY_AGENT_MODE = "agent_mode"
     private const val KEY_BYOAK_PROVIDER = "byoak_provider_id"
     private const val KEY_BYOAK_MODEL = "byoak_model_id"
+    private const val KEY_HARNESS_PROFILES = "byoak_harness_profiles"
+    private const val KEY_HARNESS_ACTIVE = "byoak_harness_active_profile"
   }
 }

@@ -13,8 +13,10 @@ import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AiProviderEntry
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.ByoakDirectConfig
+import dev.ocodex.engine.ByoakHarnessProfile
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
+import dev.ocodex.engine.LogLevel
 import dev.ocodex.engine.OpenCodeEngineManager
 import dev.ocodex.engine.OpenCodeForegroundService
 import dev.ocodex.engine.ProviderConfig
@@ -27,6 +29,8 @@ import dev.ocodex.opencode.ByoakDirectClient
 import dev.ocodex.opencode.FsEntry
 import dev.ocodex.opencode.FsSearchHit
 import dev.ocodex.opencode.GitCommitEntry
+import dev.ocodex.opencode.HarnessClient
+import dev.ocodex.opencode.HarnessEvent
 import dev.ocodex.opencode.OpenCodeAgent
 import dev.ocodex.opencode.OpenCodeApiClient
 import dev.ocodex.opencode.OpenCodeAssistantPart
@@ -48,6 +52,7 @@ import dev.ocodex.opencode.PermissionDecision
 import dev.ocodex.opencode.ToolRunStatus
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -71,6 +76,9 @@ enum class ActiveOverlay {
   MODEL_PICKER,
   SETTINGS,
   FIRST_RUN_SETUP,
+  // v4.4.0: dedicated BYOAK agent-harness full setup page (own window/tab
+  // inside Settings), where the user configures agents, keys and models.
+  HARNESS_SETUP,
 }
 
 enum class ActivePanel {
@@ -171,6 +179,13 @@ data class ChatUiState(
     val byoakMessages: List<OpenCodeMessage> = emptyList(),
     val byoakConfig: ByoakDirectConfig? = null,
     val byoakModelOptions: List<String> = emptyList(),
+    // v4.4.0 BYOAK agent harness: independent agent profiles, each with its own
+    // thread and API-key pool; several profiles can stream at the same time.
+    val harnessProfiles: List<ByoakHarnessProfile> = emptyList(),
+    val activeHarnessProfileId: String = "",
+    val harnessThreads: Map<String, List<OpenCodeMessage>> = emptyMap(),
+    val harnessBusy: Set<String> = emptySet(),
+    val harnessModelOptions: Map<String, List<String>> = emptyMap(),
     val toastMessage: String? = null,
     val toastIsError: Boolean = false,
     val activePanel: ActivePanel = ActivePanel.NONE,
@@ -183,11 +198,32 @@ data class ChatUiState(
 
   /**
    * v4.2.2: the messages the chat thread renders. OpenCode mode (default) shows
-   * the engine session; BYOAK direct mode shows the direct-provider thread.
+   * the engine session; BYOAK harness mode shows the active agent profile's
+   * thread; BYOAK direct mode shows the direct-provider thread.
    */
   val threadMessages: List<OpenCodeMessage>
     get() =
-        if (providerConfig.agentMode == AgentMode.BYOAK_DIRECT) byoakMessages else messages
+        when (providerConfig.agentMode) {
+          AgentMode.BYOAK_HARNESS -> harnessThreads[activeHarnessProfileId] ?: emptyList()
+          AgentMode.BYOAK_DIRECT -> byoakMessages
+          else -> messages
+        }
+
+  /** v4.4.0: the agent profile currently answering in the chat (harness mode). */
+  val activeHarnessProfile: ByoakHarnessProfile?
+    get() = harnessProfiles.firstOrNull { it.id == activeHarnessProfileId }
+
+  /**
+   * v4.4.0: whether the thread the user is LOOKING AT is streaming. Unlike the
+   * single global engine send lock, harness runs are per-profile, so Agent 1
+   * can keep working while the user chats with Agent 2.
+   */
+  val isThreadBusy: Boolean
+    get() =
+        when (providerConfig.agentMode) {
+          AgentMode.BYOAK_HARNESS -> activeHarnessProfileId in harnessBusy
+          else -> isSending
+        }
 
   val filteredSessions: List<OpenCodeSession>
     get() {
@@ -239,7 +275,11 @@ data class ChatUiState(
         }
 
   val showFirstRunSetupBanner: Boolean
-    get() = !providerConfig.setupCompleted || (!isServerConnected && engine.state !is EngineState.Starting)
+    get() =
+        // v4.4.0: the BYOAK agent harness runs on the bridge alone and needs no
+        // first-time engine setup, so the setup banner is suppressed there.
+        providerConfig.agentMode != AgentMode.BYOAK_HARNESS &&
+            (!providerConfig.setupCompleted || (!isServerConnected && engine.state !is EngineState.Starting))
 }
 
 class OpencodeXViewModel(application: Application) : AndroidViewModel(application) {
@@ -290,6 +330,10 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   // v4.2.2 BYOAK direct chat: the in-flight client (cancel handle) — one at a time.
   private var byoakClient: ByoakDirectClient? = null
 
+  // v4.4.0 BYOAK agent harness: one cancel handle per running profile — two
+  // agents can stream at the same time and Stop only affects the visible one.
+  private val harnessClients = ConcurrentHashMap<String, HarnessClient>()
+
   init {
     val saved = configStore.load()
     OpenCodeEngineManager.refreshDiagnostics(appContext)
@@ -318,11 +362,30 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     refreshWorkspaceFolders()
     resolveByoakConfig()
 
+    // v4.4.0: load the agent-harness profiles (id, keys, model per agent) and
+    // the profile that answers in chat. A stored id that no longer exists
+    // (deleted on another run) falls back to the first profile.
+    val savedProfiles = configStore.readHarnessProfiles()
+    val savedActiveId = configStore.readActiveHarnessProfileId()
+    val activeProfileId =
+        if (savedProfiles.any { it.id == savedActiveId }) savedActiveId
+        else savedProfiles.firstOrNull()?.id.orEmpty()
+    _uiState.update { it.copy(harnessProfiles = savedProfiles, activeHarnessProfileId = activeProfileId) }
+
     viewModelScope.launch {
       OpenCodeEngineManager.snapshot.collectLatest { snap ->
         _uiState.update { it.copy(engine = snap) }
         val remoteConfigured = _uiState.value.providerConfig.remoteServerUrl.isNotBlank()
         if (snap.state is EngineState.Running) {
+          if (snap.bridgeOnly) {
+            // v4.4.0: harness-only runtime — the bridge is live but no OpenCode
+            // server sits behind it, so there is nothing to SSE-connect to and
+            // no model catalog to load. Files/Git panels still work (bridge).
+            lastAutoConnectKey = null
+            disconnectSse()
+            _uiState.update { it.copy(isServerConnected = false, isSseLive = false) }
+            return@collectLatest
+          }
           // React only to real engine transitions (url/port changes). The snapshot
           // is re-emitted for EVERY streamed log line too — connecting on each of
           // those emissions caused the v4.0.x 401 request storm on the device.
@@ -508,6 +571,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   fun exitApplication() {
     if (_exitRequested.value) return
     viewModelScope.launch {
+      runCatching { stopAllHarnessRuns() }
       runCatching { stopActiveReply() }
       disconnectSse()
       runCatching { OpenCodeEngineManager.stopEngine() }
@@ -515,6 +579,13 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       runCatching { OpenCodeForegroundService.cancelNotification(appContext) }
       _exitRequested.value = true
     }
+  }
+
+  /** v4.4.0: cancels every running harness profile (used by the full exit). */
+  private fun stopAllHarnessRuns() {
+    harnessClients.values.forEach { runCatching { it.cancel() } }
+    harnessClients.clear()
+    _uiState.update { it.copy(harnessBusy = emptySet()) }
   }
 
   fun clearEngineLogs() {
@@ -583,6 +654,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           byoakMessages = emptyList(),
           byoakConfig = null,
           byoakModelOptions = emptyList(),
+          harnessProfiles = emptyList(),
+          activeHarnessProfileId = "",
+          harnessThreads = emptyMap(),
+          harnessBusy = emptySet(),
+          harnessModelOptions = emptyMap(),
           activeWorkspacePath = defaultWs,
           activeSessionId = null,
           messages = emptyList(),
@@ -900,27 +976,46 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
             messages = emptyList(),
             sessionDiffs = emptyList(),
             // v4.2.2: in BYOAK direct mode "New chat" clears the direct thread.
+            // v4.4.0: in harness mode it clears the ACTIVE agent's thread.
             byoakMessages =
                 if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
                   emptyList()
                 } else {
                   it.byoakMessages
                 },
+            harnessThreads =
+                if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_HARNESS && _uiState.value.activeHarnessProfileId.isNotBlank()) {
+                  it.harnessThreads + (_uiState.value.activeHarnessProfileId to emptyList())
+                } else {
+                  it.harnessThreads
+                },
             drawerOpen = false,
         )
       }
       return
     }
-    viewModelScope.launch {
-      // v4.2.2: BYOAK direct mode has no engine session — "New chat" just
-      // clears the direct thread instead of talking to the engine.
-      if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
-        _uiState.update {
-          it.copy(byoakMessages = emptyList(), isSessionBusy = false, drawerOpen = false)
-        }
-        showToast("New chat started")
-        return@launch
+    // v4.2.2: BYOAK direct / v4.4.0 harness mode have no engine session —
+    // "New chat" just clears the active thread instead of talking to the engine.
+    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
+      _uiState.update {
+        it.copy(byoakMessages = emptyList(), isSessionBusy = false, drawerOpen = false)
       }
+      showToast("New chat started")
+      return
+    }
+    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_HARNESS) {
+      val id = _uiState.value.activeHarnessProfileId
+      _uiState.update {
+        it.copy(
+            harnessThreads = if (id.isNotBlank()) it.harnessThreads + (id to emptyList()) else it.harnessThreads,
+            isSessionBusy = false,
+            drawerOpen = false,
+        )
+      }
+      showToast("New chat started")
+      return
+    }
+    viewModelScope.launch {
       try {
         val state = _uiState.value
         val created =
@@ -991,13 +1086,25 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun sendPrompt(overrideText: String? = null) {
     val text = (overrideText ?: _uiState.value.composerText).trim()
-    if (text.isEmpty() || _uiState.value.isSending) return
+    if (text.isEmpty()) return
     // v4.2.2: BYOAK direct mode routes the composer straight to the user's own
     // OpenAI-compatible provider — the local engine is NOT required for this
     // chat path (that is the point of the opt-in second agent system).
-    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
-      sendByoakPrompt(text, clearComposer = overrideText == null)
-      return
+    // v4.4.0: harness mode routes to the agentic tool loop of the ACTIVE
+    // profile; the guard is per-profile so a second agent can send while the
+    // first is still working ("2 agents doing different tasks").
+    when (_uiState.value.providerConfig.agentMode) {
+      AgentMode.BYOAK_DIRECT -> {
+        if (_uiState.value.isSending) return
+        sendByoakPrompt(text, clearComposer = overrideText == null)
+        return
+      }
+      AgentMode.BYOAK_HARNESS -> {
+        if (_uiState.value.activeHarnessProfileId in _uiState.value.harnessBusy) return
+        sendHarnessPrompt(text, clearComposer = overrideText == null)
+        return
+      }
+      else -> if (_uiState.value.isSending) return
     }
     if (!_uiState.value.isServerConnected) {
       // v4.0.x jumped straight to the first-run setup sheet here, yanking the user
@@ -1134,7 +1241,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (_uiState.value.isSending) return
     // v4.2.2: slash commands are an OpenCode-engine capability; in BYOAK direct
     // chat there is no engine session to run them in.
-    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
+    // v4.4.0: the harness has its own native tools instead of slash commands.
+    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT ||
+        _uiState.value.providerConfig.agentMode == AgentMode.BYOAK_HARNESS) {
       showToast(
           "Slash commands run with the OpenCode engine — switch the agent system in Settings",
           isError = true,
@@ -1281,7 +1390,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  /** Settings switch: OpenCode stays the primary agent; BYOAK direct is opt-in. */
+  /** Settings switch: OpenCode stays the primary agent; BYOAK modes are opt-in. */
   fun setAgentMode(mode: AgentMode) {
     val updated = _uiState.value.providerConfig.copy(agentMode = mode)
     configStore.setAgentMode(mode)
@@ -1294,6 +1403,18 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       _uiState.update { it.copy(byoakConfig = resolved) }
       when (mode) {
         AgentMode.OPENCODE -> showToast("OpenCode agent (default) — the full coding engine answers")
+        AgentMode.BYOAK_HARNESS -> {
+          val profile = _uiState.value.activeHarnessProfile
+          showToast(
+              if (profile == null) "BYOAK agent harness — create an agent in Settings → BYOAK harness"
+              else "BYOAK agent harness — ${profile.displayName} · ${profile.model.ifBlank { "pick a model" }}",
+          )
+          // Boot the bridge-only harness runtime (no 50s OpenCode wait) so the
+          // first send is ready immediately.
+          if (!OpenCodeEngineManager.isEngineAlive()) {
+            withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
+          }
+        }
         AgentMode.BYOAK_DIRECT ->
             if (resolved == null) {
               showToast("BYOAK direct chat — now pick a provider & model below")
@@ -1348,12 +1469,419 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   /** Composer stop button: routes to whichever agent system is answering. */
   fun stopActiveReply() {
-    if (_uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT) {
-      byoakClient?.cancel()
-    } else {
-      interruptActiveSession()
+    when (_uiState.value.providerConfig.agentMode) {
+      AgentMode.BYOAK_HARNESS -> {
+        // Stop only the visible agent's run — the other agent keeps working.
+        val id = _uiState.value.activeHarnessProfileId
+        harnessClients[id]?.cancel()
+      }
+      AgentMode.BYOAK_DIRECT -> byoakClient?.cancel()
+      else -> interruptActiveSession()
     }
   }
+
+  // ---- v4.4.0 BYOAK agent harness: profiles, keys, model fetch, agent runs ----
+
+  /**
+   * Persists [profiles] and mirrors them into the UI state. Every harness
+   * mutation funnels through here so SharedPreferences and the composable
+   * tree never disagree.
+   */
+  private fun commitHarnessProfiles(profiles: List<ByoakHarnessProfile>) {
+    val ok = configStore.writeHarnessProfiles(profiles)
+    _uiState.update {
+      it.copy(
+          harnessProfiles = profiles,
+          activeHarnessProfileId =
+              if (profiles.any { p -> p.id == it.activeHarnessProfileId }) it.activeHarnessProfileId
+              else profiles.firstOrNull()?.id.orEmpty(),
+      )
+    }
+    if (!ok) showToast("Could not save the agent profile locally", isError = true)
+  }
+
+  private fun updateHarnessProfile(id: String, transform: (ByoakHarnessProfile) -> ByoakHarnessProfile) {
+    val profiles = _uiState.value.harnessProfiles
+    if (profiles.none { it.id == id }) return
+    commitHarnessProfiles(profiles.map { if (it.id == id) transform(it) else it })
+  }
+
+  /** Creates a new agent profile (Settings → BYOAK agent harness → + agent). */
+  fun addHarnessProfile(name: String, providerId: String, customBaseUrl: String, providerType: String) {
+    val profiles = _uiState.value.harnessProfiles
+    if (profiles.size >= ByoakHarnessProfile.MAX_PROFILES) {
+      showToast("Up to ${ByoakHarnessProfile.MAX_PROFILES} agents — delete one first", isError = true)
+      return
+    }
+    val id = "agent_${System.currentTimeMillis()}"
+    val wellKnown = RuntimeEnvironment.HARNESS_PROVIDER_BASE_URLS[providerId.trim().lowercase()]
+    val profile =
+        ByoakHarnessProfile(
+            id = id,
+            name = name.trim().ifBlank { "Agent ${profiles.size + 1}" },
+            providerId = providerId.trim().lowercase(),
+            customBaseUrl = customBaseUrl.trim().trimEnd('/'),
+            providerType = wellKnown?.first ?: providerType.ifBlank { ByoakHarnessProfile.TYPE_OPENAI },
+            baseUrl = wellKnown?.second ?: customBaseUrl.trim().trimEnd('/'),
+            model = "",
+            keys = emptyList(),
+        )
+    commitHarnessProfiles(profiles + profile)
+    setActiveHarnessProfile(id)
+    showToast("Agent \"${profile.displayName}\" created — add API keys next")
+  }
+
+  fun deleteHarnessProfile(id: String) {
+    if (harnessClients.containsKey(id)) {
+      showToast("Stop the running agent first", isError = true)
+      return
+    }
+    val profiles = _uiState.value.harnessProfiles.filterNot { it.id == id }
+    _uiState.update { it.copy(harnessThreads = it.harnessThreads - id, harnessModelOptions = it.harnessModelOptions - id) }
+    commitHarnessProfiles(profiles)
+    configStore.setActiveHarnessProfileId(_uiState.value.activeHarnessProfileId)
+    showToast("Agent deleted")
+  }
+
+  /** Switches which agent answers in chat (harness mode). */
+  fun setActiveHarnessProfile(id: String) {
+    if (_uiState.value.harnessProfiles.none { it.id == id }) return
+    _uiState.update { it.copy(activeHarnessProfileId = id, drawerOpen = false) }
+    configStore.setActiveHarnessProfileId(id)
+    val p = _uiState.value.harnessProfiles.first { it.id == id }
+    showToast("${p.displayName} is now the active agent")
+  }
+
+  // ── per-profile field editors (the harness setup tab) ──
+
+  fun setHarnessName(id: String, name: String) = updateHarnessProfile(id) { it.copy(name = name.trim().ifBlank { it.name }) }
+
+  fun setHarnessProvider(id: String, providerId: String) {
+    val wellKnown = RuntimeEnvironment.HARNESS_PROVIDER_BASE_URLS[providerId.trim().lowercase()]
+    updateHarnessProfile(id) {
+      it.copy(
+          providerId = providerId.trim().lowercase(),
+          providerType = wellKnown?.first ?: it.providerType,
+          baseUrl = wellKnown?.second ?: it.customBaseUrl,
+          model = "",
+      )
+    }
+    _uiState.update { it.copy(harnessModelOptions = it.harnessModelOptions - id) }
+  }
+
+  fun setHarnessCustomBaseUrl(id: String, url: String) {
+    val clean = url.trim().trimEnd('/')
+    if (clean.isNotEmpty() && !clean.startsWith("http://") && !clean.startsWith("https://")) {
+      showToast("Base URL must start with http:// or https://", isError = true)
+      return
+    }
+    updateHarnessProfile(id) { it.copy(customBaseUrl = clean, baseUrl = clean) }
+  }
+
+  fun setHarnessModel(id: String, model: String) = updateHarnessProfile(id) { it.copy(model = model.trim()) }
+
+  fun setHarnessSystemPrompt(id: String, prompt: String) = updateHarnessProfile(id) { it.copy(systemPrompt = prompt.trim()) }
+
+  fun setHarnessToolsEnabled(id: String, enabled: Boolean) = updateHarnessProfile(id) { it.copy(toolsEnabled = enabled) }
+
+  /** + icon: adds one API key to the pool (max 12; duplicates ignored). */
+  fun addHarnessKey(id: String, rawKey: String) {
+    val key = rawKey.trim()
+    if (key.isEmpty()) {
+      showToast("Paste an API key first", isError = true)
+      return
+    }
+    var overLimit = false
+    var duplicate = false
+    updateHarnessProfile(id) { p ->
+      when {
+        p.keys.size >= ByoakHarnessProfile.MAX_KEYS -> {
+          overLimit = true
+          p
+        }
+        p.keys.contains(key) -> {
+          duplicate = true
+          p
+        }
+        else -> p.copy(keys = p.keys + key)
+      }
+    }
+    when {
+      overLimit -> showToast("Key pool is full (max ${ByoakHarnessProfile.MAX_KEYS})", isError = true)
+      duplicate -> showToast("That key is already in this pool", isError = true)
+      else -> {
+        val n = _uiState.value.harnessProfiles.firstOrNull { it.id == id }?.keyCount ?: 0
+        showToast("Key $n saved — auto-rotation ready (${n}/${ByoakHarnessProfile.MAX_KEYS})")
+      }
+    }
+  }
+
+  /** Removes the key at [index] from the pool. */
+  fun removeHarnessKey(id: String, index: Int) {
+    updateHarnessProfile(id) { p -> p.copy(keys = p.keys.filterIndexed { i, _ -> i != index }) }
+    showToast("Key ${index + 1} removed")
+  }
+
+  /** Chat model picker (harness mode): sets the ACTIVE agent's model. */
+  fun setHarnessModelActive(model: String) {
+    val id = _uiState.value.activeHarnessProfileId
+    if (id.isBlank()) {
+      showToast("No agent profile is active yet", isError = true)
+      return
+    }
+    setHarnessModel(id, model)
+    showToast("Model set: $model")
+  }
+
+  /** Chat model picker (harness mode): fetches the ACTIVE agent's models. */
+  fun fetchActiveHarnessModels() {
+    val id = _uiState.value.activeHarnessProfileId
+    if (id.isBlank()) {
+      showToast("No agent profile is active yet", isError = true)
+      return
+    }
+    fetchHarnessModels(id)
+  }
+
+  /**
+   * Dynamic model fetch for the harness profile (Settings + chat model picker).
+   * Goes through the bridge so the key pool rotates when a key is rate-limited.
+   * Boots the bridge-only runtime on demand (fast, no OpenCode boot).
+   */
+  fun fetchHarnessModels(profileId: String) {
+    val profileRaw = _uiState.value.harnessProfiles.firstOrNull { it.id == profileId }
+    if (profileRaw == null) {
+      showToast("No agent profile selected", isError = true)
+      return
+    }
+    if (profileRaw.keys.isEmpty()) {
+      showToast("Add at least one API key for ${profileRaw.displayName} first", isError = true)
+      return
+    }
+    val profile = RuntimeEnvironment.resolveHarnessProfile(profileRaw, requireModel = false)
+    if (profile == null) {
+      showToast("Set a valid base URL for ${profileRaw.displayName}", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      if (!OpenCodeEngineManager.isEngineAlive()) {
+        val ok = withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
+        if (!ok) {
+          showToast("Could not start the harness runtime", isError = true)
+          return@launch
+        }
+      }
+      val token = (_uiState.value.engine.state as? EngineState.Running)?.authToken
+          ?: OpenCodeEngineManager.currentBridgeToken()
+      val url = (_uiState.value.engine.state as? EngineState.Running)?.url ?: "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}"
+      val result = withContext(Dispatchers.IO) { HarnessClient(url, token).fetchModels(profile) }
+      result
+          .onSuccess { ids ->
+            _uiState.update { it.copy(harnessModelOptions = it.harnessModelOptions + (profileId to ids)) }
+            showToast("${ids.size} models fetched — tap one to use it")
+          }
+          .onFailure { e ->
+            showToast("Could not list models: ${e.message ?: "unknown error"} — type the model ID manually", isError = true)
+          }
+    }
+  }
+
+  /**
+   * BYOAK harness send: ONE POST to the bridge harness endpoint, which runs
+   * the Claude-Code-style agentic tool loop with the profile's key pool
+   * (auto-rotating on rate limits). Events stream into the thread as they
+   * arrive: text deltas, tool cards, key rotations. No silent retries of a
+   * streamed response — the only repeat is a rejected request on the next key
+   * (the user's explicit rotation request).
+   */
+  private fun sendHarnessPrompt(text: String, clearComposer: Boolean) {
+    val state = _uiState.value
+    val profileRaw = state.harnessProfiles.firstOrNull { it.id == state.activeHarnessProfileId }
+    if (profileRaw == null) {
+      showToast("Create an agent in Settings → BYOAK agent harness first", isError = true)
+      return
+    }
+    if (profileRaw.keys.isEmpty()) {
+      showToast("${profileRaw.displayName} has no API keys — add one in the BYOAK harness tab", isError = true)
+      return
+    }
+    if (profileRaw.model.isBlank()) {
+      showToast("Pick a model for ${profileRaw.displayName} (Settings → BYOAK harness)", isError = true)
+      return
+    }
+    val profile = RuntimeEnvironment.resolveHarnessProfile(profileRaw)
+    if (profile == null) {
+      showToast("${profileRaw.displayName} has an invalid endpoint — check the base URL", isError = true)
+      return
+    }
+    val profileId = profile.id
+    viewModelScope.launch {
+      // Bridge runtime on demand: full engine if already running (its bridge
+      // serves the harness too), otherwise the fast bridge-only boot.
+      if (!OpenCodeEngineManager.isEngineAlive()) {
+        val ok = withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
+        if (!ok) {
+          showToast("The agent-harness runtime could not start — check Settings → Engine", isError = true)
+          return@launch
+        }
+      }
+
+      _uiState.update {
+        it.copy(
+            composerText = if (clearComposer) "" else it.composerText,
+            harnessBusy = it.harnessBusy + profileId,
+            isSending = if (it.activeHarnessProfileId == profileId) true else it.isSending,
+        )
+      }
+
+      val threadKey = "harness-$profileId"
+      val userMsg =
+          OpenCodeMessage.UserMessage(
+              id = "h_u_${System.currentTimeMillis()}",
+              sessionID = threadKey,
+              text = text,
+              createdAtMs = System.currentTimeMillis(),
+          )
+      val assistantId = "h_a_${System.currentTimeMillis()}"
+      val placeholder =
+          OpenCodeMessage.AssistantMessage(
+              id = assistantId,
+              sessionID = threadKey,
+              agentId = "byoak-harness",
+              modelRef = OpenCodeModelRef(providerID = profile.providerId, id = profile.model),
+              parts = listOf(OpenCodeAssistantPart.TextPart(ordinal = 0, text = "")),
+              createdAtMs = System.currentTimeMillis(),
+          )
+      _uiState.update {
+        it.copy(harnessThreads = it.harnessThreads + (profileId to ((it.harnessThreads[profileId] ?: emptyList()) + userMsg + placeholder)))
+      }
+
+      // History minus the fresh placeholder; the new user text is already the
+      // last entry, so the conversation needs no extra append.
+      val history = _uiState.value.harnessThreads[profileId].orEmpty().dropLast(1)
+      val conversation = HarnessClient.buildConversation(history, newText = "")
+
+      var lastFlushMs = 0L
+      val buffer = StringBuilder()
+
+      fun updateHarnessMessage(pid: String, mid: String, transform: (OpenCodeMessage.AssistantMessage) -> OpenCodeMessage.AssistantMessage) {
+        _uiState.update { st ->
+          val next =
+              (st.harnessThreads[pid] ?: emptyList()).map { m ->
+                if (m is OpenCodeMessage.AssistantMessage && m.id == mid) transform(m) else m
+              }
+          st.copy(harnessThreads = st.harnessThreads + (pid to next))
+        }
+      }
+
+      fun flushBuffer(force: Boolean) {
+        if (buffer.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastFlushMs < BYOAK_FLUSH_INTERVAL_MS) return
+        lastFlushMs = now
+        val chunk = buffer.toString()
+        buffer.setLength(0)
+        updateHarnessMessage(profileId, assistantId) { msg ->
+          val parts =
+              msg.parts.mapIndexed { i, p ->
+                if (p is OpenCodeAssistantPart.TextPart && i == 0) p.copy(text = p.text + chunk) else p
+              }
+          msg.copy(parts = parts)
+        }
+      }
+
+      val url = (_uiState.value.engine.state as? EngineState.Running)?.url ?: "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}"
+      val token = (_uiState.value.engine.state as? EngineState.Running)?.authToken ?: OpenCodeEngineManager.currentBridgeToken()
+      val client = HarnessClient(url, token)
+      harnessClients[profileId] = client
+
+      val workspaceDir = _uiState.value.activeWorkspacePath.ifBlank { RuntimeEnvironment.harnessWorkspaceDir(appContext) }
+      val result =
+          withContext(Dispatchers.IO) {
+            client.run(
+                profile = profile,
+                conversation = conversation,
+                workspaceDir = workspaceDir,
+                onEvent = { e ->
+                  when (e) {
+                    is HarnessEvent.TextDelta -> {
+                      buffer.append(e.delta)
+                      flushBuffer(force = false)
+                    }
+                    is HarnessEvent.ToolCall ->
+                        updateHarnessMessage(profileId, assistantId) { msg ->
+                          msg.copy(
+                              parts = msg.parts +
+                                  OpenCodeAssistantPart.ToolPart(
+                                      id = e.id,
+                                      name = e.name,
+                                      status = ToolRunStatus.RUNNING,
+                                      inputSummary = e.inputJson.take(160),
+                                      rawInputJson = e.inputJson,
+                                      createdMs = System.currentTimeMillis(),
+                                  )
+                          )
+                        }
+                    is HarnessEvent.ToolResult ->
+                        updateHarnessMessage(profileId, assistantId) { msg ->
+                          msg.copy(
+                              parts = msg.parts.map { p ->
+                                if (p is OpenCodeAssistantPart.ToolPart && p.id == e.id) {
+                                  p.copy(
+                                      status = if (e.isError) ToolRunStatus.ERROR else ToolRunStatus.COMPLETED,
+                                      outputSummary = e.output,
+                                      errorMessage = if (e.isError) e.output.take(240) else null,
+                                      completedMs = System.currentTimeMillis(),
+                                  )
+                                } else p
+                              }
+                          )
+                        }
+                    is HarnessEvent.KeyRotation -> {
+                      OpenCodeEngineManager.appendLog(
+                          LogLevel.INFO,
+                          "Harness key rotation: key #${e.fromKey} ${e.reason} — switching to key #${e.toKey}",
+                      )
+                      showToast("Key #${e.fromKey} hit a ${if (e.reason == "auth") "bad key" else "rate limit"} — switched to key #${e.toKey}")
+                    }
+                    is HarnessEvent.Notice -> showToast(e.text)
+                    else -> Unit // run_started / turn / done are cosmetic only
+                  }
+                },
+            )
+          }
+      flushBuffer(force = true)
+      harnessClients.remove(profileId)
+      _uiState.update {
+        it.copy(
+            harnessBusy = it.harnessBusy - profileId,
+            isSending = if (it.activeHarnessProfileId == profileId) false else it.isSending,
+        )
+      }
+      result
+          .onSuccess { /* deltas already painted the reply into the thread */ }
+          .onFailure { err ->
+            val stoppedByUser = err.message?.contains("Stopped by user") == true
+            val assistantBlank =
+                _uiState.value.harnessThreads[profileId].orEmpty().any { m ->
+                  m is OpenCodeMessage.AssistantMessage &&
+                      m.id == assistantId &&
+                      m.parts.filterIsInstance<OpenCodeAssistantPart.TextPart>().all { it.text.isBlank() }
+                }
+            if (assistantBlank) {
+              _uiState.update { st ->
+                st.copy(harnessThreads = st.harnessThreads + (profileId to st.harnessThreads[profileId].orEmpty().filterNot { it.id == assistantId }))
+              }
+            }
+            if (stoppedByUser) {
+              showToast("Stopped")
+            } else {
+              showToast("Harness run failed: ${err.message ?: "unknown error"}", isError = true)
+            }
+          }
+    }
+  }
+
 
   /**
    * BYOAK direct send: exactly ONE streaming POST to the user's provider. No
