@@ -226,14 +226,16 @@ private fun StudioFullScreen(
 }
 
 @Composable
-private fun IconButtonLike(
+internal fun IconButtonLike(
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
   Box(
       modifier =
-          Modifier.size(36.dp)
+          modifier
+              .size(36.dp)
               .clip(CircleShape)
               .background(Color.Transparent)
               .clickable(enabled = enabled, onClick = onClick),
@@ -372,11 +374,11 @@ fun ConversationsDrawerPanel(
                       .padding(horizontal = 10.dp, vertical = 8.dp),
               verticalAlignment = Alignment.CenterVertically,
           ) {
-            Icon(
-                Icons.Outlined.SmartToy,
-                contentDescription = null,
-                tint = if (busy) palette.green else palette.textDim,
-                modifier = Modifier.size(14.dp),
+            AgentIconBadge(
+                agentMode = AgentMode.BYOAK_HARNESS,
+                size = 20.dp,
+                cornerRadius = 6.dp,
+                borderColor = if (busy) palette.green else palette.border,
             )
             Column(modifier = Modifier.padding(start = 8.dp).weight(1f)) {
               Text(
@@ -2298,7 +2300,7 @@ fun HarnessSetupSheet(
 }
 
 /** Masks an API key for the settings list: visible head + tail only. */
-private fun maskKey(key: String): String =
+internal fun maskKey(key: String): String =
     if (key.length > 14) {
       key.take(7) + "…" + key.takeLast(4)
     } else {
@@ -2306,7 +2308,7 @@ private fun maskKey(key: String): String =
     }
 
 @Composable
-private fun EngineStatusCard(
+internal fun EngineStatusCard(
     engine: EngineSnapshot,
     connected: Boolean,
     sseLive: Boolean,
@@ -2316,15 +2318,17 @@ private fun EngineStatusCard(
       when (val st = engine.state) {
         is EngineState.Running ->
             if (connected && sseLive) {
-              Pair(palette.green, "Running · live stream · ${st.url.substringAfterLast(':')}")
+              Pair(palette.green, "Connected · live stream · ${st.url.substringAfterLast(':')}")
             } else if (connected) {
-              Pair(palette.green, "Running · connected")
+              Pair(palette.green, "Connected")
+            } else if (engine.bridgeOnly) {
+              Pair(palette.red, "Disconnected · OpenCode engine idle")
             } else {
-              Pair(palette.amber, "Running · connecting…")
+              Pair(palette.amber, "Connecting…")
             }
-        is EngineState.Starting -> Pair(palette.amber, "Starting · ${st.stage}")
-        is EngineState.Error -> Pair(palette.red, "Error · ${st.message.take(60)}")
-        EngineState.Stopped -> Pair(palette.faint, "Stopped")
+        is EngineState.Starting -> Pair(palette.amber, "Connecting · ${st.stage}")
+        is EngineState.Error -> Pair(palette.red, "Disconnected · ${st.message.take(60)}")
+        EngineState.Stopped -> Pair(palette.red, "Disconnected")
       }
   Row(
       modifier =
@@ -2357,7 +2361,7 @@ private fun EngineStatusCard(
 }
 
 @Composable
-private fun AgentModeCard(
+internal fun AgentModeCard(
     title: String,
     body: String,
     active: Boolean,
@@ -2395,7 +2399,7 @@ private fun AgentModeCard(
  * OpenCode engine via env-var injection) and the user's custom providers.
  */
 @Composable
-private fun ByoakTargetPicker(
+internal fun ByoakTargetPicker(
     state: ChatUiState,
     palette: dev.ocodex.ui.theme.OpencodePalette,
     onSetByoakProvider: (String) -> Unit,
@@ -2537,7 +2541,7 @@ private fun ByoakTargetPicker(
 }
 
 @Composable
-private fun SettingsSection(title: String) {
+internal fun SettingsSection(title: String) {
   val palette = LocalOpencodePalette.current
   Text(
       text = title.uppercase(),
@@ -2554,7 +2558,7 @@ private fun SettingsSection(title: String) {
 }
 
 @Composable
-private fun PrimaryButton(
+internal fun PrimaryButton(
     label: String,
     enabled: Boolean,
     onClick: () -> Unit,
@@ -2567,7 +2571,7 @@ private fun PrimaryButton(
               .clip(RoundedCornerShape(11.dp))
               .background(
                   if (enabled) {
-                    Brush.horizontalGradient(listOf(palette.accent.copy(alpha = 0.85f), palette.accent))
+                    Brush.horizontalGradient(listOf(palette.accent.copy(alpha = 0.92f), palette.accent))
                   } else {
                     Brush.horizontalGradient(listOf(palette.surface3, palette.surface3))
                   },
@@ -2579,14 +2583,14 @@ private fun PrimaryButton(
     Text(
         text = label,
         style = MaterialTheme.typography.labelLarge,
-        color = if (enabled) Color(0xFF07110D) else palette.faint,
+        color = if (enabled) palette.onAccent else palette.faint,
         fontWeight = FontWeight.SemiBold,
     )
   }
 }
 
 @Composable
-private fun SecondaryButton(
+internal fun SecondaryButton(
     label: String,
     icon: ImageVector,
     enabled: Boolean = true,
@@ -2649,7 +2653,7 @@ private fun SimpleInputDialog(
 }
 
 @Composable
-private fun ConfirmDialog(
+internal fun ConfirmDialog(
     title: String,
     body: String,
     confirmLabel: String,

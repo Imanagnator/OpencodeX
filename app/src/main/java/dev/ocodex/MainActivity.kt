@@ -64,7 +64,7 @@ class MainActivity : ComponentActivity() {
       val systemDark = isSystemInDarkTheme()
       val useDark =
           when (themeMode) {
-            AppThemeMode.DARK -> true
+            AppThemeMode.DARK, AppThemeMode.AMOLED, AppThemeMode.STUDIO -> true
             AppThemeMode.LIGHT -> false
             AppThemeMode.SYSTEM -> systemDark
           }

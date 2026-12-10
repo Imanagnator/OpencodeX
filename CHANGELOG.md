@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.5.0] - 2026-12-10
+
+### Added
+- **Max AI Dark Gray & White default theme + 5-theme selector.** The default app palette is now matte dark gray (`#141414` / `#1B1B1B` / `#232323`) with crisp white accents (`#FFFFFF`), modeled on clean monochrome AI workspaces. Users can customize the look anytime in **Settings → App Settings → Appearance**: **Dark Gray (Default)**, **Light**, **Pure Black (AMOLED)**, **Emerald Studio**, or **System**.
+- **Dedicated uploaded icons for OpenCode and BYOAK Harness Agent.** Added clean, centered raster artwork (`drawable-nodpi/ic_agent_opencode.png` and `drawable-nodpi/ic_agent_byoak.png`) for both agent modes across the top toggle, chat empty state, drawer agent threads, and separated settings panes.
+- **Upper-mid agent mode logo switch in the chat header.** Removed the logo from in front of `OpencodeX` on the left of the top bar and placed an interactive two-icon pill switch in the upper-mid center of the chat header so users can toggle directly between **OpenCode** and **BYOAK Harness Agent** with one tap.
+- **Strict three-state traffic-light connection indicator.** Unified connection dots and status labels across the chat top bar, engine status card, and App Settings: **Green** = Connected, **Yellow** = Connecting, **Red** = Disconnected.
+- **Separated two-pane Settings windows.** Redesigned full-screen Settings into a dedicated two-pane layout with a left active content window (displaying the chosen section title/subtitle at the top with its own independent scroll pane) and a right vertical category rail (`App Settings`, `OpenCode`, `Harness BYOAK`, cleanly structured for adding future dedicated windows):
+  - **App Settings:** Theme picker with live swatches, active agent quick switcher, unified connection & build diagnostics, intro tour replay, reset, and full exit.
+  - **OpenCode:** Dedicated engine status card, start/restart/stop/reconnect/re-run setup controls, remote server URL/password, 9 provider keys + credentials, custom `opencode.json` providers, and engine logs.
+  - **Harness BYOAK:** Dedicated BYOAK Harness Agent setup (up to 4 agents, 12-key rotating pools with `+` adder, dynamic model fetcher, system prompt, tools toggle) plus preserved BYOAK Direct Chat fallback.
+
+### Verified
+- All v4.4.0 features preserved intact: single-flight engine boot, Files & Git panels, parallel BYOAK Harness agent threads, 12-key rate-limit rotation, chronological chat ordering, streaming Stop button, and full exit sequence.
+- Added Robolectric unit tests covering the new 5-theme palette resolution/persistence and three-state Green/Yellow/Red connection indicator rules across all agent modes.
+
 ## [4.4.0] - 2026-12-10
 
 ### Added

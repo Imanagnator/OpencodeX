@@ -86,6 +86,8 @@ import dev.ocodex.ui.theme.JetBrainsMonoFamily
 import dev.ocodex.ui.theme.LocalOpencodePalette
 import dev.ocodex.ui.theme.MonoPillStyle
 import dev.ocodex.ui.theme.PlusJakartaFamily
+import dev.ocodex.ui.settings.SettingsCategory
+import dev.ocodex.ui.settings.SettingsScreen
 import dev.ocodex.ui.tools.FilesPanel
 import dev.ocodex.ui.tools.GitPanel
 import kotlinx.coroutines.launch
@@ -190,6 +192,7 @@ fun OpencodeChatScreen(
       StudioTopBar(
           state = state,
           onOpenDrawer = { viewModel.setDrawerOpen(true) },
+          onSelectAgentMode = viewModel::setAgentMode,
           onOpenModelPicker = { viewModel.openOverlay(ActiveOverlay.MODEL_PICKER) },
           onNewChat = viewModel::startNewChat,
           onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
@@ -209,6 +212,7 @@ fun OpencodeChatScreen(
                   showSetupBanner = state.showFirstRunSetupBanner,
                   isSetupRunning = state.setup.isRunning,
                   needsBundledApk = state.setup.needsBundledApk,
+                  activeAgentMode = state.providerConfig.agentMode,
                   // v4.4.0: name the ACTIVE agent system — OpenCode model in
                   // engine mode, the harness agent + model in BYOAK harness mode.
                   activeModelLabel =
@@ -500,16 +504,32 @@ fun OpencodeChatScreen(
           onDismiss = viewModel::closeOverlay,
           onSelectAgent = viewModel::selectAgent,
           onSelectModel = viewModel::selectModel,
-          onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
+          onOpenSettings = {
+            viewModel.openOverlay(
+                if (state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_HARNESS) {
+                  ActiveOverlay.HARNESS_SETUP
+                } else {
+                  ActiveOverlay.SETTINGS
+                },
+            )
+          },
           onSetHarnessModel = viewModel::setHarnessModelActive,
           onFetchHarnessModels = viewModel::fetchActiveHarnessModels,
           onSetByoakModel = viewModel::setByoakModel,
           onFetchByoakModels = viewModel::fetchByoakModels,
       )
     }
-    ActiveOverlay.SETTINGS -> {
-      SettingsSheet(
+    ActiveOverlay.SETTINGS,
+    ActiveOverlay.HARNESS_SETUP -> {
+      val initialCategory =
+          if (state.activeOverlay == ActiveOverlay.HARNESS_SETUP) {
+            SettingsCategory.BYOAK_HARNESS
+          } else {
+            SettingsCategory.APP_SETTINGS
+          }
+      SettingsScreen(
           state = state,
+          initialCategory = initialCategory,
           onDismiss = viewModel::closeOverlay,
           onOpenSetup = { viewModel.openOverlay(ActiveOverlay.FIRST_RUN_SETUP) },
           onStartEngine = viewModel::startLocalEngine,
@@ -518,7 +538,6 @@ fun OpencodeChatScreen(
           onReconnect = viewModel::reconnectNow,
           onSetTheme = viewModel::setThemeMode,
           onSetAgentMode = viewModel::setAgentMode,
-          onOpenHarnessSetup = { viewModel.openOverlay(ActiveOverlay.HARNESS_SETUP) },
           onSetByoakProvider = viewModel::setByoakProvider,
           onSetByoakModel = viewModel::setByoakModel,
           onFetchByoakModels = viewModel::fetchByoakModels,
@@ -533,25 +552,18 @@ fun OpencodeChatScreen(
           onClearLogs = viewModel::clearEngineLogs,
           onResetAll = viewModel::resetAllLocalSettings,
           onExitApp = viewModel::exitApplication,
-      )
-    }
-    ActiveOverlay.HARNESS_SETUP -> {
-      HarnessSetupSheet(
-          state = state,
-          // The harness tab is a sub-tab of Settings: closing returns there.
-          onDismiss = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
-          onAddProfile = viewModel::addHarnessProfile,
-          onDeleteProfile = viewModel::deleteHarnessProfile,
-          onSelectProfile = viewModel::setActiveHarnessProfile,
-          onSetProfileName = viewModel::setHarnessName,
-          onSetProfileProvider = viewModel::setHarnessProvider,
-          onSetProfileCustomBaseUrl = viewModel::setHarnessCustomBaseUrl,
-          onSetProfileModel = viewModel::setHarnessModel,
-          onFetchProfileModels = viewModel::fetchHarnessModels,
-          onAddKey = viewModel::addHarnessKey,
-          onRemoveKey = viewModel::removeHarnessKey,
-          onSetSystemPrompt = viewModel::setHarnessSystemPrompt,
-          onSetToolsEnabled = viewModel::setHarnessToolsEnabled,
+          onAddHarnessProfile = viewModel::addHarnessProfile,
+          onDeleteHarnessProfile = viewModel::deleteHarnessProfile,
+          onSelectHarnessProfile = viewModel::setActiveHarnessProfile,
+          onSetHarnessProfileName = viewModel::setHarnessName,
+          onSetHarnessProfileProvider = viewModel::setHarnessProvider,
+          onSetHarnessProfileCustomBaseUrl = viewModel::setHarnessCustomBaseUrl,
+          onSetHarnessProfileModel = viewModel::setHarnessModel,
+          onFetchHarnessProfileModels = viewModel::fetchHarnessModels,
+          onAddHarnessKey = viewModel::addHarnessKey,
+          onRemoveHarnessKey = viewModel::removeHarnessKey,
+          onSetHarnessSystemPrompt = viewModel::setHarnessSystemPrompt,
+          onSetHarnessToolsEnabled = viewModel::setHarnessToolsEnabled,
       )
     }
     ActiveOverlay.WELCOME -> {
@@ -574,6 +586,7 @@ fun OpencodeChatScreen(
 private fun StudioTopBar(
     state: ChatUiState,
     onOpenDrawer: () -> Unit,
+    onSelectAgentMode: (dev.ocodex.engine.AgentMode) -> Unit,
     onOpenModelPicker: () -> Unit,
     onNewChat: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -581,30 +594,19 @@ private fun StudioTopBar(
     onOpenGit: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
-  val statusColor =
-      when {
-        state.isServerConnected -> palette.green
-        state.engine.state is EngineState.Starting || state.setup.isRunning -> palette.amber
-        state.engine.state is EngineState.Error -> palette.red
-        else -> palette.faint
-      }
-  val statusLabel =
-      when {
-        state.isServerConnected -> "engine live"
-        state.engine.state is EngineState.Starting -> "starting…"
-        state.engine.state is EngineState.Error -> "engine error"
-        state.setup.isRunning -> "setting up…"
-        else -> "engine stopped"
-      }
+  val connInfo = resolveConnectionIndicator(state)
+  val statusColor = connInfo.state.colorFor(palette)
+  val statusLabel = connInfo.label
 
   Column(
       modifier =
           Modifier.fillMaxWidth()
-              .background(palette.surface.copy(alpha = 0.72f))
+              .background(palette.surface.copy(alpha = 0.92f))
               .statusBarsPadding(),
   ) {
+    // Row 1: Drawer + OpencodeX title & Green/Yellow/Red indicator (no logo before title) + action buttons
     Row(
-        modifier = Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 8.dp),
+        modifier = Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -613,25 +615,27 @@ private fun StudioTopBar(
           contentDescription = stringResource(R.string.cd_open_drawer),
           onClick = onOpenDrawer,
       )
-      TerminalBrandBadge(size = 32.dp, cornerRadius = 10.dp, fontSizeSp = 11.5f)
-      Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+      Column(modifier = Modifier.weight(1f).padding(start = 6.dp)) {
         Text(
             text = "OpencodeX",
             style =
                 TextStyle(
                     fontFamily = PlusJakartaFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 15.5.sp,
+                    fontSize = 16.sp,
                 ),
             color = palette.text,
             maxLines = 1,
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          Box(modifier = Modifier.size(7.dp).background(statusColor, CircleShape))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.testTag("connection_status_indicator"),
+        ) {
+          Box(modifier = Modifier.size(8.dp).background(statusColor, CircleShape))
           Text(
               text = statusLabel,
               style = MonoPillStyle,
-              color = palette.muted,
+              color = statusColor,
               modifier = Modifier.padding(start = 5.dp),
           )
         }
@@ -661,9 +665,20 @@ private fun StudioTopBar(
       )
     }
 
+    // Upper-mid section: centered logo switch toggling between OpenCode and BYOAK Harness Agent
+    Box(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+      AgentModeLogoSwitch(
+          activeMode = state.providerConfig.agentMode,
+          onSelectMode = onSelectAgentMode,
+      )
+    }
+
     // Model · mode pill row
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -992,7 +1007,7 @@ private fun ComposerDock(
               tint =
                   when {
                     state.isThreadBusy -> palette.faint
-                    state.composerText.isNotBlank() -> Color(0xFF07110D)
+                    state.composerText.isNotBlank() -> palette.onAccent
                     else -> palette.faint
                   },
               modifier = Modifier.size(16.dp),

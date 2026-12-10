@@ -50,10 +50,16 @@ data class EngineLogEntry(
     val message: String,
 )
 
-enum class AppThemeMode(val wireValue: String) {
-  DARK("dark"),
-  LIGHT("light"),
-  SYSTEM("system");
+enum class AppThemeMode(
+    val wireValue: String,
+    val displayName: String,
+    val description: String,
+) {
+  DARK("dark", "Dark Gray", "Default · Max AI charcoal & crisp white"),
+  LIGHT("light", "Light", "Clean white canvas & charcoal ink"),
+  AMOLED("amoled", "Pure Black", "True OLED black & pure white"),
+  STUDIO("studio", "Emerald Studio", "Deep slate & emerald studio accent"),
+  SYSTEM("system", "System", "Matches Android dark or light mode");
 
   companion object {
     fun fromWire(value: String?): AppThemeMode =

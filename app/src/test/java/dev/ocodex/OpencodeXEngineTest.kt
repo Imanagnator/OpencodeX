@@ -2,13 +2,30 @@ package dev.ocodex
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import androidx.compose.ui.graphics.Color
+import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
+import dev.ocodex.engine.ByoakDirectConfig
+import dev.ocodex.engine.EngineSnapshot
+import dev.ocodex.engine.EngineState
 import dev.ocodex.engine.LocalNetworkProxy
 import dev.ocodex.engine.ProviderConfig
 import dev.ocodex.engine.RuntimeConfigStore
 import dev.ocodex.engine.RuntimeEnvironment
 import dev.ocodex.engine.RuntimeSetupManager
+import dev.ocodex.engine.SetupSnapshot
 import dev.ocodex.engine.TermuxBootstrapManager
+import dev.ocodex.ui.ChatUiState
+import dev.ocodex.ui.chat.ConnectionIndicatorState
+import dev.ocodex.ui.chat.colorFor
+import dev.ocodex.ui.chat.resolveConnectionIndicator
+import dev.ocodex.ui.theme.AmoledOpencodePalette
+import dev.ocodex.ui.theme.DarkAccent
+import dev.ocodex.ui.theme.DarkBg
+import dev.ocodex.ui.theme.DarkOpencodePalette
+import dev.ocodex.ui.theme.LightOpencodePalette
+import dev.ocodex.ui.theme.StudioEmeraldPalette
+import dev.ocodex.ui.theme.resolveOpencodePalette
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -190,5 +207,87 @@ class OpencodeXEngineTest {
     val valid = RuntimeEnvironment.writeOpenCodeConfigText(ctx, """{"autoupdate":false}""")
     assertTrue(valid.isSuccess)
     assertTrue(RuntimeEnvironment.readOpenCodeConfigText(ctx).contains("autoupdate"))
+  }
+
+  @Test
+  fun `default theme is Max AI dark gray and white and all five theme modes persist cleanly`() {
+    val ctx = ApplicationProvider.getApplicationContext<Context>()
+    val store = RuntimeConfigStore(ctx)
+    store.resetAll()
+
+    assertEquals(AppThemeMode.DARK, store.load().themeMode)
+    val defaultPalette = resolveOpencodePalette(AppThemeMode.DARK, systemDark = false)
+    assertEquals(DarkOpencodePalette, defaultPalette)
+    assertEquals(DarkBg, defaultPalette.bg)
+    assertEquals(Color(0xFF141414), defaultPalette.bg)
+    assertEquals(DarkAccent, defaultPalette.accent)
+    assertEquals(Color(0xFFFFFFFF), defaultPalette.accent)
+
+    assertEquals(LightOpencodePalette, resolveOpencodePalette(AppThemeMode.LIGHT, systemDark = true))
+    assertEquals(AmoledOpencodePalette, resolveOpencodePalette(AppThemeMode.AMOLED, systemDark = false))
+    assertEquals(StudioEmeraldPalette, resolveOpencodePalette(AppThemeMode.STUDIO, systemDark = false))
+    assertEquals(DarkOpencodePalette, resolveOpencodePalette(AppThemeMode.SYSTEM, systemDark = true))
+    assertEquals(LightOpencodePalette, resolveOpencodePalette(AppThemeMode.SYSTEM, systemDark = false))
+
+    for (mode in listOf(AppThemeMode.AMOLED, AppThemeMode.STUDIO, AppThemeMode.LIGHT, AppThemeMode.SYSTEM, AppThemeMode.DARK)) {
+      store.setThemeMode(mode)
+      assertEquals(mode, store.load().themeMode)
+    }
+  }
+
+  @Test
+  fun `connection indicator maps strictly to green connected yellow connecting and red disconnected`() {
+    val running = EngineState.Running(url = "http://127.0.0.1:4096", port = 4096, proxyPort = 1244, startedAtMs = 1L)
+    val starting = EngineState.Starting("Booting local bridge")
+
+    // OpenCode mode
+    assertEquals(
+        ConnectionIndicatorState.CONNECTED,
+        resolveConnectionIndicator(ChatUiState(isServerConnected = true)).state,
+    )
+    assertEquals(
+        ConnectionIndicatorState.CONNECTING,
+        resolveConnectionIndicator(ChatUiState(isServerConnected = false, engine = EngineSnapshot(state = starting))).state,
+    )
+    assertEquals(
+        ConnectionIndicatorState.CONNECTING,
+        resolveConnectionIndicator(ChatUiState(isServerConnected = false, setup = SetupSnapshot(isRunning = true))).state,
+    )
+    assertEquals(
+        ConnectionIndicatorState.DISCONNECTED,
+        resolveConnectionIndicator(ChatUiState(isServerConnected = false, engine = EngineSnapshot(state = EngineState.Stopped))).state,
+    )
+
+    // BYOAK Harness mode
+    val harnessConfig = ProviderConfig(agentMode = AgentMode.BYOAK_HARNESS)
+    assertEquals(
+        ConnectionIndicatorState.CONNECTED,
+        resolveConnectionIndicator(ChatUiState(providerConfig = harnessConfig, engine = EngineSnapshot(state = running, bridgeOnly = true))).state,
+    )
+    assertEquals(
+        ConnectionIndicatorState.CONNECTING,
+        resolveConnectionIndicator(ChatUiState(providerConfig = harnessConfig, engine = EngineSnapshot(state = starting))).state,
+    )
+    assertEquals(
+        ConnectionIndicatorState.DISCONNECTED,
+        resolveConnectionIndicator(ChatUiState(providerConfig = harnessConfig, engine = EngineSnapshot(state = EngineState.Stopped))).state,
+    )
+
+    // BYOAK Direct mode
+    val directConfig = ProviderConfig(agentMode = AgentMode.BYOAK_DIRECT)
+    val directEndpoint = ByoakDirectConfig("openai", "OpenAI", "https://api.openai.com/v1", "sk-test", "gpt-4o")
+    assertEquals(
+        ConnectionIndicatorState.CONNECTED,
+        resolveConnectionIndicator(ChatUiState(providerConfig = directConfig, byoakConfig = directEndpoint)).state,
+    )
+    assertEquals(
+        ConnectionIndicatorState.DISCONNECTED,
+        resolveConnectionIndicator(ChatUiState(providerConfig = directConfig, byoakConfig = null)).state,
+    )
+
+    // Color mapping across traffic-light palette
+    assertEquals(DarkOpencodePalette.green, ConnectionIndicatorState.CONNECTED.colorFor(DarkOpencodePalette))
+    assertEquals(DarkOpencodePalette.amber, ConnectionIndicatorState.CONNECTING.colorFor(DarkOpencodePalette))
+    assertEquals(DarkOpencodePalette.red, ConnectionIndicatorState.DISCONNECTED.colorFor(DarkOpencodePalette))
   }
 }

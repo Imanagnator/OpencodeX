@@ -128,6 +128,172 @@ fun TerminalBrandBadge(
   }
 }
 
+/**
+ * Renders the user-provided dedicated icon for the active agent system:
+ * - [dev.ocodex.engine.AgentMode.OPENCODE] -> uploaded OpenCode robot icon
+ * - [dev.ocodex.engine.AgentMode.BYOAK_HARNESS] / [dev.ocodex.engine.AgentMode.BYOAK_DIRECT] -> uploaded BYOAK keyhole-robot icon
+ */
+@Composable
+fun AgentIconBadge(
+    agentMode: dev.ocodex.engine.AgentMode,
+    size: androidx.compose.ui.unit.Dp,
+    cornerRadius: androidx.compose.ui.unit.Dp,
+    borderColor: Color? = null,
+    borderWidth: androidx.compose.ui.unit.Dp = 1.dp,
+) {
+  val palette = LocalOpencodePalette.current
+  val resId =
+      if (agentMode == dev.ocodex.engine.AgentMode.OPENCODE) {
+        R.drawable.ic_agent_opencode
+      } else {
+        R.drawable.ic_agent_byoak
+      }
+  val label =
+      if (agentMode == dev.ocodex.engine.AgentMode.OPENCODE) {
+        "OpenCode icon"
+      } else {
+        "BYOAK Harness Agent icon"
+      }
+  Box(
+      modifier =
+          Modifier.size(size)
+              .clip(RoundedCornerShape(cornerRadius))
+              .background(palette.logoBgEnd)
+              .border(borderWidth, borderColor ?: palette.logoBorder, RoundedCornerShape(cornerRadius)),
+      contentAlignment = Alignment.Center,
+  ) {
+    Image(
+        painter = painterResource(resId),
+        contentDescription = label,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+    )
+  }
+}
+
+/**
+ * Upper-mid segmented logo switch toggling between OpenCode and BYOAK Harness Agent.
+ * Tapping either side activates that agent; tapping the already-active side toggles to the other.
+ */
+@Composable
+fun AgentModeLogoSwitch(
+    activeMode: dev.ocodex.engine.AgentMode,
+    onSelectMode: (dev.ocodex.engine.AgentMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+  val palette = LocalOpencodePalette.current
+  val isOpencode = activeMode == dev.ocodex.engine.AgentMode.OPENCODE
+  val isByoak = !isOpencode
+
+  Row(
+      modifier =
+          modifier
+              .testTag("agent_logo_switch")
+              .clip(RoundedCornerShape(999.dp))
+              .background(palette.surface2)
+              .border(1.dp, palette.borderStrong, RoundedCornerShape(999.dp))
+              .padding(3.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    // OpenCode side
+    val openBg by
+        androidx.compose.animation.animateColorAsState(
+            targetValue = if (isOpencode) palette.surface3 else Color.Transparent,
+            label = "opencodeSwitchBg",
+        )
+    val openBorder by
+        androidx.compose.animation.animateColorAsState(
+            targetValue = if (isOpencode) palette.accent.copy(alpha = 0.72f) else Color.Transparent,
+            label = "opencodeSwitchBorder",
+        )
+    Row(
+        modifier =
+            Modifier.testTag("agent_switch_opencode")
+                .clip(RoundedCornerShape(999.dp))
+                .background(openBg)
+                .border(1.dp, openBorder, RoundedCornerShape(999.dp))
+                .clickable {
+                  val target =
+                      if (isOpencode) dev.ocodex.engine.AgentMode.BYOAK_HARNESS
+                      else dev.ocodex.engine.AgentMode.OPENCODE
+                  onSelectMode(target)
+                }
+                .padding(start = 5.dp, end = 11.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+      AgentIconBadge(
+          agentMode = dev.ocodex.engine.AgentMode.OPENCODE,
+          size = 28.dp,
+          cornerRadius = 14.dp,
+          borderColor = if (isOpencode) palette.accent else palette.border,
+          borderWidth = if (isOpencode) 1.5.dp else 1.dp,
+      )
+      Text(
+          text = "OpenCode",
+          style =
+              TextStyle(
+                  fontFamily = PlusJakartaFamily,
+                  fontWeight = if (isOpencode) FontWeight.SemiBold else FontWeight.Medium,
+                  fontSize = 12.sp,
+              ),
+          color = if (isOpencode) palette.text else palette.muted,
+          maxLines = 1,
+      )
+    }
+
+    // BYOAK Harness Agent side
+    val byoakBg by
+        androidx.compose.animation.animateColorAsState(
+            targetValue = if (isByoak) palette.surface3 else Color.Transparent,
+            label = "byoakSwitchBg",
+        )
+    val byoakBorder by
+        androidx.compose.animation.animateColorAsState(
+            targetValue = if (isByoak) palette.accent.copy(alpha = 0.72f) else Color.Transparent,
+            label = "byoakSwitchBorder",
+        )
+    Row(
+        modifier =
+            Modifier.testTag("agent_switch_byoak")
+                .clip(RoundedCornerShape(999.dp))
+                .background(byoakBg)
+                .border(1.dp, byoakBorder, RoundedCornerShape(999.dp))
+                .clickable {
+                  val target =
+                      if (isByoak) dev.ocodex.engine.AgentMode.OPENCODE
+                      else dev.ocodex.engine.AgentMode.BYOAK_HARNESS
+                  onSelectMode(target)
+                }
+                .padding(start = 5.dp, end = 11.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+      AgentIconBadge(
+          agentMode = dev.ocodex.engine.AgentMode.BYOAK_HARNESS,
+          size = 28.dp,
+          cornerRadius = 14.dp,
+          borderColor = if (isByoak) palette.accent else palette.border,
+          borderWidth = if (isByoak) 1.5.dp else 1.dp,
+      )
+      Text(
+          text =
+              if (activeMode == dev.ocodex.engine.AgentMode.BYOAK_DIRECT) "BYOAK Direct"
+              else "BYOAK Agent",
+          style =
+              TextStyle(
+                  fontFamily = PlusJakartaFamily,
+                  fontWeight = if (isByoak) FontWeight.SemiBold else FontWeight.Medium,
+                  fontSize = 12.sp,
+              ),
+          color = if (isByoak) palette.text else palette.muted,
+          maxLines = 1,
+      )
+    }
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Empty state
 // ─────────────────────────────────────────────────────────────────────────────
@@ -137,6 +303,7 @@ fun ChatEmptyState(
     showSetupBanner: Boolean,
     isSetupRunning: Boolean,
     needsBundledApk: Boolean,
+    activeAgentMode: dev.ocodex.engine.AgentMode,
     activeModelLabel: String,
     activeWorkspaceName: String,
     onOpenSetup: () -> Unit,
@@ -148,8 +315,14 @@ fun ChatEmptyState(
       modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
   ) {
-    Spacer(Modifier.height(42.dp))
-    TerminalBrandBadge(size = 62.dp, cornerRadius = 19.dp, fontSizeSp = 21f)
+    Spacer(Modifier.height(34.dp))
+    AgentIconBadge(
+        agentMode = activeAgentMode,
+        size = 66.dp,
+        cornerRadius = 20.dp,
+        borderColor = palette.borderStrong,
+        borderWidth = 1.5.dp,
+    )
     Spacer(Modifier.height(16.dp))
     Text(
         text = "What should we build?",
@@ -163,7 +336,15 @@ fun ChatEmptyState(
         color = palette.text,
     )
     Text(
-        text = "OpenCode is running locally on your phone",
+        text =
+            when (activeAgentMode) {
+              dev.ocodex.engine.AgentMode.BYOAK_HARNESS ->
+                  "BYOAK Harness Agent is ready on your device"
+              dev.ocodex.engine.AgentMode.BYOAK_DIRECT ->
+                  "BYOAK Direct chat with your provider key"
+              dev.ocodex.engine.AgentMode.OPENCODE ->
+                  "OpenCode is running locally on your phone"
+            },
         style = MaterialTheme.typography.bodyMedium,
         color = palette.muted,
         modifier = Modifier.padding(top = 6.dp),

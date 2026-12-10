@@ -200,14 +200,14 @@ fun OnboardingTour(
             Text(
                 text = if (isLast) "Proceed" else "Next",
                 style = MaterialTheme.typography.labelLarge,
-                color = Color(0xFF07110D),
+                color = palette.onAccent,
                 fontWeight = FontWeight.SemiBold,
             )
             if (!isLast) {
               Icon(
                   Icons.Outlined.ChevronRight,
                   contentDescription = null,
-                  tint = Color(0xFF07110D),
+                  tint = palette.onAccent,
                   modifier = Modifier.padding(start = 2.dp).size(15.dp),
               )
             }
@@ -576,13 +576,13 @@ private fun TourAccentButton(label: String, enabled: Boolean, onClick: () -> Uni
       Icon(
           Icons.Outlined.Download,
           contentDescription = null,
-          tint = if (enabled) Color(0xFF07110D) else palette.faint,
+          tint = if (enabled) palette.onAccent else palette.faint,
           modifier = Modifier.size(15.dp),
       )
       Text(
           text = label,
           style = MaterialTheme.typography.labelLarge,
-          color = if (enabled) Color(0xFF07110D) else palette.faint,
+          color = if (enabled) palette.onAccent else palette.faint,
           fontWeight = FontWeight.SemiBold,
           modifier = Modifier.padding(start = 7.dp),
       )
