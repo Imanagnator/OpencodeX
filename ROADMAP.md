@@ -15,6 +15,8 @@
 
 - **v4.5.1**: Icon-only taller Settings right rail (`64dp` wide, `96dp` tall boxes), strict OpenCode vs BYOAK Settings separation (moved BYOAK provider keys & custom endpoints out of OpenCode into BYOAK Harness window), and replaced all remaining instances of the old split black/white logo across the drawer, onboarding, and launcher mipmaps.
 
+- **v4.5.2**: Compact `64dp × 64dp` square Settings right-rail boxes aligned flush with the header bar; true backend isolation stopping BYOAK API keys from leaking into OpenCode env or credentials (eliminating stale-key 401 log spam); dedicated `ByoakHarnessLogger` + live `BYOAK harness logs` console (`Copy logs` + `Clear`) and saved BYOAK key delete controls in BYOAK Settings.
+
 ## Next Planned Milestones
 - **v4.1.0**:
   - Real ARM64 device verification & tuning of `pkg install git/ripgrep/node` auto-relocation hooks and `opencode serve` startup logs.

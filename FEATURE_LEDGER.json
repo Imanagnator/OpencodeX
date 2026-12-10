@@ -293,8 +293,22 @@
         "app/src/main/java/dev/ocodex/ui/settings/OpenCodeSettingsPane.kt",
         "app/src/main/java/dev/ocodex/ui/settings/ByoakHarnessSettingsPane.kt"
       ]
+    },
+    {
+      "id": "byoak-harness-dedicated-logger-and-isolation",
+      "name": "Dedicated BYOAK Harness Logger, Saved Key Delete Controls & Strict OpenCode Env Isolation",
+      "status": "shipped",
+      "introducedIn": "4.5.2",
+      "files": [
+        "app/src/main/java/dev/ocodex/engine/ByoakHarnessLogger.kt",
+        "app/src/main/java/dev/ocodex/engine/RuntimeEnvironment.kt",
+        "app/src/main/java/dev/ocodex/ui/OpencodeXViewModel.kt",
+        "app/src/main/java/dev/ocodex/ui/settings/ByoakHarnessSettingsPane.kt",
+        "app/src/main/java/dev/ocodex/ui/settings/SettingsScreen.kt",
+        "app/src/test/java/dev/ocodex/OpencodeXEngineTest.kt"
+      ]
     }
   ],
   "lastUpdated": "2026-12-10",
-  "currentVersion": "4.5.1"
+  "currentVersion": "4.5.2"
 }
