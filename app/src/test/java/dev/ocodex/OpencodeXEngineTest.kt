@@ -6,9 +6,12 @@ import androidx.compose.ui.graphics.Color
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.ByoakDirectConfig
+import dev.ocodex.engine.ByoakHarnessLogger
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
 import dev.ocodex.engine.LocalNetworkProxy
+import dev.ocodex.engine.LogLevel
+import dev.ocodex.engine.OpenCodeEngineManager
 import dev.ocodex.engine.ProviderConfig
 import dev.ocodex.engine.RuntimeConfigStore
 import dev.ocodex.engine.RuntimeEnvironment
@@ -289,5 +292,77 @@ class OpencodeXEngineTest {
     assertEquals(DarkOpencodePalette.green, ConnectionIndicatorState.CONNECTED.colorFor(DarkOpencodePalette))
     assertEquals(DarkOpencodePalette.amber, ConnectionIndicatorState.CONNECTING.colorFor(DarkOpencodePalette))
     assertEquals(DarkOpencodePalette.red, ConnectionIndicatorState.DISCONNECTED.colorFor(DarkOpencodePalette))
+  }
+
+  @Test
+  fun `runtime environment isolates BYOAK API keys from OpenCode process environment`() {
+    val ctx = ApplicationProvider.getApplicationContext<Context>()
+    val byoakOnlyConfig =
+        ProviderConfig(
+            anthropicApiKey = "sk-ant-byoak",
+            openAiApiKey = "sk-openai-byoak",
+            geminiApiKey = "AIza-byoak",
+            openRouterApiKey = "sk-or-byoak",
+            groqApiKey = "gsk-byoak",
+            deepseekApiKey = "sk-ds-byoak",
+            xaiApiKey = "xai-byoak",
+            mistralApiKey = "mistral-byoak",
+            togetherApiKey = "together-byoak",
+        )
+
+    val env = RuntimeEnvironment.prepareEnvironment(ctx, proxyPort = 0, config = byoakOnlyConfig)
+    val forbiddenEnvKeys =
+        listOf(
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GROQ_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "XAI_API_KEY",
+            "MISTRAL_API_KEY",
+            "TOGETHER_API_KEY",
+        )
+    for (key in forbiddenEnvKeys) {
+      assertFalse("Expected $key NOT to leak into OpenCode env", env.containsKey(key))
+    }
+    assertTrue(env.containsKey("PREFIX"))
+    assertTrue(env.containsKey("HOME"))
+  }
+
+  @Test
+  fun `byoak harness logger records, formats, bounds, and clears logs independently from OpenCode logs`() {
+    ByoakHarnessLogger.clear()
+    OpenCodeEngineManager.clearLogs()
+
+    ByoakHarnessLogger.info("Harness run started")
+    ByoakHarnessLogger.warn("Key #1 hit 429; rotated to Key #2")
+    ByoakHarnessLogger.error("HTTP 401 unauthorized")
+    ByoakHarnessLogger.stdout("tool:read_file -> ok")
+    ByoakHarnessLogger.info("   ")
+
+    val entries = ByoakHarnessLogger.logs.value
+    assertEquals(4, entries.size)
+    assertEquals(LogLevel.INFO, entries[0].level)
+    assertEquals(LogLevel.WARN, entries[1].level)
+    assertEquals(LogLevel.ERROR, entries[2].level)
+    assertEquals(LogLevel.STDOUT, entries[3].level)
+    assertTrue(OpenCodeEngineManager.snapshot.value.logs.isEmpty())
+
+    val formatted = ByoakHarnessLogger.formatAll()
+    assertTrue(formatted.contains("[INFO] Harness run started"))
+    assertTrue(formatted.contains("[WARN] Key #1 hit 429; rotated to Key #2"))
+    assertTrue(formatted.contains("[ERROR] HTTP 401 unauthorized"))
+    assertTrue(formatted.contains("[STDOUT] tool:read_file -> ok"))
+
+    // Verify rolling buffer cap (300 entries)
+    repeat(320) { idx -> ByoakHarnessLogger.info("event-$idx") }
+    assertEquals(300, ByoakHarnessLogger.logs.value.size)
+    assertEquals("event-319", ByoakHarnessLogger.logs.value.last().message)
+
+    ByoakHarnessLogger.clear()
+    assertTrue(ByoakHarnessLogger.logs.value.isEmpty())
+    assertEquals("(no BYOAK harness logs)", ByoakHarnessLogger.formatAll())
   }
 }

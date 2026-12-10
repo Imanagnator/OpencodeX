@@ -22,6 +22,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Visibility
@@ -51,6 +53,7 @@ import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.ByoakHarnessProfile
 import dev.ocodex.engine.EngineState
+import dev.ocodex.engine.LogLevel
 import dev.ocodex.engine.RuntimeEnvironment
 import dev.ocodex.ui.ChatUiState
 import dev.ocodex.ui.chat.AgentIconBadge
@@ -95,8 +98,11 @@ fun ByoakHarnessSettingsPane(
     onSetByoakModel: (String) -> Unit,
     onFetchByoakModels: () -> Unit,
     onAddApiKey: (String, String) -> Unit,
+    onRemoveApiKey: (String) -> Unit,
     onAddCustomProvider: (String, String, String, String, String) -> Unit,
     onRemoveCustomProvider: (String) -> Unit,
+    onCopyHarnessLogs: () -> Unit,
+    onClearHarnessLogs: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   var selectedId by rememberSaveable { mutableStateOf("") }
@@ -688,6 +694,50 @@ fun ByoakHarnessSettingsPane(
       },
       modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
   )
+  val savedByoakKeys =
+      listOf(
+          "openai" to state.providerConfig.openAiApiKey,
+          "groq" to state.providerConfig.groqApiKey,
+          "deepseek" to state.providerConfig.deepseekApiKey,
+          "xai" to state.providerConfig.xaiApiKey,
+          "mistral" to state.providerConfig.mistralApiKey,
+          "together" to state.providerConfig.togetherApiKey,
+          "openrouter" to state.providerConfig.openRouterApiKey,
+          "gemini" to state.providerConfig.geminiApiKey,
+          "anthropic" to state.providerConfig.anthropicApiKey,
+      ).filter { it.second.isNotBlank() }
+  if (savedByoakKeys.isNotEmpty()) {
+    Text(
+        text = "${savedByoakKeys.size} saved BYOAK key(s) · isolated from OpenCode",
+        style = MonoPillStyle,
+        color = palette.muted,
+        modifier = Modifier.padding(top = 8.dp),
+    )
+    savedByoakKeys.forEach { (provider, key) ->
+      Row(
+          modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(Icons.Filled.Key, contentDescription = null, tint = palette.green, modifier = Modifier.size(13.dp))
+        Text(
+            text = "$provider — ${maskKey(key)}",
+            style = MonoPillStyle,
+            color = palette.textDim,
+            modifier = Modifier.padding(start = 8.dp).weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        IconButtonLike(onClick = { onRemoveApiKey(provider) }) {
+          Icon(
+              Icons.Outlined.Delete,
+              contentDescription = "Remove $provider BYOAK key",
+              tint = palette.faint,
+              modifier = Modifier.size(14.dp),
+          )
+        }
+      }
+    }
+  }
 
   // ── Custom OpenAI-compatible BYOAK endpoints ──
   SettingsSection("Custom BYOAK API endpoints")
@@ -806,5 +856,54 @@ fun ByoakHarnessSettingsPane(
         )
       }
     }
+  }
+
+  // ── Dedicated BYOAK Harness Logs (isolated from OpenCode engine logs) ──
+  SettingsSection("BYOAK harness logs (${state.harnessLogs.size})")
+  if (state.harnessLogs.isNotEmpty()) {
+    Column(
+        modifier =
+            Modifier.fillMaxWidth()
+                .height(150.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(palette.codeBg)
+                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+      state.harnessLogs.takeLast(80).forEach { entry ->
+        Text(
+            text = "[${entry.level.name.take(1)}] ${entry.message}",
+            style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 9.5.sp, lineHeight = 13.sp),
+            color =
+                when (entry.level) {
+                  LogLevel.ERROR -> palette.red
+                  LogLevel.WARN -> palette.amber
+                  LogLevel.STDOUT -> palette.textDim
+                  LogLevel.INFO -> palette.muted
+                },
+        )
+      }
+    }
+  } else {
+    Text(
+        text = "No BYOAK harness logs recorded yet. Runs, tool calls, model fetches, and key rotations appear here.",
+        style = MonoPillStyle,
+        color = palette.faint,
+    )
+  }
+  Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+    SecondaryButton(
+        label = "Copy logs",
+        icon = Icons.Outlined.ContentCopy,
+        onClick = onCopyHarnessLogs,
+        modifier = Modifier.weight(1f),
+    )
+    SecondaryButton(
+        label = "Clear",
+        icon = Icons.Outlined.Close,
+        onClick = onClearHarnessLogs,
+        modifier = Modifier.weight(1f),
+    )
   }
 }

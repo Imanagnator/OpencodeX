@@ -104,12 +104,15 @@ fun SettingsScreen(
     onSaveRemoteUrl: (String) -> Unit,
     onSaveRemotePassword: (String) -> Unit,
     onAddApiKey: (String, String) -> Unit,
+    onRemoveApiKey: (String) -> Unit,
     onAddCustomProvider: (String, String, String, String, String) -> Unit,
     onRemoveCustomProvider: (String) -> Unit,
     onReplayIntro: () -> Unit,
     onDeleteCredential: (String) -> Unit,
     onCopyLogs: () -> Unit,
     onClearLogs: () -> Unit,
+    onCopyHarnessLogs: () -> Unit,
+    onClearHarnessLogs: () -> Unit,
     onResetAll: () -> Unit,
     onExitApp: () -> Unit,
     onAddHarnessProfile: (name: String, providerId: String, customBaseUrl: String, providerType: String) -> Unit,
@@ -140,12 +143,13 @@ fun SettingsScreen(
     Row(modifier = Modifier.fillMaxSize()) {
       // ── Left: Dedicated window for the chosen Settings category ──
       Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-        // Window header displaying full icon + name + subtitle of the chosen category
+        // Window header displaying full icon + name + subtitle (64dp tall, flush with top right-rail box)
         Row(
             modifier =
                 Modifier.fillMaxWidth()
+                    .height(64.dp)
                     .background(palette.surface)
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
           CategoryGlyph(category = selectedCategory, active = true, size = 30.dp)
@@ -244,8 +248,11 @@ fun SettingsScreen(
                     onSetByoakModel = onSetByoakModel,
                     onFetchByoakModels = onFetchByoakModels,
                     onAddApiKey = onAddApiKey,
+                    onRemoveApiKey = onRemoveApiKey,
                     onAddCustomProvider = onAddCustomProvider,
                     onRemoveCustomProvider = onRemoveCustomProvider,
+                    onCopyHarnessLogs = onCopyHarnessLogs,
+                    onClearHarnessLogs = onClearHarnessLogs,
                 )
               }
             }
@@ -276,7 +283,7 @@ fun SettingsScreen(
           Box(
               modifier =
                   Modifier.fillMaxWidth()
-                      .height(96.dp)
+                      .height(64.dp)
                       .background(bg)
                       .semantics {
                         contentDescription = category.windowTitle

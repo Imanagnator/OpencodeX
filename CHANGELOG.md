@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.5.2] - 2026-12-10
+
+### Fixed
+- **Right-side Settings icon boxes are now crisp compact squares (`64dp × 64dp`) aligned flush with the `64dp` left header bar.** Eliminated the elongated `96dp` vertical stretch so the top right-rail square matches the left window header height cleanly.
+- **Strict backend isolation of BYOAK API keys from OpenCode.** Saving or deleting a BYOAK provider API key or custom BYOAK endpoint no longer registers live credentials onto the OpenCode server (`createApiKeyCredential`), no longer restarts the OpenCode engine, and no longer injects BYOAK keys (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, etc.) into OpenCode's environment — eliminating cross-leakage into `OpenCode server credentials` and stale-key `401` background poll errors in OpenCode.
+
+### Added
+- **Dedicated BYOAK Harness Logger (`ByoakHarnessLogger`) & live log console in BYOAK Settings.** Records BYOAK mode switches, bridge-only runtime boots, agent profile changes, key pool additions/removals, dynamic model fetches, harness runs, tool calls/results, key rotations (moved out of OpenCode logs), user stops, and errors in a dedicated scrollable console with **Copy logs** and **Clear** buttons.
+- **Saved BYOAK provider key list with remove buttons.** Saved BYOAK provider keys are now listed (masked) directly inside **Settings → BYOAK Harness** with individual delete buttons so users can cleanly remove expired or unwanted keys anytime.
+
 ## [4.5.1] - 2026-12-10
 
 ### Improved

@@ -250,21 +250,9 @@ object RuntimeEnvironment {
       env["NO_PROXY"] = "127.0.0.1,localhost"
     }
 
-    if (config.anthropicApiKey.isNotBlank()) env["ANTHROPIC_API_KEY"] = config.anthropicApiKey
-    if (config.openAiApiKey.isNotBlank()) env["OPENAI_API_KEY"] = config.openAiApiKey
-    if (config.geminiApiKey.isNotBlank()) {
-      env["GOOGLE_GENERATIVE_AI_API_KEY"] = config.geminiApiKey
-      env["GEMINI_API_KEY"] = config.geminiApiKey
-    }
-    if (config.openRouterApiKey.isNotBlank()) env["OPENROUTER_API_KEY"] = config.openRouterApiKey
-    // v4.2.0 BYOAK: the extended well-known provider set. OpenCode resolves the
-    // provider's credential from these standard env-var names at startup.
-    if (config.groqApiKey.isNotBlank()) env["GROQ_API_KEY"] = config.groqApiKey
-    if (config.deepseekApiKey.isNotBlank()) env["DEEPSEEK_API_KEY"] = config.deepseekApiKey
-    if (config.xaiApiKey.isNotBlank()) env["XAI_API_KEY"] = config.xaiApiKey
-    if (config.mistralApiKey.isNotBlank()) env["MISTRAL_API_KEY"] = config.mistralApiKey
-    if (config.togetherApiKey.isNotBlank()) env["TOGETHER_API_KEY"] = config.togetherApiKey
-
+    // v4.5.2: BYOAK API keys (ProviderConfig.*ApiKey and ByoakHarnessProfile.keys) are
+    // strictly isolated to the BYOAK system and are NOT injected into the OpenCode engine
+    // environment, preventing cross-leakage and stale-key 401 errors inside OpenCode.
     return env
   }
 

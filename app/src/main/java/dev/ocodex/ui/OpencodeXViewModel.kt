@@ -13,7 +13,9 @@ import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AiProviderEntry
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.ByoakDirectConfig
+import dev.ocodex.engine.ByoakHarnessLogger
 import dev.ocodex.engine.ByoakHarnessProfile
+import dev.ocodex.engine.EngineLogEntry
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
 import dev.ocodex.engine.LogLevel
@@ -186,6 +188,7 @@ data class ChatUiState(
     val harnessThreads: Map<String, List<OpenCodeMessage>> = emptyMap(),
     val harnessBusy: Set<String> = emptySet(),
     val harnessModelOptions: Map<String, List<String>> = emptyMap(),
+    val harnessLogs: List<EngineLogEntry> = emptyList(),
     val toastMessage: String? = null,
     val toastIsError: Boolean = false,
     val activePanel: ActivePanel = ActivePanel.NONE,
@@ -408,6 +411,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       }
     }
 
+    viewModelScope.launch {
+      ByoakHarnessLogger.logs.collectLatest { entries ->
+        _uiState.update { it.copy(harnessLogs = entries) }
+      }
+    }
+
     // If setup already completed previously (or remote server configured), auto-boot immediately!
     val diag = OpenCodeEngineManager.snapshot.value.diagnostics
     if (saved.remoteServerUrl.isNotBlank()) {
@@ -604,6 +613,16 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   fun copyEngineLogs() {
     val logs = _uiState.value.engine.logs.joinToString("\n") { "[${it.level}] ${it.message}" }
     copyToClipboard("OpencodeX Engine Logs", logs.ifEmpty { "(no logs)" }, "Engine logs copied")
+  }
+
+  fun copyHarnessLogs() {
+    val logs = ByoakHarnessLogger.formatAll(_uiState.value.harnessLogs)
+    copyToClipboard("OpencodeX BYOAK Harness Logs", logs, "BYOAK logs copied")
+  }
+
+  fun clearHarnessLogs() {
+    ByoakHarnessLogger.clear()
+    showToast("BYOAK harness logs cleared")
   }
 
   fun saveRemoteUrl(remoteUrl: String) {
@@ -1408,6 +1427,10 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         AgentMode.OPENCODE -> showToast("OpenCode agent (default) — the full coding engine answers")
         AgentMode.BYOAK_HARNESS -> {
           val profile = _uiState.value.activeHarnessProfile
+          ByoakHarnessLogger.info(
+              if (profile == null) "Switched to BYOAK Harness mode (no agent profile configured yet)"
+              else "Switched to BYOAK Harness mode — active agent: ${profile.displayName} (${profile.providerId}/${profile.model.ifBlank { "no model" }}, ${profile.keyCount} keys)",
+          )
           showToast(
               if (profile == null) "BYOAK agent harness — create an agent in Settings → BYOAK harness"
               else "BYOAK agent harness — ${profile.displayName} · ${profile.model.ifBlank { "pick a model" }}",
@@ -1415,15 +1438,26 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           // Boot the bridge-only harness runtime (no 50s OpenCode wait) so the
           // first send is ready immediately.
           if (!OpenCodeEngineManager.isEngineAlive()) {
-            withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
+            ByoakHarnessLogger.info("Starting local Go bridge runtime for BYOAK Harness (127.0.0.1:${BuildConfig.BRIDGE_PORT})…")
+            val ok = withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
+            if (ok) {
+              ByoakHarnessLogger.info("BYOAK bridge runtime ready on 127.0.0.1:${BuildConfig.BRIDGE_PORT}")
+            } else {
+              ByoakHarnessLogger.error("Failed to start local Go bridge runtime for BYOAK Harness")
+            }
           }
         }
-        AgentMode.BYOAK_DIRECT ->
+        AgentMode.BYOAK_DIRECT -> {
+            ByoakHarnessLogger.info(
+                if (resolved == null) "Switched to BYOAK Direct mode (pick provider & model)"
+                else "Switched to BYOAK Direct mode — ${resolved.displayName} · ${resolved.model}",
+            )
             if (resolved == null) {
               showToast("BYOAK direct chat — now pick a provider & model below")
             } else {
               showToast("BYOAK direct chat — ${resolved.displayName} · ${resolved.model}")
             }
+        }
       }
     }
   }
@@ -1531,6 +1565,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         )
     commitHarnessProfiles(profiles + profile)
     setActiveHarnessProfile(id)
+    ByoakHarnessLogger.info("Created BYOAK agent \"${profile.displayName}\" (${profile.providerId}, dialect=${profile.providerType})")
     showToast("Agent \"${profile.displayName}\" created — add API keys next")
   }
 
@@ -1539,10 +1574,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       showToast("Stop the running agent first", isError = true)
       return
     }
+    val removed = _uiState.value.harnessProfiles.firstOrNull { it.id == id }
     val profiles = _uiState.value.harnessProfiles.filterNot { it.id == id }
     _uiState.update { it.copy(harnessThreads = it.harnessThreads - id, harnessModelOptions = it.harnessModelOptions - id) }
     commitHarnessProfiles(profiles)
     configStore.setActiveHarnessProfileId(_uiState.value.activeHarnessProfileId)
+    ByoakHarnessLogger.info("Deleted BYOAK agent \"${removed?.displayName ?: id}\"")
     showToast("Agent deleted")
   }
 
@@ -1552,6 +1589,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(activeHarnessProfileId = id, drawerOpen = false) }
     configStore.setActiveHarnessProfileId(id)
     val p = _uiState.value.harnessProfiles.first { it.id == id }
+    ByoakHarnessLogger.info("Active BYOAK agent set to \"${p.displayName}\" (${p.providerId}/${p.model.ifBlank { "no model" }})")
     showToast("${p.displayName} is now the active agent")
   }
 
@@ -1570,6 +1608,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       )
     }
     _uiState.update { it.copy(harnessModelOptions = it.harnessModelOptions - id) }
+    ByoakHarnessLogger.info("Agent $id provider changed to ${providerId.trim().lowercase()}")
   }
 
   fun setHarnessCustomBaseUrl(id: String, url: String) {
@@ -1579,13 +1618,21 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       return
     }
     updateHarnessProfile(id) { it.copy(customBaseUrl = clean, baseUrl = clean) }
+    ByoakHarnessLogger.info("Agent $id custom base URL updated to $clean")
   }
 
-  fun setHarnessModel(id: String, model: String) = updateHarnessProfile(id) { it.copy(model = model.trim()) }
+  fun setHarnessModel(id: String, model: String) {
+    val clean = model.trim()
+    updateHarnessProfile(id) { it.copy(model = clean) }
+    ByoakHarnessLogger.info("Agent $id model set to $clean")
+  }
 
   fun setHarnessSystemPrompt(id: String, prompt: String) = updateHarnessProfile(id) { it.copy(systemPrompt = prompt.trim()) }
 
-  fun setHarnessToolsEnabled(id: String, enabled: Boolean) = updateHarnessProfile(id) { it.copy(toolsEnabled = enabled) }
+  fun setHarnessToolsEnabled(id: String, enabled: Boolean) {
+    updateHarnessProfile(id) { it.copy(toolsEnabled = enabled) }
+    ByoakHarnessLogger.info("Agent $id tools ${if (enabled) "enabled" else "disabled"}")
+  }
 
   /** + icon: adds one API key to the pool (max 12; duplicates ignored). */
   fun addHarnessKey(id: String, rawKey: String) {
@@ -1610,10 +1657,15 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       }
     }
     when {
-      overLimit -> showToast("Key pool is full (max ${ByoakHarnessProfile.MAX_KEYS})", isError = true)
+      overLimit -> {
+        ByoakHarnessLogger.warn("Key pool full for agent $id (max ${ByoakHarnessProfile.MAX_KEYS})")
+        showToast("Key pool is full (max ${ByoakHarnessProfile.MAX_KEYS})", isError = true)
+      }
       duplicate -> showToast("That key is already in this pool", isError = true)
       else -> {
-        val n = _uiState.value.harnessProfiles.firstOrNull { it.id == id }?.keyCount ?: 0
+        val prof = _uiState.value.harnessProfiles.firstOrNull { it.id == id }
+        val n = prof?.keyCount ?: 0
+        ByoakHarnessLogger.info("Added key #$n to \"${prof?.displayName ?: id}\" key pool ($n/${ByoakHarnessProfile.MAX_KEYS})")
         showToast("Key $n saved — auto-rotation ready (${n}/${ByoakHarnessProfile.MAX_KEYS})")
       }
     }
@@ -1621,7 +1673,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   /** Removes the key at [index] from the pool. */
   fun removeHarnessKey(id: String, index: Int) {
+    val prof = _uiState.value.harnessProfiles.firstOrNull { it.id == id }
     updateHarnessProfile(id) { p -> p.copy(keys = p.keys.filterIndexed { i, _ -> i != index }) }
+    ByoakHarnessLogger.info("Removed key #${index + 1} from \"${prof?.displayName ?: id}\" key pool")
     showToast("Key ${index + 1} removed")
   }
 
@@ -1667,9 +1721,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       return
     }
     viewModelScope.launch {
+      ByoakHarnessLogger.info("Fetching models for \"${profile.displayName}\" (${profile.providerId} @ ${profile.baseUrl})…")
       if (!OpenCodeEngineManager.isEngineAlive()) {
+        ByoakHarnessLogger.info("Booting BYOAK bridge runtime on demand…")
         val ok = withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
         if (!ok) {
+          ByoakHarnessLogger.error("Could not start BYOAK bridge runtime for model fetch")
           showToast("Could not start the harness runtime", isError = true)
           return@launch
         }
@@ -1681,9 +1738,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       result
           .onSuccess { ids ->
             _uiState.update { it.copy(harnessModelOptions = it.harnessModelOptions + (profileId to ids)) }
+            ByoakHarnessLogger.info("Fetched ${ids.size} models for \"${profile.displayName}\" (${profile.providerId})")
             showToast("${ids.size} models fetched — tap one to use it")
           }
           .onFailure { e ->
+            ByoakHarnessLogger.error("Model fetch failed for \"${profile.displayName}\": ${e.message ?: "unknown error"}")
             showToast("Could not list models: ${e.message ?: "unknown error"} — type the model ID manually", isError = true)
           }
     }
@@ -1799,6 +1858,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       harnessClients[profileId] = client
 
       val workspaceDir = _uiState.value.activeWorkspacePath.ifBlank { RuntimeEnvironment.harnessWorkspaceDir(appContext) }
+      ByoakHarnessLogger.info(
+          "Run started · agent=\"${profile.displayName}\" · ${profile.providerId}/${profile.model} · ${profile.keyCount} key(s) · tools=${profile.toolsEnabled}",
+      )
       val result =
           withContext(Dispatchers.IO) {
             client.run(
@@ -1811,43 +1873,53 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
                       buffer.append(e.delta)
                       flushBuffer(force = false)
                     }
-                    is HarnessEvent.ToolCall ->
-                        updateHarnessMessage(profileId, assistantId) { msg ->
-                          msg.copy(
-                              parts = msg.parts +
-                                  OpenCodeAssistantPart.ToolPart(
-                                      id = e.id,
-                                      name = e.name,
-                                      status = ToolRunStatus.RUNNING,
-                                      inputSummary = e.inputJson.take(160),
-                                      rawInputJson = e.inputJson,
-                                      createdMs = System.currentTimeMillis(),
-                                  )
-                          )
-                        }
-                    is HarnessEvent.ToolResult ->
-                        updateHarnessMessage(profileId, assistantId) { msg ->
-                          msg.copy(
-                              parts = msg.parts.map { p ->
-                                if (p is OpenCodeAssistantPart.ToolPart && p.id == e.id) {
-                                  p.copy(
-                                      status = if (e.isError) ToolRunStatus.ERROR else ToolRunStatus.COMPLETED,
-                                      outputSummary = e.output,
-                                      errorMessage = if (e.isError) e.output.take(240) else null,
-                                      completedMs = System.currentTimeMillis(),
-                                  )
-                                } else p
-                              }
-                          )
-                        }
+                    is HarnessEvent.ToolCall -> {
+                      ByoakHarnessLogger.stdout("[${profile.displayName}] tool call: ${e.name} ${e.inputJson.take(100)}")
+                      updateHarnessMessage(profileId, assistantId) { msg ->
+                        msg.copy(
+                            parts = msg.parts +
+                                OpenCodeAssistantPart.ToolPart(
+                                    id = e.id,
+                                    name = e.name,
+                                    status = ToolRunStatus.RUNNING,
+                                    inputSummary = e.inputJson.take(160),
+                                    rawInputJson = e.inputJson,
+                                    createdMs = System.currentTimeMillis(),
+                                )
+                        )
+                      }
+                    }
+                    is HarnessEvent.ToolResult -> {
+                      if (e.isError) {
+                        ByoakHarnessLogger.warn("[${profile.displayName}] tool error (${e.id.take(8)}): ${e.output.take(160)}")
+                      } else {
+                        ByoakHarnessLogger.stdout("[${profile.displayName}] tool ok (${e.id.take(8)}): ${e.output.take(100)}")
+                      }
+                      updateHarnessMessage(profileId, assistantId) { msg ->
+                        msg.copy(
+                            parts = msg.parts.map { p ->
+                              if (p is OpenCodeAssistantPart.ToolPart && p.id == e.id) {
+                                p.copy(
+                                    status = if (e.isError) ToolRunStatus.ERROR else ToolRunStatus.COMPLETED,
+                                    outputSummary = e.output,
+                                    errorMessage = if (e.isError) e.output.take(240) else null,
+                                    completedMs = System.currentTimeMillis(),
+                                )
+                              } else p
+                            }
+                        )
+                      }
+                    }
                     is HarnessEvent.KeyRotation -> {
-                      OpenCodeEngineManager.appendLog(
-                          LogLevel.INFO,
-                          "Harness key rotation: key #${e.fromKey} ${e.reason} — switching to key #${e.toKey}",
+                      ByoakHarnessLogger.warn(
+                          "[${profile.displayName}] key rotation: key #${e.fromKey} ${e.reason} → switching to key #${e.toKey}",
                       )
                       showToast("Key #${e.fromKey} hit a ${if (e.reason == "auth") "bad key" else "rate limit"} — switched to key #${e.toKey}")
                     }
-                    is HarnessEvent.Notice -> showToast(e.text)
+                    is HarnessEvent.Notice -> {
+                      ByoakHarnessLogger.info("[${profile.displayName}] ${e.text}")
+                      showToast(e.text)
+                    }
                     else -> Unit // run_started / turn / done are cosmetic only
                   }
                 },
@@ -1862,7 +1934,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         )
       }
       result
-          .onSuccess { /* deltas already painted the reply into the thread */ }
+          .onSuccess {
+            ByoakHarnessLogger.info("Run finished · agent=\"${profile.displayName}\" (${profile.providerId}/${profile.model})")
+          }
           .onFailure { err ->
             val stoppedByUser = err.message?.contains("Stopped by user") == true
             val assistantBlank =
@@ -1877,8 +1951,10 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               }
             }
             if (stoppedByUser) {
+              ByoakHarnessLogger.warn("Run stopped by user · agent=\"${profile.displayName}\"")
               showToast("Stopped")
             } else {
+              ByoakHarnessLogger.error("Run failed · agent=\"${profile.displayName}\": ${err.message ?: "unknown error"}")
               showToast("Harness run failed: ${err.message ?: "unknown error"}", isError = true)
             }
           }
@@ -2011,7 +2087,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     restartLocalEngine()
   }
 
-  fun addProviderApiKey(integrationId: String, apiKey: String, label: String) {
+  /**
+   * Saves a BYOAK provider API key strictly inside the BYOAK local store.
+   * v4.5.2: NEVER registers keys onto the OpenCode server and NEVER restarts the
+   * OpenCode engine — OpenCode and BYOAK are strictly isolated.
+   */
+  fun addProviderApiKey(integrationId: String, apiKey: String, @Suppress("UNUSED_PARAMETER") label: String) {
     val cleanProvider = integrationId.trim().lowercase()
     val cleanKey = apiKey.trim()
     if (cleanProvider.isBlank() || cleanKey.isBlank()) {
@@ -2019,10 +2100,6 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       return
     }
     viewModelScope.launch {
-      // 1) Persist locally FIRST. The env-var injection at engine boot is the
-      //    guaranteed delivery path into the model providers — it must never be
-      //    lost because a live HTTP call below failed (that ordering gap was a
-      //    real token-wasting trap: the key silently never reached the engine).
       val cur = _uiState.value.providerConfig
       val next =
           when (cleanProvider) {
@@ -2039,42 +2116,35 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           }
       configStore.save(next)
       _uiState.update { it.copy(providerConfig = next) }
-      // v4.2.2: the key may complete a BYOAK direct provider — re-resolve.
       resolveByoakConfig()
+      ByoakHarnessLogger.info("Saved BYOAK provider key for $cleanProvider (isolated from OpenCode)")
+      showToast("Saved BYOAK key for $cleanProvider")
+    }
+  }
 
-      // 2) Best-effort live registration on the running server so it is listed
-      //    under credentials. Failure is non-fatal and reported honestly.
-      var registeredLive = false
-      var serverNote = ""
-      if (_uiState.value.isServerConnected) {
-        runCatching {
-          apiClient.createApiKeyCredential(
-              integrationID = cleanProvider,
-              apiKey = cleanKey,
-              label = label.ifBlank { cleanProvider },
-          )
-        }
-            .onSuccess {
-              registeredLive = true
-              reloadCatalog()
-            }
-            .onFailure { serverNote = " · live registration failed, but the key is saved" }
-      }
-
-      // 3) If the engine is already running and idle, reboot it now so the key
-      //    takes effect immediately instead of "the next time you open the app".
-      val running = _uiState.value.engine.state is EngineState.Running
-      if (running && _uiState.value.isSessionBusy) {
-        showToast("Saved key for $cleanProvider — it applies after the current reply finishes")
-        return@launch
-      }
-      if (running) {
-        showToast("Saved key for $cleanProvider — restarting engine…")
-        restartLocalEngine()
-        return@launch
-      }
-      val suffix = if (registeredLive) " · registered live" else if (serverNote.isBlank()) " · applies on engine start" else serverNote
-      showToast("Saved key for $cleanProvider$suffix")
+  /** Removes a saved BYOAK provider API key from local device storage. */
+  fun removeProviderApiKey(integrationId: String) {
+    val cleanProvider = integrationId.trim().lowercase()
+    viewModelScope.launch {
+      val cur = _uiState.value.providerConfig
+      val next =
+          when (cleanProvider) {
+            "anthropic" -> cur.copy(anthropicApiKey = "")
+            "openai" -> cur.copy(openAiApiKey = "")
+            "google", "gemini" -> cur.copy(geminiApiKey = "")
+            "openrouter" -> cur.copy(openRouterApiKey = "")
+            "groq" -> cur.copy(groqApiKey = "")
+            "deepseek" -> cur.copy(deepseekApiKey = "")
+            "xai" -> cur.copy(xaiApiKey = "")
+            "mistral" -> cur.copy(mistralApiKey = "")
+            "together" -> cur.copy(togetherApiKey = "")
+            else -> cur
+          }
+      configStore.save(next)
+      _uiState.update { it.copy(providerConfig = next) }
+      resolveByoakConfig()
+      ByoakHarnessLogger.info("Removed BYOAK provider key for $cleanProvider")
+      showToast("Removed BYOAK key for $cleanProvider")
     }
   }
 
@@ -2090,13 +2160,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  // ---- v4.2.0 BYOAK: custom OpenAI-compatible providers ----
+  // ---- BYOAK custom OpenAI-compatible endpoints (isolated from OpenCode restart) ----
 
   private fun refreshCustomProviders() {
     viewModelScope.launch {
       val list = withContext(Dispatchers.IO) { RuntimeEnvironment.readCustomAiProviders(appContext) }
       _uiState.update { it.copy(customProviders = list) }
-      // v4.2.2: provider list changed → the BYOAK direct target may now exist.
       resolveByoakConfig()
     }
   }
@@ -2127,10 +2196,13 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       result
           .onSuccess {
             refreshCustomProviders()
-            maybeApplyProviderChanges()
-            showToast("Provider ${providerId.trim().lowercase()} saved")
+            ByoakHarnessLogger.info("Saved custom BYOAK endpoint \"${providerId.trim().lowercase()}\" (${baseUrl.trim()})")
+            showToast("BYOAK endpoint ${providerId.trim().lowercase()} saved")
           }
-          .onFailure { e -> showToast(e.message ?: "Could not save provider", isError = true) }
+          .onFailure { e ->
+            ByoakHarnessLogger.error("Failed to save custom BYOAK endpoint: ${e.message ?: "unknown error"}")
+            showToast(e.message ?: "Could not save provider", isError = true)
+          }
     }
   }
 
@@ -2141,10 +2213,13 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       result
           .onSuccess {
             refreshCustomProviders()
-            maybeApplyProviderChanges()
-            showToast("Provider removed")
+            ByoakHarnessLogger.info("Removed custom BYOAK endpoint \"$providerId\"")
+            showToast("BYOAK endpoint removed")
           }
-          .onFailure { e -> showToast("Remove failed: ${e.message ?: "unknown error"}", isError = true) }
+          .onFailure { e ->
+            ByoakHarnessLogger.error("Failed to remove custom BYOAK endpoint \"$providerId\": ${e.message ?: "unknown error"}")
+            showToast("Remove failed: ${e.message ?: "unknown error"}", isError = true)
+          }
     }
   }
 
