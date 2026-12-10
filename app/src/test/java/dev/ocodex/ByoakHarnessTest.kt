@@ -151,7 +151,12 @@ class ByoakHarnessTest {
         )
 
     val conversation = HarnessClient.buildConversation(thread, newText = "now verify it")
-    assertEquals(3, conversation.length())
+    // user text -> assistant (text + tool_use) -> tool_result turn -> new user text
+    assertEquals(4, conversation.length())
+
+    val firstUser = conversation.getJSONObject(0)
+    assertEquals("user", firstUser.getString("role"))
+    assertEquals("make a file", firstUser.getJSONArray("content").getJSONObject(0).getString("text"))
 
     val assistant = conversation.getJSONObject(1)
     assertEquals("assistant", assistant.getString("role"))
@@ -171,9 +176,8 @@ class ByoakHarnessTest {
     assertEquals("toolu_1", resultBlock.getString("tool_use_id"))
     assertTrue(resultBlock.getString("content").contains("Wrote 12 bytes"))
 
-    val finalUser = conversation.getJSONObject(0)
-    assertEquals("user", finalUser.getString("role"))
-    val last = conversation.getJSONObject(conversation.length() - 1)
+    val last = conversation.getJSONObject(3)
+    assertEquals("user", last.getString("role"))
     assertEquals("now verify it", last.getJSONArray("content").getJSONObject(0).getString("text"))
     assertFalse(JSONObject(conversation.toString()).length() == 0)
   }
