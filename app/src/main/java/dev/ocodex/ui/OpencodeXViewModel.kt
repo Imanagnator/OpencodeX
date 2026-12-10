@@ -452,6 +452,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       }
       // The tour drives its own state; nothing to pre-load here.
       ActiveOverlay.WELCOME -> Unit
+      // v4.4.0: the harness setup tab reads live profile state — nothing to
+      // pre-load; the model options arrive via fetchHarnessModels on demand.
+      ActiveOverlay.HARNESS_SETUP -> Unit
       ActiveOverlay.NONE -> Unit
     }
   }

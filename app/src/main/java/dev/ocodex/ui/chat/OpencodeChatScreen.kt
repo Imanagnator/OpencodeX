@@ -538,7 +538,8 @@ fun OpencodeChatScreen(
     ActiveOverlay.HARNESS_SETUP -> {
       HarnessSetupSheet(
           state = state,
-          onDismiss = viewModel::closeOverlay,
+          // The harness tab is a sub-tab of Settings: closing returns there.
+          onDismiss = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
           onAddProfile = viewModel::addHarnessProfile,
           onDeleteProfile = viewModel::deleteHarnessProfile,
           onSelectProfile = viewModel::setActiveHarnessProfile,
