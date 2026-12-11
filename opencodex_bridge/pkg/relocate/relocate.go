@@ -193,7 +193,11 @@ func MainPatchPrefix(args []string, stdout, stderr io.Writer) int {
 	newB := []byte(*to)
 	totalPatched := 0
 	for _, root := range targets {
-		n, err := PatchDirectory(root, oldB, newB, *skipHome)
+		// v4.5.4 (P2-5): log EVERY patched file so silent mass-rewrites of
+		// $PREFIX contents become auditable.
+		n, err := PatchDirectoryLogged(root, oldB, newB, *skipHome, func(path string) {
+			_, _ = fmt.Fprintf(stdout, "OpencodeX patch-prefix: patched %s\n", path)
+		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "patch-prefix: %s: %v\n", root, err)
 			return 1
@@ -206,9 +210,64 @@ func MainPatchPrefix(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// ownedFileSet reads the dpkg database under <root>/var/lib/dpkg/info/*.list
+// and returns the set of package-owned paths relative to root (v4.5.4 P2-5).
+// List lines carry absolute pre-relocation paths (`/data/data/com.termux/files/usr/bin/ls`)
+// or post-relocation ones (`/data/data/dev.ocodex/files/usr/bin/ls`); the
+// mapping keeps everything after the first `/files/usr/` marker so both forms
+// resolve to the same root-relative path. foundAny is false when the info
+// directory has no *.list files at all (fresh bootstrap edge) — callers fall
+// back to the full walk in that case so the post-update self-heal keeps working.
+func ownedFileSet(root string) (set map[string]bool, foundAny bool) {
+	set = make(map[string]bool)
+	infoDir := filepath.Join(root, "var", "lib", "dpkg", "info")
+	entries, err := os.ReadDir(infoDir)
+	if err != nil {
+		return set, false
+	}
+	const marker = "/files/usr/"
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".list") {
+			continue
+		}
+		foundAny = true
+		data, err := os.ReadFile(filepath.Join(infoDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimRight(strings.TrimSpace(line), "/")
+			if line == "" {
+				continue
+			}
+			idx := strings.Index(line, marker)
+			if idx < 0 {
+				continue // $HOME file, /system path, etc. — nothing to map
+			}
+			rel := filepath.ToSlash(filepath.Clean(line[idx+len(marker):]))
+			if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+				continue
+			}
+			set[rel] = true
+		}
+	}
+	return set, foundAny && len(set) > 0
+}
+
 // PatchDirectory walks root and replaces oldPkg->newPkg in file contents and symlink targets,
 // skipping skipPrefix (e.g. $HOME) and zip-based extensions.
 func PatchDirectory(root string, oldPkg, newPkg []byte, skipPrefix string) (int, error) {
+	return PatchDirectoryLogged(root, oldPkg, newPkg, skipPrefix, nil)
+}
+
+// PatchDirectoryLogged is PatchDirectory with an optional per-path logger and
+// the v4.5.4 (P2-5) dpkg-ownership filter: when the prefix has a dpkg info
+// database, ONLY package-owned files are rewritten — a user file under $PREFIX
+// that happens to contain the source package string is no longer silently
+// modified. When the database has no *.list files at all (fresh bootstrap),
+// the walk falls back to the historical full-prefix behavior so the post-app-
+// update self-heal still relocates the base system.
+func PatchDirectoryLogged(root string, oldPkg, newPkg []byte, skipPrefix string, onPatch func(path string)) (int, error) {
 	if len(oldPkg) == 0 || len(oldPkg) != len(newPkg) {
 		return 0, errors.New("oldPkg and newPkg must have equal non-zero length")
 	}
@@ -218,6 +277,8 @@ func PatchDirectory(root string, oldPkg, newPkg []byte, skipPrefix string) (int,
 	}
 	oldStr := string(oldPkg)
 	newStr := string(newPkg)
+
+	owned, haveOwned := ownedFileSet(root)
 
 	var patched int
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
@@ -238,6 +299,17 @@ func PatchDirectory(root string, oldPkg, newPkg []byte, skipPrefix string) (int,
 			}
 			return nil
 		}
+		// v4.5.4 (P2-5): package-ownership filter. Only dpkg-owned paths are
+		// candidates for rewriting when the database is available.
+		if haveOwned {
+			rel, relErr := filepath.Rel(filepath.Clean(root), clean)
+			if relErr != nil {
+				return nil
+			}
+			if !owned[filepath.ToSlash(rel)] {
+				return nil
+			}
+		}
 		info, err := os.Lstat(path)
 		if err != nil {
 			return nil
@@ -250,6 +322,9 @@ func PatchDirectory(root string, oldPkg, newPkg []byte, skipPrefix string) (int,
 				_ = os.Remove(path)
 				if err := os.Symlink(nextTarget, path); err == nil {
 					patched++
+					if onPatch != nil {
+						onPatch(path + " (symlink -> " + nextTarget + ")")
+					}
 				}
 			}
 			return nil
@@ -282,6 +357,9 @@ func PatchDirectory(root string, oldPkg, newPkg []byte, skipPrefix string) (int,
 			return nil
 		}
 		patched++
+		if onPatch != nil {
+			onPatch(path)
+		}
 		return nil
 	})
 	return patched, err

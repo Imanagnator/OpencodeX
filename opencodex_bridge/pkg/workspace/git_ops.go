@@ -17,7 +17,10 @@ import (
 const (
 	gitDefaultTimeout = 30 * time.Second
 	gitCloneTimeout   = 600 * time.Second
-	gitMaxLogEntries  = 200
+	// gitCloneMaxTimeoutMs rejects over-limit clone timeouts with 400
+	// (v4.5.4 P2-4) instead of silently reverting to gitCloneTimeout.
+	gitCloneMaxTimeoutMs = 900_000
+	gitMaxLogEntries     = 200
 	// maxUntrackedDiffFiles caps how many untracked files get a synthetic
 	// new-file diff in the git panel (keeps responses bounded).
 	maxUntrackedDiffFiles = 20
@@ -163,7 +166,15 @@ func (s *Service) HandleGitClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	timeout := gitCloneTimeout
-	if req.TimeoutMs > 0 && req.TimeoutMs <= 900_000 {
+	if req.TimeoutMs > 0 {
+		// v4.5.4 (P2-4): over-limit timeouts used to silently fall back to the
+		// 600 s default. Reject them with a clear 400 like the exec endpoint.
+		if req.TimeoutMs > gitCloneMaxTimeoutMs {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("timeoutMs %d exceeds the %d ms cap for clone", req.TimeoutMs, gitCloneMaxTimeoutMs),
+			})
+			return
+		}
 		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
 	start := time.Now()

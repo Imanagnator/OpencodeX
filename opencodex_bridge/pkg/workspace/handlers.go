@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -47,6 +48,110 @@ type ExecResponse struct {
 // RAM before truncating (P1-3 hardening: a `yes`-style generator used to buffer
 // its entire output in memory before the response was written).
 const execMaxOutputBytes = 1 << 20 // 1 MiB
+
+// execMaxTimeoutMs is the hard ceiling for the exec endpoint's timeoutMs.
+// Values above it are rejected with 400 (v4.5.4 P2-4) instead of being
+// silently clamped to the 30 s default.
+const execMaxTimeoutMs = 120_000
+
+// Package-install preflight floors (incident report 3.2). A package job that
+// starts below either floor risks the Android low-memory killer taking down
+// the whole app (bridge + OpenCode + UI share one UID).
+const (
+	preflightMinMemAvailableBytes = 800 << 20 // 800 MB
+	preflightMinDiskFreeBytes     = 500 << 20 // 500 MB
+)
+
+// memAvailableBytes reads MemAvailable from /proc/meminfo. The injector keeps
+// the handler testable on dev hosts; zero fallback means "unknown".
+var memAvailableBytes = func() int64 {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "MemAvailable:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
+					return kb * 1024
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// diskFreeBytes reports free bytes of the filesystem holding dir (0 = unknown).
+var diskFreeBytes = func(dir string) int64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0
+	}
+	return int64(st.Bavail) * int64(st.Bsize)
+}
+
+// packageInstallPreflight returns a non-empty refusal reason when command
+// looks like a package-manager install/upgrade and the device is below the
+// safe RAM/disk floors. Normal commands are never blocked. dir is the
+// directory the job would run in (its filesystem is checked for free space).
+func packageInstallPreflight(cmdStr, dir string) string {
+	if !looksLikePackageInstall(cmdStr) {
+		return ""
+	}
+	if mem := memAvailableBytes(); mem > 0 && mem < preflightMinMemAvailableBytes {
+		return fmt.Sprintf(
+			"refusing package install: only %d MB RAM available (needs >= %d MB free). Close other apps, free memory, then retry; a heavy install under memory pressure can get OpencodeX killed by Android",
+			mem/(1<<20), preflightMinMemAvailableBytes/(1<<20))
+	}
+	checkDir := dir
+	if checkDir == "" {
+		checkDir = "/"
+	}
+	if free := diskFreeBytes(checkDir); free > 0 && free < preflightMinDiskFreeBytes {
+		return fmt.Sprintf(
+			"refusing package install: only %d MB disk free (needs >= %d MB). Run `pkg clean` or delete files, then retry",
+			free/(1<<20), preflightMinDiskFreeBytes/(1<<20))
+	}
+	return ""
+}
+
+// looksLikePackageInstall detects package-manager install/upgrade/downgrade
+// invocations (apt, apt-get, pkg, dpkg, npm, pip, pip3, cargo, gem). It scans
+// the raw command text for the binary at a word boundary followed by the
+// install-family subcommand, so `apt-get install -y figlet` matches while
+// `echo apt-get install` (inside a string) still matches conservatively —
+// false positives only cost one cheap resource check.
+func looksLikePackageInstall(cmdStr string) bool {
+	managers := []string{"apt-get", "apt", "pkg", "dpkg", "npm", "pnpm", "yarn", "pip", "pip3", "cargo", "gem"}
+	fields := strings.Fields(cmdStr)
+	for i, f := range fields {
+		base := f
+		if idx := strings.LastIndex(f, "/"); idx >= 0 {
+			base = f[idx+1:]
+		}
+		isManager := false
+		for _, m := range managers {
+			if base == m {
+				isManager = true
+				break
+			}
+		}
+		if !isManager {
+			continue
+		}
+		// Look ahead a few tokens for an install-family word; package
+		// commands put the subcommand early (`apt install`, `npm i pkg`,
+		// `cargo add`, `pip install -q requests`).
+		for j := i + 1; j < len(fields) && j <= i+4; j++ {
+			w := strings.ToLower(fields[j])
+			if w == "install" || w == "add" || w == "-i" || w == "--install" || w == "upgrade" || w == "i" {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // resolveDirErr maps the requested directory onto a concrete, absolute path.
 // An empty request resolves to the active workspace; an explicit request that
@@ -129,8 +234,30 @@ func (s *Service) HandleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	timeout := 30 * time.Second
-	if req.TimeoutMs > 0 && req.TimeoutMs <= 120_000 {
+	if req.TimeoutMs > 0 {
+		// v4.5.4 (P2-4): over-limit timeouts used to be SILENTLY ignored
+		// and fall back to the 30 s default — a caller asking for 5 min
+		// got 30 s without any hint, which is exactly how long package
+		// installs got killed mid-download. Reject over-limit values
+		// with a clear 400 so callers can react.
+		if req.TimeoutMs > execMaxTimeoutMs {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf(
+					"timeoutMs %d exceeds the %d ms cap for this endpoint; split the work or use the package-job flow",
+					req.TimeoutMs, execMaxTimeoutMs),
+			})
+			return
+		}
 		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+
+	// v4.5.4 (incident 3.2): a heavy package install under memory pressure
+	// got the whole app LMK-killed (310 MB apt download + UI + OpenCode +
+	// swap on a 5.4 GB device). Refuse package-manager installs when free
+	// RAM or disk is below a safe floor instead of gambling the runtime.
+	if reason := packageInstallPreflight(cmdStr, dir); reason != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": reason})
+		return
 	}
 
 	// Shared shell resolution (bash -> prefix sh -> system shells) with the

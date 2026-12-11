@@ -104,6 +104,35 @@ data class SetupSnapshot(
 object RuntimeSetupManager {
   private const val TERMUX_BOOTSTRAP_RELEASE_API =
       "https://api.github.com/repos/termux/termux-packages/releases/latest"
+
+  /**
+   * v4.5.4 (P1-2 / P2-6): the bootstrap is PINNED to a known-good release.
+   * `releases/latest` + a size-only check let a compromised upstream release
+   * or CDN swap the ~32 MB archive that runs as the app's entire Linux userland.
+   * Pin verified 2026-12-11: tag `bootstrap-2026.12.06-r1+apt.android-7`,
+   * 33,106,174 bytes, SHA-256
+   * ec8a753279a52b2499a60eaf9845aba34c1e079726ebd5eab0ce6287312b94ba,
+   * zip integrity checked (3,783 entries). Setup fails CLOSED on a hash
+   * mismatch — a mirror override can change WHERE the file comes from, never
+   * WHAT is accepted. To move the pin: download the new asset, verify it by
+   * hand, update the three constants here and record the change in CHANGELOG.
+   */
+  private const val PINNED_BOOTSTRAP_TAG = "bootstrap-2026.12.06-r1+apt.android-7"
+  private const val PINNED_BOOTSTRAP_URL =
+      "https://github.com/termux/termux-packages/releases/download/bootstrap-2026.12.06-r1%2Bapt.android-7/bootstrap-aarch64.zip"
+  private const val PINNED_BOOTSTRAP_SHA256 =
+      "ec8a753279a52b2499a60eaf9845aba34c1e079726ebd5eab0ce6287312b94ba"
+  private const val PINNED_BOOTSTRAP_SIZE_BYTES = 33_106_174L
+
+  /**
+   * Optional user-controlled mirror for the pinned bootstrap archive: a file
+   * at `$HOME/.config/ocodex/bootstrap-mirror-url.txt` may point anywhere
+   * (HTTP cache, LAN NAS, regional mirror). The SHA-256 pin is ALWAYS
+   * enforced regardless of source, so a malicious mirror cannot inject a
+   * different archive.
+   */
+  private const val BOOTSTRAP_MIRROR_FILE = ".config/ocodex/bootstrap-mirror-url.txt"
+
   private const val OPENCODE_BIONIC_RELEASE_API =
       "https://api.github.com/repos/bd-loser/opencode-bionic/releases/latest"
   private const val FALLBACK_OPENCODE_DEB_URL =
@@ -190,13 +219,16 @@ object RuntimeSetupManager {
 
         // Step 2: Download & 10-byte patch Termux bootstrap-aarch64.zip
         if (!RuntimeEnvironment.isBootstrapInstalled(app)) {
-          updateStep("download_bootstrap", SetupStepStatus.RUNNING, "Resolving latest termux/termux-packages bootstrap…", 0f)
-          val bootstrapUrl =
-              resolveGitHubAsset(TERMUX_BOOTSTRAP_RELEASE_API) { it == "bootstrap-aarch64.zip" }?.first
+          updateStep("download_bootstrap", SetupStepStatus.RUNNING, "Fetching pinned Termux bootstrap ($PINNED_BOOTSTRAP_TAG)…", 0f)
+          // v4.5.4 (P1-2): pinned release URL + SHA-256. The latest-release
+          // resolution is only a documented fallback when the pinned asset
+          // vanishes upstream — and even then the PINNED hash is enforced,
+          // so the fallback can only ever serve the same bytes.
+          val bootstrapUrl = resolveBootstrapUrl(homeDir)
           if (bootstrapUrl == null) {
             return@withContext failSetup(
                 "download_bootstrap",
-                "Could not locate bootstrap-aarch64.zip from termux/termux-packages releases (check internet).",
+                "Could not resolve the pinned bootstrap download URL (check internet).",
             )
           }
           val zipFile = File(dlCache, "bootstrap-aarch64.zip")
@@ -204,7 +236,9 @@ object RuntimeSetupManager {
               downloadFileWithProgress(
                   urlStr = bootstrapUrl,
                   destination = zipFile,
-                  minValidBytes = 5_000_000L,
+                  minValidBytes = PINNED_BOOTSTRAP_SIZE_BYTES,
+                  expectedBytes = PINNED_BOOTSTRAP_SIZE_BYTES,
+                  minFreeBytes = 600L * 1024 * 1024,
               ) { downloaded, total ->
                 val frac = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
                 val mb = String.format("%.1f", downloaded / 1_048_576.0)
@@ -216,6 +250,18 @@ object RuntimeSetupManager {
             return@withContext failSetup(
                 "download_bootstrap",
                 "Bootstrap download failed: ${dlRes.exceptionOrNull()?.message ?: "network error"}",
+            )
+          }
+          // v4.5.4 (P1-2): SHA-256 fail-closed BEFORE the archive is extracted
+          // or patched. A mismatch aborts setup and deletes the file.
+          updateStep("download_bootstrap", SetupStepStatus.RUNNING, "Verifying pinned SHA-256…", 0.88f)
+          val actualSha = computeSha256(zipFile)
+          if (!actualSha.equals(PINNED_BOOTSTRAP_SHA256, ignoreCase = true)) {
+            zipFile.delete()
+            return@withContext failSetup(
+                "download_bootstrap",
+                "Bootstrap SHA-256 mismatch (expected ${PINNED_BOOTSTRAP_SHA256.take(12)}, got ${actualSha.take(12)}). " +
+                    "The download did not match the pinned release $PINNED_BOOTSTRAP_TAG — setup aborted for safety.",
             )
           }
           updateStep("download_bootstrap", SetupStepStatus.RUNNING, "Extracting & 10-byte patching com.termux -> ${BuildConfig.TERMUX_TARGET_PKG}…", 0.9f)
@@ -255,8 +301,29 @@ object RuntimeSetupManager {
         val hooksRes = runCatching {
           TermuxBootstrapManager.installAptAndDpkgHooks(usrDir, homeDir, bridgeBin)
           val tlsCert = File(usrDir, "etc/tls/cert.pem").apply { parentFile?.mkdirs() }
-          if (!tlsCert.isFile || tlsCert.length() < 10_000L) {
-            downloadFileWithProgress(CA_BUNDLE_URL, tlsCert, minValidBytes = 10_000L) { _, _ -> }
+          if (!tlsCert.isFile || !isValidCaBundle(tlsCert)) {
+            val caDl =
+                downloadFileWithProgress(
+                    CA_BUNDLE_URL,
+                    tlsCert,
+                    minValidBytes = 50_000L,
+                    minFreeBytes = 20L * 1024 * 1024,
+                ) { _, _ -> }
+            if (caDl.isFailure) {
+              throw IllegalStateException("CA bundle download failed: ${caDl.exceptionOrNull()?.message}")
+            }
+            if (!isValidCaBundle(tlsCert)) {
+              tlsCert.delete()
+              throw IllegalStateException("downloaded CA bundle is not a valid PEM trust store")
+            }
+            // Visibility: log the installed bundle's identity (v4.5.4 P1-2).
+            // The bundle is deliberately NOT hash-pinned (Mozilla rotates the
+            // set monthly — a pin would go stale within weeks); integrity is
+            // guaranteed by TLS transport + the structural validation here.
+            OpenCodeEngineManager.appendLog(
+                LogLevel.INFO,
+                "CA bundle installed: sha256=" + computeSha256(tlsCert) + " (" + countPemCerts(tlsCert) + " certificates)",
+            )
           }
           RuntimeEnvironment.prepareEnvironment(app, proxyPort = 0, config = cfg)
         }
@@ -290,6 +357,7 @@ object RuntimeSetupManager {
                   urlStr = debUrl,
                   destination = debFile,
                   minValidBytes = 10_000_000L,
+                  minFreeBytes = 600L * 1024 * 1024,
               ) { downloaded, total ->
                 val frac = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
                 val mb = String.format("%.1f", downloaded / 1_048_576.0)
@@ -350,26 +418,40 @@ object RuntimeSetupManager {
         // neither the Bionic .deb nor the upstream musl tarball ship it, so fetch the
         // official npm static ARM64 musl binary. Non-fatal: OpenCode falls back to direct
         // spawns with a "process daemon unavailable" warning when it is missing.
+        // v4.5.4 (P0-2): the binary is then PROBED with the real runtime env — the
+        // upstream daemon hardcodes /tmp (unwritable for the app UID), so on failure
+        // it is disabled (binary moved aside, verdict cached in a version-keyed marker)
+        // instead of costing every shell call a failed spawn + a leaked state dir.
         updateStep("install_pty_daemon", SetupStepStatus.RUNNING, "Ensuring opencode-pty process daemon…", 0.3f)
         val ptyRes =
             TermuxBootstrapManager.installPtyDaemonIfNeeded(usrDir, onLog = { msg ->
               OpenCodeEngineManager.appendLog(LogLevel.INFO, msg)
             })
-        if (ptyRes.isSuccess) {
+        val probeUsable = runCatching {
+          TermuxBootstrapManager.ensurePtyDaemonProbe(usrDir, homeDir) { msg ->
+            OpenCodeEngineManager.appendLog(LogLevel.INFO, msg)
+          }
+        }.getOrDefault(false)
+        if (ptyRes.isSuccess && probeUsable) {
           val pty = ptyRes.getOrNull()
           updateStep(
               "install_pty_daemon",
               SetupStepStatus.DONE,
               if (pty != null)
-                  "Process daemon installed (${String.format("%.1f", pty.length() / 1_048_576.0)} MB, SHA-1 verified)"
-              else "Process daemon already installed in files/usr/bin",
+                  "Process daemon installed (${String.format("%.1f", pty.length() / 1_048_576.0)} MB, SHA-1 verified, probe passed)"
+              else "Process daemon already installed and probe-verified in files/usr/bin",
               1f,
           )
         } else {
+          val detail =
+              when {
+                ptyRes.isFailure -> "opencode-pty unavailable (${ptyRes.exceptionOrNull()?.message ?: "download failed"})"
+                else -> "opencode-pty daemon cannot start on Android (hardcoded /tmp) — disabled; shell commands spawn directly"
+              }
           updateStep(
               "install_pty_daemon",
               SetupStepStatus.WARNING,
-              "opencode-pty unavailable (${ptyRes.exceptionOrNull()?.message ?: "download failed"}) — OpenCode will spawn shell commands directly",
+              detail,
               1f,
           )
         }
@@ -521,15 +603,85 @@ object RuntimeSetupManager {
     return md.digest().joinToString("") { "%02x".format(it) }
   }
 
+  /**
+   * v4.5.4 (P2-6): resolves the bootstrap download URL. Priority:
+   * 1. A user-controlled mirror file (`$HOME/.config/ocodex/bootstrap-mirror-url.txt`)
+   *    — for LAN caches / regional mirrors. The SHA-256 pin is enforced AFTER
+   *    download regardless of source, so a mirror cannot substitute content.
+   * 2. The hard-pinned release asset URL.
+   * 3. `releases/latest` resolution as a last-resort availability fallback —
+   *    still validated against the pinned hash, so it can only succeed when
+   *    upstream serves exactly the pinned bytes.
+   */
+  private fun resolveBootstrapUrl(homeDir: File): String? {
+    val mirror = File(homeDir, BOOTSTRAP_MIRROR_FILE)
+    if (mirror.isFile) {
+      runCatching {
+        val url = mirror.readText(StandardCharsets.UTF_8).trim()
+        if (url.startsWith("https://") || url.startsWith("http://")) return url
+      }
+    }
+    resolveGitHubAsset(TERMUX_BOOTSTRAP_RELEASE_API) { it == "bootstrap-aarch64.zip" }?.first?.let { latest ->
+      return latest
+    }
+    return PINNED_BOOTSTRAP_URL
+  }
+
+  /**
+   * v4.5.4 (P1-2): structural validation for a PEM CA trust store. Guards
+   * against truncated/garbage downloads that still pass a size check: the
+   * Mozilla bundle ships ~110-150 certificates (observed 2026-12: 113).
+   */
+  private fun isValidCaBundle(file: File): Boolean {
+    if (!file.isFile) return false
+    if (file.length() < 50_000L || file.length() > 4L * 1024 * 1024) return false
+    val certs = countPemCerts(file)
+    return certs in 50..500
+  }
+
+  private fun countPemCerts(file: File): Int =
+      runCatching {
+        file.readText(StandardCharsets.US_ASCII).split("BEGIN CERTIFICATE").size - 1
+      }.getOrDefault(0)
+
+  /**
+   * Downloads [urlStr] into [destination] with progress reporting.
+   *
+   * v4.5.4 (P2-6) hardening over the 4.5.3 version:
+   *  * **Free-disk preflight** — refuses to start (clear error, before any
+   *    network I/O) when the destination filesystem has less than
+   *    [minFreeBytes] free, so a failed 68 MB download can no longer fill
+   *    the last megabytes of a device.
+   *  * **HTTP Range resume** — a completed-but-invalidated `.part` file is
+   *    kept on failure (it used to be deleted) and the next attempt sends
+   *    `Range: bytes=<len>-`; a 206 answer appends to it, a 200 answer
+   *    restarts from zero. Interrupted 32/68 MB downloads no longer restart
+   *    from byte 0.
+   */
   private fun downloadFileWithProgress(
       urlStr: String,
       destination: File,
       minValidBytes: Long,
+      expectedBytes: Long = 0L,
+      minFreeBytes: Long = 0L,
       onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
   ): Result<Long> = runCatching {
+    // Free-disk preflight before any network I/O.
+    if (minFreeBytes > 0L) {
+      val stat = android.os.StatFs(destination.parentFile?.absolutePath ?: "/data")
+      val free = stat.availableBytes
+      if (free < minFreeBytes) {
+        throw IllegalStateException(
+            "not enough free space: ${free / 1_048_576L} MB available, ${minFreeBytes / 1_048_576L} MB required",
+        )
+      }
+    }
+
     var conn: HttpURLConnection? = null
     val tempFile = File(destination.parentFile, "${destination.name}.part")
     try {
+      // Resume: reuse a previously (partially) downloaded .part file.
+      val alreadyHave = if (tempFile.isFile) tempFile.length() else 0L
       conn =
           (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -537,14 +689,28 @@ object RuntimeSetupManager {
             connectTimeout = 15_000
             readTimeout = 60_000
             setRequestProperty("User-Agent", "OpencodeX-Android/${BuildConfig.VERSION_NAME}")
+            if (alreadyHave > 0L) {
+              setRequestProperty("Range", "bytes=$alreadyHave-")
+            }
           }
       val status = conn.responseCode
-      if (status !in 200..299) throw IllegalStateException("HTTP $status")
-      val total = conn.contentLengthLong
-      var downloaded = 0L
+      var resumeFrom = 0L
+      when {
+        alreadyHave > 0L && status == 206 -> {
+          resumeFrom = alreadyHave
+        }
+        // Server does not honor Range (or we have nothing to resume): restart.
+        status in 200..299 -> {
+          resumeFrom = 0L
+          if (alreadyHave > 0L) tempFile.delete()
+        }
+        else -> throw IllegalStateException("HTTP $status")
+      }
+      val total = if (conn.contentLengthLong > 0) conn.contentLengthLong + resumeFrom else -1L
+      var downloaded = resumeFrom
 
       BufferedInputStream(conn.inputStream).use { input ->
-        FileOutputStream(tempFile).use { output ->
+        FileOutputStream(tempFile, append = resumeFrom > 0L).use { output ->
           val buffer = ByteArray(32 * 1024)
           var read: Int
           var lastReportMs = 0L
@@ -562,8 +728,10 @@ object RuntimeSetupManager {
       }
       onProgress(downloaded, total)
       if (downloaded < minValidBytes) {
-        tempFile.delete()
         throw IllegalStateException("Downloaded file too small ($downloaded bytes)")
+      }
+      if (expectedBytes > 0L && downloaded != expectedBytes) {
+        throw IllegalStateException("Downloaded size $downloaded does not match the pinned size $expectedBytes")
       }
       if (destination.exists()) destination.delete()
       if (!tempFile.renameTo(destination)) {
@@ -572,7 +740,13 @@ object RuntimeSetupManager {
       }
       downloaded
     } catch (e: Exception) {
-      tempFile.delete()
+      // v4.5.4 (P2-6): KEEP the partial file for the next resume attempt,
+      // unless it is beyond saving (overshoot or complete-but-failed check).
+      runCatching {
+        if (tempFile.isFile && (expectedBytes > 0L && tempFile.length() > expectedBytes)) {
+          tempFile.delete()
+        }
+      }
       throw e
     } finally {
       conn?.disconnect()

@@ -261,7 +261,7 @@ object TermuxBootstrapManager {
                 ;;
             esac
           done
-          exec "${dpkgReal.absolutePath}" "${'$'}@""
+          exec "${dpkgReal.absolutePath}" "${'$'}@"
           """
               .trimIndent() + "\n",
           StandardCharsets.UTF_8,
@@ -339,11 +339,12 @@ object TermuxBootstrapManager {
   }
 
   /**
-   * P2-9: OpenCode's pty client creates `~/.local/state/opencode/pty/<uuid>/`
-   * for every shell call even when the daemon cannot start (its daemon binary
-   * hardcodes `/tmp`, which is not writable inside the Android sandbox). Stale
-   * dirs used to accumulate forever. Delete runtime dirs older than 24 h that
-   * hold no live daemon state (a live dir carries a `service.json`).
+   * P2-9 / v4.5.4 (report 3.1, 3.11): OpenCode's pty client creates
+   * `~/.local/state/opencode/pty/<uuid>/` for every shell call even when the
+   * daemon cannot start. Called at engine boot — no daemon can be live at
+   * that moment — so EVERY dir without `service.json` is dead weight and is
+   * deleted regardless of age (252 stale dirs were observed on-device).
+   * Dirs WITH `service.json` are kept for 24 h as live-daemon state.
    */
   fun cleanupStalePtyRuntimeDirs(
       homeDir: File,
@@ -355,10 +356,143 @@ object TermuxBootstrapManager {
     val entries = ptyRoot.listFiles() ?: return
     for (dir in entries) {
       if (!dir.isDirectory) continue
+      val hasServiceJson = File(dir, "service.json").exists()
+      if (!hasServiceJson) {
+        // No live daemon state — dead dir (empty or lock-only), remove now.
+        runCatching { dir.deleteRecursively() }
+        continue
+      }
       val lastModified = runCatching { dir.lastModified() }.getOrDefault(0L)
       if (lastModified <= 0L || lastModified > cutoff) continue
-      if (File(dir, "service.json").exists()) continue // live daemon state
       runCatching { dir.deleteRecursively() }
+    }
+  }
+
+  // ── v4.5.4 (P0-2): pty daemon probe / disable machinery ───────────────────
+
+  /** Verdict marker for the current daemon version, stored under `$PREFIX/libexec/ocodex`. */
+  private fun ptyStatusMarkerFile(usrDir: File): File =
+      File(usrDir, "libexec/ocodex/pty-daemon-status")
+
+  private fun ptyMarkerUsable(version: String) = "usable:$version"
+
+  /**
+   * Marker-only check (no process spawn — safe on hot paths): true when the
+   * probe verdict for the CURRENT daemon version is "usable".
+   */
+  fun isPtyDaemonUsable(usrDir: File): Boolean {
+    val marker = ptyStatusMarkerFile(usrDir)
+    if (!marker.isFile) return false
+    val firstLine = runCatching { marker.readText().lineSequence().firstOrNull().orEmpty() }.getOrDefault("")
+    return firstLine.trim() == ptyMarkerUsable(PTY_DAEMON_VERSION)
+  }
+
+  /**
+   * Probes (once per daemon version) whether `opencode-pty` can actually run
+   * inside the Android sandbox, then caches the verdict in a marker file.
+   *
+   * v4.5.4 (P0-2): the upstream daemon hardcodes `/tmp` for its runtime
+   * state; the app UID cannot create that path (`EACCES`), so the shipped
+   * binary never starts — every shell call paid a failed spawn, a WARN line
+   * and a leaked state dir. When the probe fails we DISABLE the daemon:
+   * the binary is moved aside (`opencode-pty.disabled`) so OpenCode's PATH
+   * lookup fails fast and spawns shell commands directly, `OPENCODE_PTY_BIN`
+   * is not exported (see [RuntimeEnvironment]), and the download step skips
+   * re-fetching the ~3 MB tarball on every boot. A future daemon version
+   * re-probes automatically (the marker is version-keyed).
+   *
+   * @return true when the daemon is usable (probe passed or cached verdict).
+   */
+  fun ensurePtyDaemonProbe(
+      usrDir: File,
+      homeDir: File,
+      onLog: (String) -> Unit = {},
+  ): Boolean {
+    val marker = ptyStatusMarkerFile(usrDir)
+    if (marker.isFile) {
+      val firstLine = runCatching { marker.readText().lineSequence().firstOrNull().orEmpty() }.getOrDefault("").trim()
+      if (firstLine == ptyMarkerUsable(PTY_DAEMON_VERSION)) return true
+      if (firstLine.startsWith("unusable:$PTY_DAEMON_VERSION")) return false
+      // Marker from another daemon version — fall through and re-probe.
+    }
+    val bin = ptyDaemonBinary(usrDir)
+    if (!bin.isFile || bin.length() == 0L) {
+      writePtyMarker(marker, false, "binary missing")
+      return false
+    }
+    val (usable, detail) = probePtyDaemon(bin, usrDir, homeDir)
+    writePtyMarker(marker, usable, detail)
+    if (usable) {
+      onLog("opencode-pty daemon probe passed ($detail)")
+    } else {
+      onLog(
+          "opencode-pty daemon unavailable on Android ($detail) — " +
+              "disabling it; background shell commands will spawn directly and NOT survive server restarts")
+      // Hide the binary from $PATH so OpenCode's client fails fast instead of
+      // attempting (and failing) a daemon spawn on every shell call.
+      runCatching {
+        val disabled = File(bin.parentFile, bin.name + ".disabled")
+        if (disabled.exists()) disabled.delete()
+        if (!bin.renameTo(disabled)) {
+          bin.copyTo(disabled, overwrite = true)
+          bin.delete()
+        }
+        chmod0755(disabled)
+      }
+    }
+    return usable
+  }
+
+  private fun writePtyMarker(marker: File, usable: Boolean, detail: String) {
+    runCatching {
+      marker.parentFile?.mkdirs()
+      val verdict = if (usable) ptyMarkerUsable(PTY_DAEMON_VERSION) else "unusable:$PTY_DAEMON_VERSION"
+      marker.writeText(verdict + "\n" + detail.take(300) + "\n")
+    }
+  }
+
+  /**
+   * Runs `opencode-pty daemon --name ocodex-probe` with a 6 s budget.
+   * A working daemon stays alive (we destroy it); the known Android failure
+   * exits non-zero almost immediately with EACCES on `/tmp`.
+   */
+  private fun probePtyDaemon(bin: File, usrDir: File, homeDir: File): Pair<Boolean, String> {
+    val pb = ProcessBuilder(bin.absolutePath, "daemon", "--name", "ocodex-probe")
+        .directory(usrDir)
+        .redirectErrorStream(true)
+    pb.environment().clear()
+    pb.environment()["PREFIX"] = usrDir.absolutePath
+    pb.environment()["HOME"] = homeDir.absolutePath
+    pb.environment()["TMPDIR"] = File(usrDir, "tmp").apply { mkdirs() }.absolutePath
+    pb.environment()["PATH"] = usrDir.absolutePath + "/bin:/system/bin"
+    return try {
+      val proc = pb.start()
+      val out = StringBuilder()
+      val drain = Thread {
+        try {
+          proc.inputStream.bufferedReader(StandardCharsets.UTF_8).forEachLine { line ->
+            synchronized(out) { if (out.length < 4_000) out.append(line).append('\n') }
+          }
+        } catch (_: Exception) {
+        }
+      }
+      drain.isDaemon = true
+      drain.start()
+      val finished = proc.waitFor(6, TimeUnit.SECONDS)
+      if (!finished) {
+        proc.destroyForcibly()
+        return true to "daemon stayed alive (healthy)"
+      }
+      val code = proc.exitValue()
+      val text = synchronized(out) { out.toString().trim() }
+      val denied = text.contains("Permission denied", ignoreCase = true) || text.contains("EACCES", ignoreCase = true)
+      if (code == 0 && !denied) {
+        true to "exited 0 without errors"
+      } else {
+        false to "exit=$code${if (text.isBlank()) "" else ": " + text.take(200)}"
+      }
+    } catch (e: Exception) {
+      false to "probe error: ${e.message ?: e.javaClass.simpleName}"
     }
   }
 
@@ -507,6 +641,12 @@ object TermuxBootstrapManager {
    * Returns the installed binary, or `null` when a valid daemon was already present.
    * Failures are returned as [Result.failure] — callers MUST treat this as non-fatal:
    * OpenCode gracefully falls back to direct spawns when the daemon is missing.
+   *
+   * v4.5.4 (P0-2): when the probe verdict for the CURRENT daemon version is
+   * "unusable" (the daemon hardcodes `/tmp`, unwritable on Android), the
+   * download is skipped entirely — otherwise every engine boot re-fetched
+   * ~3 MB for a binary that cannot start. Callers then run
+   * [ensurePtyDaemonProbe] which re-probes when the version changes.
    */
   fun installPtyDaemonIfNeeded(
       usrDir: File,
@@ -514,6 +654,16 @@ object TermuxBootstrapManager {
       onLog: (String) -> Unit = {},
   ): Result<File?> =
       runCatching {
+        // Skip the re-download while the current version's probe verdict says
+        // the daemon cannot run in this sandbox.
+        val marker = ptyStatusMarkerFile(usrDir)
+        if (marker.isFile) {
+          val firstLine = runCatching { marker.readText().lineSequence().firstOrNull().orEmpty() }.getOrDefault("").trim()
+          if (firstLine.startsWith("unusable:$PTY_DAEMON_VERSION")) {
+            onLog("opencode-pty download skipped (probe verdict for $PTY_DAEMON_VERSION: unusable on Android)")
+            return@runCatching null
+          }
+        }
         val target = ptyDaemonBinary(usrDir)
         if (target.isFile && target.length() > 1_000_000L && hasElfMagic(target)) {
           return@runCatching null

@@ -76,6 +76,20 @@ type Manager struct {
 	// username "opencode"). We pin our own random password via the
 	// OPENCODE_PASSWORD env var so no password is ever generated/printed by the
 	// child, and every health check + proxied request is authenticated.
+	//
+	// v4.5.4 security boundary audit (report 3.12) — verified against the
+	// actual code paths, NOT upstream assumptions:
+	//   * OPENCODE_PASSWORD MUST stay in the OpenCode child's environment:
+	//     it is the only documented credential mechanism of the bundled
+	//     binary (see the HTTP 401 handling in ServeProxy). Removing it
+	//     would break bridge<->OpenCode auth entirely.
+	//   * Bridge-spawned shells NEVER see it: workspace.shellEnv builds a
+	//     fixed env set (no os.Environ() pass-through), and the bridge
+	//     process itself does not receive OPENCODE_PASSWORD from the app.
+	//   * Shell/PTY children spawned BY OpenCode inherit its environment
+	//     (upstream behavior, outside our control without patching the
+	//     bundled binary). This is a documented same-UID boundary, listed
+	//     in docs/SECURITY.md.
 	serverPassword     string
 	upstreamAuthHeader string // precomputed "Basic ..." header value
 

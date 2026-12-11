@@ -29,7 +29,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "4.5.3"
+var bridgeVersion = "4.5.4"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -87,19 +87,18 @@ func runServer(args []string) int {
 	mux := http.NewServeMux()
 
 	// Unauthenticated liveness probe (loopback only).
-	// P2-6: this endpoint must not fingerprint the runtime — binary path,
-	// ports and internals live behind auth on /api/bridge/status. The app's
-	// boot loop only reads ok / opencode.running / opencode.port.
+	// v4.5.4 (P2-6): this endpoint must not fingerprint the runtime — it
+	// now returns ONLY {ok, opencode.running}. Version, uptime, ports and
+	// internals live behind auth on /api/bridge/status. The boot loop in
+	// OpenCodeEngineManager.waitForOpenCodeViaBridge reads running+port
+	// from the AUTHENTICATED /api/bridge/status endpoint (Bearer token);
+	// waitForBridgeHealth reads only "ok" from here.
 	mux.HandleFunc("/api/bridge/health", func(w http.ResponseWriter, r *http.Request) {
 		ocStatus := mgr.Status(false)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":       true,
-			"version":  bridgeVersion,
-			"uptimeMs": time.Since(startedAt).Milliseconds(),
+			"ok": true,
 			"opencode": map[string]interface{}{
-				"running":   ocStatus.Running,
-				"installed": ocStatus.Installed,
-				"port":      ocStatus.Port,
+				"running": ocStatus.Running,
 			},
 		})
 	})
@@ -114,19 +113,15 @@ func runServer(args []string) int {
 		})
 	})
 
+	// v4.5.4 (P2-6): Bearer header ONLY. The `?token=` query-param fallback
+	// is gone — tokens in URLs leak into logs, history and referrers.
+	// bearerTokenMatches is extracted so the auth contract is unit-tested.
 	requireAuth := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if authToken != "" {
-				got := ""
-				if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-					got = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
-				} else if q := r.URL.Query().Get("token"); q != "" {
-					got = strings.TrimSpace(q)
-				}
-				if subtle.ConstantTimeCompare([]byte(got), []byte(authToken)) != 1 {
-					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized bridge token"})
-					return
-				}
+			if authToken != "" &&
+				!bearerTokenMatches(r.Header.Get("Authorization"), authToken) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized bridge token"})
+				return
 			}
 			next(w, r)
 		}
@@ -283,4 +278,16 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// bearerTokenMatches validates an "Authorization: Bearer <token>" header
+// against the configured token (constant-time compare). The `?token=` query
+// parameter is intentionally NOT accepted anymore (v4.5.4 P2-6): tokens in
+// URLs leak via logs, shell history and referrers.
+func bearerTokenMatches(header, authToken string) bool {
+	if !strings.HasPrefix(header, "Bearer ") {
+		return false
+	}
+	got := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+	return subtle.ConstantTimeCompare([]byte(got), []byte(authToken)) == 1
 }

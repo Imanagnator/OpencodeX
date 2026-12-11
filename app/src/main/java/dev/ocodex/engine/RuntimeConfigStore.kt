@@ -1,24 +1,31 @@
 package dev.ocodex.engine
 
 import android.content.Context
+import android.util.Log
 
+/**
+ * v4.5.4 (P1-3): all API keys and the remote-server password are stored
+ * ENCRYPTED (Android Keystore AES-256-GCM via [KeyVault]). Legacy plaintext
+ * values from <= 4.5.3 migrate transparently: [load] decrypts them for use
+ * and [save] re-encrypts on the next write.
+ */
 class RuntimeConfigStore(context: Context) {
   private val prefs =
       context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
   fun load(): ProviderConfig =
       ProviderConfig(
-          anthropicApiKey = prefs.getString(KEY_ANTHROPIC, "").orEmpty(),
-          openAiApiKey = prefs.getString(KEY_OPENAI, "").orEmpty(),
-          geminiApiKey = prefs.getString(KEY_GEMINI, "").orEmpty(),
-          openRouterApiKey = prefs.getString(KEY_OPENROUTER, "").orEmpty(),
-          groqApiKey = prefs.getString(KEY_GROQ, "").orEmpty(),
-          deepseekApiKey = prefs.getString(KEY_DEEPSEEK, "").orEmpty(),
-          xaiApiKey = prefs.getString(KEY_XAI, "").orEmpty(),
-          mistralApiKey = prefs.getString(KEY_MISTRAL, "").orEmpty(),
-          togetherApiKey = prefs.getString(KEY_TOGETHER, "").orEmpty(),
+          anthropicApiKey = readSecret(KEY_ANTHROPIC),
+          openAiApiKey = readSecret(KEY_OPENAI),
+          geminiApiKey = readSecret(KEY_GEMINI),
+          openRouterApiKey = readSecret(KEY_OPENROUTER),
+          groqApiKey = readSecret(KEY_GROQ),
+          deepseekApiKey = readSecret(KEY_DEEPSEEK),
+          xaiApiKey = readSecret(KEY_XAI),
+          mistralApiKey = readSecret(KEY_MISTRAL),
+          togetherApiKey = readSecret(KEY_TOGETHER),
           remoteServerUrl = prefs.getString(KEY_REMOTE_URL, "").orEmpty(),
-          remoteServerPassword = prefs.getString(KEY_REMOTE_PASSWORD, "").orEmpty(),
+          remoteServerPassword = readSecret(KEY_REMOTE_PASSWORD),
           activeWorkspacePath = prefs.getString(KEY_WORKSPACE, "").orEmpty(),
           themeMode = AppThemeMode.fromWire(prefs.getString(KEY_THEME_MODE, AppThemeMode.DARK.wireValue)),
           setupCompleted = prefs.getBoolean(KEY_SETUP_COMPLETED, false),
@@ -32,17 +39,17 @@ class RuntimeConfigStore(context: Context) {
   fun save(config: ProviderConfig) {
     prefs
         .edit()
-        .putString(KEY_ANTHROPIC, config.anthropicApiKey.trim())
-        .putString(KEY_OPENAI, config.openAiApiKey.trim())
-        .putString(KEY_GEMINI, config.geminiApiKey.trim())
-        .putString(KEY_OPENROUTER, config.openRouterApiKey.trim())
-        .putString(KEY_GROQ, config.groqApiKey.trim())
-        .putString(KEY_DEEPSEEK, config.deepseekApiKey.trim())
-        .putString(KEY_XAI, config.xaiApiKey.trim())
-        .putString(KEY_MISTRAL, config.mistralApiKey.trim())
-        .putString(KEY_TOGETHER, config.togetherApiKey.trim())
+        .putString(KEY_ANTHROPIC, writeSecret(config.anthropicApiKey.trim()))
+        .putString(KEY_OPENAI, writeSecret(config.openAiApiKey.trim()))
+        .putString(KEY_GEMINI, writeSecret(config.geminiApiKey.trim()))
+        .putString(KEY_OPENROUTER, writeSecret(config.openRouterApiKey.trim()))
+        .putString(KEY_GROQ, writeSecret(config.groqApiKey.trim()))
+        .putString(KEY_DEEPSEEK, writeSecret(config.deepseekApiKey.trim()))
+        .putString(KEY_XAI, writeSecret(config.xaiApiKey.trim()))
+        .putString(KEY_MISTRAL, writeSecret(config.mistralApiKey.trim()))
+        .putString(KEY_TOGETHER, writeSecret(config.togetherApiKey.trim()))
         .putString(KEY_REMOTE_URL, config.remoteServerUrl.trim())
-        .putString(KEY_REMOTE_PASSWORD, config.remoteServerPassword)
+        .putString(KEY_REMOTE_PASSWORD, writeSecret(config.remoteServerPassword))
         .putString(KEY_WORKSPACE, config.activeWorkspacePath.trim())
         .putString(KEY_THEME_MODE, config.themeMode.wireValue)
         .putBoolean(KEY_SETUP_COMPLETED, config.setupCompleted)
@@ -102,7 +109,9 @@ class RuntimeConfigStore(context: Context) {
       val keys = mutableListOf<String>()
       keysJson?.let { k ->
         for (j in 0 until k.length()) {
-          val key = k.optString(j).trim()
+          // v4.5.4 (P1-3): stored key elements are encrypted; legacy plaintext
+          // elements pass through and are re-encrypted on the next write.
+          val key = KeyVault.decrypt(k.optString(j).trim())
           if (key.isNotEmpty()) keys.add(key)
         }
       }
@@ -135,7 +144,8 @@ class RuntimeConfigStore(context: Context) {
     val arr = org.json.JSONArray()
     profiles.forEach { p ->
       val keys = org.json.JSONArray()
-      p.keys.forEach { keys.put(it) }
+      // v4.5.4 (P1-3): every harness key is encrypted before it touches prefs.
+      p.keys.forEach { keys.put(KeyVault.encrypt(it)) }
       arr.put(
           org.json.JSONObject()
               .put("id", p.id)
@@ -165,7 +175,27 @@ class RuntimeConfigStore(context: Context) {
     prefs.edit().clear().apply()
   }
 
+  /**
+   * v4.5.4 (P1-3): reads one secret, decrypting `enc:v1:` values and passing
+   * through legacy plaintext (which [writeSecret] re-encrypts on the next
+   * save). A value that can no longer be decrypted (lost keystore key)
+   * decrypts to "" — the user simply re-enters the key.
+   */
+  private fun readSecret(key: String): String {
+    val stored = prefs.getString(key, "").orEmpty()
+    if (stored.isEmpty()) return ""
+    val plain = KeyVault.decrypt(stored)
+    if (KeyVault.isEncrypted(stored) && plain.isEmpty() && KeyVault.degraded) {
+      Log.w(TAG, "Secret for '$key' could not be decrypted (keystore unavailable) — re-enter it in Settings")
+    }
+    return plain
+  }
+
+  /** v4.5.4 (P1-3): encrypts one secret for storage. Empty stays empty. */
+  private fun writeSecret(plain: String): String = KeyVault.encrypt(plain)
+
   companion object {
+    private const val TAG = "OpencodeXRuntimeConfig"
     private const val PREFS_NAME = "opencodex_runtime_config"
     private const val KEY_ANTHROPIC = "anthropic_api_key"
     private const val KEY_OPENAI = "openai_api_key"

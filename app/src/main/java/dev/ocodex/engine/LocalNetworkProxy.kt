@@ -20,6 +20,14 @@ import java.util.concurrent.ConcurrentHashMap
  * Allows musl-linked Linux ARM64 binaries (OpenCode / Bun / Git) to resolve DNS via Android's
  * native netd stack without /etc/resolv.conf, root, or PRoot. TLS traffic is tunneled end-to-end
  * without decryption.
+ *
+ * **WIRING STATUS (v4.5.4 audit, report 3.13): INTENTIONALLY UNWIRED.** This class has unit-test
+ * coverage only; no production call site starts it and every `RuntimeEnvironment.prepareEnvironment`
+ * call passes `proxyPort = 0`. Since v4.5.3 the runtime resolves DNS directly from
+ * `ConnectivityManager` (see `RuntimeEnvironment.dnsServers`), so the proxy is NOT part of the
+ * boot path. It is retained as a tested diagnostic/escape-hatch utility for devices where direct
+ * DNS resolution fails (e.g. broken private-DNS setups); do not assume it is running —
+ * check `RuntimeEnvironment` logs before relying on it.
  */
 object LocalNetworkProxy {
   private const val TAG = "OpencodeXProxy"

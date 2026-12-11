@@ -11,6 +11,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.5.4] - 2026-12-11
+
+Hotfix release driven by the on-device v4.5.3 test & review report (AI agent running inside the app's own bridge/OpenCode stack). Every reported issue was re-verified against the source before changing it.
+
+### Fixed — P0
+- **dpkg wrapper generated with an extra quote — every `apt install` failed after every engine restart (P0).** The 4.5.3 hook generator emitted `exec "…/dpkg.real" "$@""` (one stray `"`), which `sh -n` rejects with `Syntax error: Unterminated quoted string`. One-character fix in `TermuxBootstrapManager`, plus a regression test that pins the exact last line and runs `sh -n` over the generated script (when a shell is available). The 4.5.3 on-device symptom — manually fix the wrapper, app restarts at 10:19, wrapper broken again — is gone for good.
+- **`opencode-pty` can never start on Android, and the app now knows it (P0).** The upstream daemon hardcodes `/tmp` for its runtime state, which the app UID cannot create (`EACCES`, reproduced with strace on device). 4.5.3 still installed it and exported `OPENCODE_PTY_BIN` unconditionally, so every shell call paid a failed daemon spawn, a WARN line and a leaked state dir (252 dirs on device). The engine now **probes** the daemon once per version with the real runtime env: on failure the binary is moved aside (`opencode-pty.disabled`), the env var stays unset, the verdict is cached in a version-keyed marker under `$PREFIX/libexec/ocodex/`, and the ~3 MB re-download is skipped on every boot. A future daemon that honors `TMPDIR` re-probes automatically. Empty/lock-only pty state dirs are also purged on every boot regardless of age.
+
+### Fixed — P1
+- **Package installs can no longer OOM-kill the app unnoticed (incident report §3.2).** A 310 MB `apt-get install jadx openjdk-17` alongside UI + bridge + OpenCode pushed the device to load 19.76 / 116 MB free and got the whole runtime restarted by the LMK. `/api/bridge/exec` now runs a **preflight** for package-manager commands (apt/apt-get/pkg/dpkg/npm/pip/cargo/…): it refuses with a clear, actionable 400 when `MemAvailable < 800 MB` or free disk `< 500 MB`. Normal commands are never affected.
+- **Bootstrap download is pinned and hash-verified (P1-2).** Setup used to pull `releases/latest` with only a 5 MB size check. It now pins `bootstrap-2026.12.06-r1+apt.android-7` (33,106,174 bytes, SHA-256 `ec8a753279a52b2499a60eaf9845aba34c1e079726ebd5eab0ce6287312b94ba`, verified 2026-12-11), fails **closed** on a hash mismatch before extraction, and supports a user mirror file (`$HOME/.config/ocodex/bootstrap-mirror-url.txt`) that can change where the archive comes from — never what is accepted. The CA bundle is structurally validated (50–500 PEM certificates) and its SHA-256 is logged at install time; it is deliberately not hash-pinned because Mozilla rotates the set monthly.
+- **API keys are encrypted at rest (P1-3).** All provider keys, the remote-server password and every BYOAK harness key are now stored via the Android Keystore (AES-256-GCM, `KeyVault`), not plaintext XML — anything running as the app UID (package scripts, agent shells) could previously read them. Legacy plaintext values migrate transparently on the next save; a broken keystore degrades to an explicitly marked value instead of bricking the app; a lost keystore key yields "" and the user re-enters the key.
+
+### Fixed — P2
+- **`/api/bridge/health` no longer fingerprints the runtime; `?token=` auth removed (P2-6).** The unauthenticated endpoint now returns only `{ok, opencode.running}` — version, uptime and the OpenCode port moved behind auth on `/api/bridge/status`, and the app's boot loop (`waitForOpenCodeViaBridge`) reads the port from the authenticated status endpoint. Tokens in URLs leak via logs/history/referrers, so the query-param fallback is gone (Bearer header only).
+- **Over-limit `timeoutMs` values are rejected, not silently ignored (P2-4).** `/api/bridge/exec` answers `400` for `timeoutMs > 120000` (it used to silently fall back to the 30 s default — the exact mechanism that killed the 310 MB apt install mid-download), and `git/clone` answers `400` above its 900 s cap. Boundary values still work.
+- **Search: hidden directories opt-in and multiple hits per file (P2-4).** `fs/search` accepts `includeHidden` (default unchanged) so `.github`/`.vscode`/`.devcontainer` are searchable, and returns up to 3 content matches per file with line numbers instead of exactly one.
+- **`patch-prefix` only rewrites dpkg-owned files and logs every change (P2-5).** The walker reads `$PREFIX/var/lib/dpkg/info/*.list` and restricts byte-patching to package-owned paths — a user file under `$PREFIX` containing `com.termux` is no longer silently rewritten. Without a dpkg database (fresh bootstrap) the historical full walk remains so the post-update self-heal keeps working. Every patched path is now logged.
+- **Setup downloads resume and pre-check disk space (P2-6).** `.part` files are kept on failure and retried with `Range: bytes=<len>-` (206 → append, 200 → restart), so interrupted 32/68 MB downloads no longer restart from byte 0; downloads refuse to start when free disk is below a floor (600 MB for bootstrap/OpenCode).
+
+### Documented — P3 (verified boundaries, code changed where honest)
+- **`OPENCODE_PASSWORD` boundary documented (§3.12).** Verified against the actual code paths: bridge-spawned shells never see it (`shellEnv` is a fixed env set, no `os.Environ()` pass-through) and it cannot be removed from the OpenCode child env without breaking bridge↔OpenCode Basic auth (the bundled binary's only credential mechanism). Shell children spawned by OpenCode inherit its env — an upstream limitation, now stated in `Manager` KDoc instead of implied fixed.
+- **`LocalNetworkProxy` marked as intentionally unwired (§3.13).** The class has unit tests but no production call site since v4.5.3's direct-DNS fix; its KDoc now says exactly that (diagnostic/escape-hatch utility, not part of the boot path).
+
+### Known gaps carried to v4.6 (not pretended fixed)
+- Git panel still lacks staging/branch/pull/push and a `-z` porcelain parser (§3.8) — UI feature work, separate release.
+- Crash/LMK diagnostics (`onTrimMemory` logging, "why did the engine restart?" surface, redacted export) (§3.2 items 5–6).
+- Dedicated long-running package-job API with progress/cancel (the preflight guard above is the v4.5.4-scope minimum the report asked for).
+
 ## [4.5.3] - 2026-12-11
 
 Hotfix release driven by the on-device v4.5.2 test & review report (AI agent running inside the app's own bridge/OpenCode stack). Every fix below was verified against the source before changing it.

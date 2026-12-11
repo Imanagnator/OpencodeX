@@ -70,7 +70,16 @@ type SearchRequest struct {
 	Query      string `json:"query"`
 	Dir        string `json:"dir,omitempty"`
 	MaxResults int    `json:"maxResults,omitempty"`
+	// v4.5.4 (P2-4): hidden directories used to be skipped unconditionally
+	// (except .config), making .github/.vscode/.devcontainer invisible.
+	// Default stays false (unchanged behavior); callers opt in explicitly.
+	IncludeHidden bool `json:"includeHidden,omitempty"`
 }
+
+// maxHitsPerFile bounds content matches returned per file so one hot file
+// cannot eat the whole result budget (report 3.6: exactly ONE hit per file
+// used to be returned, hiding repeated occurrences).
+const maxHitsPerFile = 3
 
 type SearchHit struct {
 	Path    string `json:"path"`
@@ -509,6 +518,7 @@ func (s *Service) HandleSearchFiles(w http.ResponseWriter, r *http.Request) {
 		req.Query = r.URL.Query().Get("query")
 		req.Dir = r.URL.Query().Get("dir")
 		req.MaxResults = atoiDefault(r.URL.Query().Get("maxResults"), 60)
+		req.IncludeHidden = r.URL.Query().Get("includeHidden") == "1" || r.URL.Query().Get("includeHidden") == "true"
 	}
 	query := strings.TrimSpace(req.Query)
 	if len(query) < 2 {
@@ -537,7 +547,10 @@ func (s *Service) HandleSearchFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if p != root && (skippedDirNames[name] || (strings.HasPrefix(name, ".") && name != ".config")) {
+			// v4.5.4 (P2-4): hidden dirs are skipped unless the caller asked
+			// for includeHidden; skippedDirNames (node_modules, .git, build)
+			// always stay excluded — they are junk for every caller.
+			if p != root && (skippedDirNames[name] || (!req.IncludeHidden && strings.HasPrefix(name, ".") && name != ".config")) {
 				return filepath.SkipDir
 			}
 			if p != root && strings.Contains(strings.ToLower(name), lowerQuery) {
@@ -563,22 +576,37 @@ func (s *Service) HandleSearchFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		if fi, statErr := d.Info(); statErr == nil && fi.Size() <= (512<<10) && isTextExt(name) {
 			if raw, readErr := os.ReadFile(p); readErr == nil && utf8.Valid(raw) && !bytes.ContainsRune(raw, 0) {
-				if idx := indexFold(string(raw), query); idx >= 0 {
+				// v4.5.4 (P2-4): return EVERY occurrence (up to maxHitsPerFile)
+				// with its line number, not just the first one.
+				content := string(raw)
+				searchFrom := 0
+				perFile := 0
+				for perFile < maxHitsPerFile {
+					idx := indexFold(content[searchFrom:], query)
+					if idx < 0 {
+						break
+					}
+					idx += searchFrom
 					start := idx
 					if start > 60 {
 						start = idx - 60
 					}
 					end := idx + len(query) + 120
-					if end > len(raw) {
-						end = len(raw)
+					if end > len(content) {
+						end = len(content)
 					}
-					snippet := strings.ReplaceAll(string(raw[start:end]), "\n", " ")
-					line := 1 + strings.Count(string(raw[:idx]), "\n")
+					snippet := strings.ReplaceAll(content[start:end], "\n", " ")
+					line := 1 + strings.Count(content[:idx], "\n")
 					hits = append(hits, SearchHit{
 						Path:    p,
 						Match:   fmt.Sprintf("line %d", line),
 						Snippet: snippet,
 					})
+					perFile++
+					searchFrom = idx + len(query)
+					if searchFrom >= len(content) {
+						break
+					}
 					if len(hits) >= req.MaxResults {
 						return filepath.SkipAll
 					}

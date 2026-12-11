@@ -164,6 +164,10 @@ object OpenCodeEngineManager {
       // shell commands survive server restarts. Verified on v2.4.6: without it every spawn
       // logs "process daemon unavailable; spawning shell command instead". Non-fatal by
       // design — OpenCode falls back to direct spawns when the daemon cannot be fetched.
+      // v4.5.4 (P0-2): the downloaded daemon is additionally PROBED once per version;
+      // the upstream binary hardcodes /tmp (unwritable on Android), so when the probe
+      // fails the daemon is disabled (binary moved aside, env var not exported) and the
+      // verdict is cached — no per-shell-call spawn attempts, no 3 MB re-download per boot.
       runCatching {
         TermuxBootstrapManager.installPtyDaemonIfNeeded(RuntimeEnvironment.prefixDir(app)) { msg ->
           appendLog(LogLevel.INFO, msg)
@@ -175,6 +179,12 @@ object OpenCodeEngineManager {
                 "opencode-pty process daemon unavailable (${it.message}) — OpenCode will spawn shell commands directly; background commands will not survive restarts",
             )
           }
+      runCatching {
+        TermuxBootstrapManager.ensurePtyDaemonProbe(
+            RuntimeEnvironment.prefixDir(app),
+            RuntimeEnvironment.homeDir(app),
+        ) { msg -> appendLog(LogLevel.INFO, msg) }
+      }
 
       // v4.5.3 P0-2: refresh the APT/dpkg relocation hooks against the stable
       // bridge copy on EVERY boot — an app update used to leave the hooks
@@ -585,8 +595,11 @@ object OpenCodeEngineManager {
     var triggerAttempted = false
     while (System.currentTimeMillis() < deadline) {
       if (intentionalStop || !proc.isAlive) return 0
-      val health = getJson("http://127.0.0.1:$port/api/bridge/health", token = null)
-      val oc = health?.optJSONObject("opencode")
+      // v4.5.4 (P2-6): /api/bridge/health no longer fingerprints the runtime
+      // (it returns only {ok, opencode.running}); the OpenCode port now comes
+      // from the AUTHENTICATED /api/bridge/status endpoint.
+      val status = getJson("http://127.0.0.1:$port/api/bridge/status", token = token)
+      val oc = status?.optJSONObject("opencode")
       if (oc?.optBoolean("running", false) == true && oc.optInt("port", 0) > 0) {
         return oc.optInt("port", BuildConfig.OPENCODE_PORT)
       }

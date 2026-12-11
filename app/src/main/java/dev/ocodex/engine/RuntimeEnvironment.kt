@@ -233,8 +233,14 @@ object RuntimeEnvironment {
     // v2.4.6 sources (packages/core/src/persistent-pty/daemon.ts): the client resolves
     // `process.env.OPENCODE_PTY_BIN || "opencode-pty"`; an absolute pin removes any
     // dependence on $PATH lookup for the daemon spawn.
+    // v4.5.4 (P0-2): only when the boot-time probe verdict for the CURRENT daemon
+    // version says "usable". The upstream daemon hardcodes /tmp (unwritable for the
+    // app UID), so pinning it unconditionally made OpenCode attempt — and fail — a
+    // daemon spawn on EVERY shell call. With the probe verdict "unusable" the binary
+    // is moved aside and the env var stays unset; OpenCode then fails its PATH lookup
+    // instantly and spawns shell commands directly.
     val ptyBin = File(usr, "bin/opencode-pty")
-    if (ptyBin.isFile && ptyBin.length() > 0L) {
+    if (ptyBin.isFile && ptyBin.length() > 0L && TermuxBootstrapManager.isPtyDaemonUsable(usr)) {
       env["OPENCODE_PTY_BIN"] = ptyBin.absolutePath
     }
 

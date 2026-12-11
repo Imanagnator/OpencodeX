@@ -138,6 +138,24 @@ class OpencodeXEngineTest {
     assertTrue(File(usr, "etc/apt/apt.conf.d/99-ocodex-relocate").readText().contains("DPkg::Pre-Install-Pkgs"))
     assertTrue(File(binDir, "dpkg.real").isFile)
     assertTrue(fakeDpkg.readText().contains("OCODEX_DPKG_WRAPPER"))
+    // v4.5.4 (P0-1 regression guard): the 4.5.3 build generated
+    // `exec ".../dpkg.real" "$@""` — one extra quote, which made `sh -n` fail
+    // and broke EVERY apt install after every engine restart. Pin the exact
+    // last line AND verify the whole script parses when a shell is available.
+    val wrapperText = fakeDpkg.readText()
+    val lastLine = wrapperText.trim().lines().last()
+    assertEquals("exec \"${fakeDpkg.absolutePath}.real\" \"\$@\"", lastLine)
+    assertFalse("unterminated quote must never return", wrapperText.contains("\"\$@\"\""))
+    val sh = runCatching { ProcessBuilder("sh", "-n", fakeDpkg.absolutePath) }.getOrNull()
+    if (sh != null) {
+      val syntax = sh.redirectErrorStream(true).start()
+      val syntaxOut = syntax.inputStream.bufferedReader().readText()
+      assertEquals(
+          "generated dpkg wrapper must be valid shell syntax (sh -n): $syntaxOut",
+          0,
+          syntax.waitFor(),
+      )
+    }
     // v4.5.3 (P0-2): hooks exec the stable bridge copy inside $PREFIX, not the
     // APK native-library path that Android rewrites on every update.
     assertTrue(File(usr, "libexec/ocodex/libbridge.so").readText() == "fake-bridge")
