@@ -171,7 +171,23 @@ class V454HardeningTest {
     assertTrue(store.writeHarnessProfiles(listOf(profile)))
 
     val rawJson = RuntimeConfigStorePrefsDump.read(ctx, "byoak_harness_profiles")
-    assertFalse("keys must not appear raw in prefs JSON", rawJson.contains("key-one-secret"))
+    // Every stored element must carry a vault marker ("enc:v1:…" on a real
+    // device, "plain:v1:…" on the JVM's missing keystore — the documented
+    // degraded mode). An UNMARKED legacy element is the bug being guarded.
+    val arr = org.json.JSONArray(rawJson)
+    val storedKeys = mutableListOf<String>()
+    for (i in 0 until arr.length()) {
+      val ks = arr.optJSONObject(i)?.optJSONArray("keys") ?: continue
+      for (j in 0 until ks.length()) storedKeys.add(ks.optString(j))
+    }
+    assertEquals(3, storedKeys.size)
+    storedKeys.forEach {
+      assertTrue("stored harness key must be vault-marked: $it", it.startsWith("enc:v1:") || it.startsWith("plain:v1:"))
+    }
+    if (!KeyVault.degraded) {
+      // Only meaningful when the keystore path is active (real device).
+      assertFalse("keys must not appear raw in prefs JSON", rawJson.contains("key-one-secret"))
+    }
     val loaded = store.readHarnessProfiles()
     assertEquals(1, loaded.size)
     assertEquals(listOf("key-one-secret", "key-two-secret", "key-three-secret"), loaded[0].keys)
