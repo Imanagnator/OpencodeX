@@ -710,7 +710,9 @@ object RuntimeSetupManager {
       var downloaded = resumeFrom
 
       BufferedInputStream(conn.inputStream).use { input ->
-        FileOutputStream(tempFile, append = resumeFrom > 0L).use { output ->
+        // NOTE: positional arg — named arguments are not allowed on Java
+        // constructors (append mode resumes into the kept .part file).
+        FileOutputStream(tempFile, resumeFrom > 0L).use { output ->
           val buffer = ByteArray(32 * 1024)
           var read: Int
           var lastReportMs = 0L
