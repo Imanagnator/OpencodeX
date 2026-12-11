@@ -1,6 +1,7 @@
 package dev.ocodex.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.Build
 import android.util.Base64
 import dev.ocodex.BuildConfig
@@ -190,7 +191,9 @@ object RuntimeEnvironment {
 
     val certFile = File(tlsDir, "cert.pem")
     ensureFallbackCaBundle(certFile)
-    TermuxBootstrapManager.ensureResolvConf(usr)
+    // P1-7: populate resolv.conf from the device's actual DNS servers and
+    // refresh it on every boot (network changes take effect on next start).
+    TermuxBootstrapManager.ensureResolvConf(usr, systemDnsServers(app))
     ensureDefaultOpenCodeConfig(configDir)
     ensureGitConfig(home)
     ensureStarterWorkspace(workspace)
@@ -534,6 +537,20 @@ object RuntimeEnvironment {
         model = model,
     )
   }
+
+  /**
+   * P1-7: the device's real DNS servers from the active network's
+   * LinkProperties. Falls back to an empty list (resolv.conf then keeps the
+   * 8.8.8.8/1.1.1.1 last-resort pair) when no network data is available —
+   * e.g. offline engine boots.
+   */
+  fun systemDnsServers(context: Context): List<String> = runCatching {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return@runCatching emptyList()
+    val network = cm.activeNetwork ?: return@runCatching emptyList()
+    val lp = cm.getLinkProperties(network) ?: return@runCatching emptyList()
+    lp.dnsServers.mapNotNull { it.hostAddress }.filter { it.isNotBlank() }
+  }.getOrDefault(emptyList())
 
   private fun ensureFallbackCaBundle(caFile: File) {
     if (caFile.isFile && caFile.length() > 10_000L) return

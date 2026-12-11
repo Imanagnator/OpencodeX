@@ -162,6 +162,12 @@ object TermuxBootstrapManager {
    * Installs `$PREFIX/bin/patch-prefix`, `$PREFIX/libexec/ocodex/relocate-debs`,
    * `$PREFIX/etc/apt/apt.conf.d/99-ocodex-relocate`, and the `$PREFIX/bin/dpkg` wrapper
    * so future `pkg install` / `apt install` / `dpkg -i` commands auto-patch `com.termux` -> `dev.ocodex`.
+   *
+   * P0-2: hooks used to embed the APK's native-library path, which Android
+   * rewrites on EVERY app update (`/data/app/~~<hash>/dev.ocodex-<hash>/lib/arm64`).
+   * After an update the hooks exec'd a dead path and relocate-debs exited 127.
+   * The bridge binary is now copied ONCE to the stable, app-update-independent
+   * path `$PREFIX/libexec/ocodex/libbridge.so` and the hooks point there.
    */
   fun installAptAndDpkgHooks(
       usrDir: File,
@@ -169,13 +175,20 @@ object TermuxBootstrapManager {
       bridgeBinary: File,
   ) {
     val prefix = usrDir.absolutePath
-    val bridgePath = bridgeBinary.absolutePath
+    val bridgePath = ensureStableBridgeCopy(usrDir, bridgeBinary).absolutePath
     val binDir = File(usrDir, "bin").apply { mkdirs() }
     val libexecDir = File(usrDir, "libexec/ocodex").apply { mkdirs() }
     val aptConfDir = File(usrDir, "etc/apt/apt.conf.d").apply { mkdirs() }
 
     val shPath =
         if (File(binDir, "sh").exists()) "$prefix/bin/sh" else "/system/bin/sh"
+
+    // P0-1 belt-and-braces: the source package name is assembled at shell-parse
+    // time ("com"."termux" -> com.termux) so the raw 10 bytes NEVER appear in the
+    // script — even a stray patch-prefix pass cannot rewrite the hook into the
+    // `--from="dev.ocodex"` no-op that broke every fresh install. The Go-side
+    // protected-path exclusion in PatchDirectory is the primary fix.
+    val fromEncoded = encodedFromLiteral()
 
     // 1. $PREFIX/bin/patch-prefix
     val patchPrefixScript = File(binDir, "patch-prefix")
@@ -184,7 +197,7 @@ object TermuxBootstrapManager {
         #!$shPath
         export PREFIX="$prefix"
         export HOME="${homeDir.absolutePath}"
-        exec "$bridgePath" patch-prefix --from="$SOURCE_PKG" --to="$TARGET_PKG" --skip-home="${homeDir.absolutePath}" "${'$'}@"
+        exec "$bridgePath" patch-prefix --from=$fromEncoded --to="$TARGET_PKG" --skip-home="${homeDir.absolutePath}" "${'$'}@"
         """
             .trimIndent() + "\n",
         StandardCharsets.UTF_8,
@@ -199,7 +212,7 @@ object TermuxBootstrapManager {
         export PREFIX="$prefix"
         export PATH="$prefix/bin:/system/bin"
         export LD_LIBRARY_PATH="$prefix/lib"
-        exec "$bridgePath" relocate-debs --apt --from="$SOURCE_PKG" --to="$TARGET_PKG"
+        exec "$bridgePath" relocate-debs --apt --from=$fromEncoded --to="$TARGET_PKG"
         """
             .trimIndent() + "\n",
         StandardCharsets.UTF_8,
@@ -243,12 +256,12 @@ object TermuxBootstrapManager {
             case "${'$'}arg" in
               *.deb)
                 if [ -f "${'$'}arg" ]; then
-                  "$bridgePath" relocate-debs --from="$SOURCE_PKG" --to="$TARGET_PKG" "${'$'}arg" || true
+                  "$bridgePath" relocate-debs --from=$fromEncoded --to="$TARGET_PKG" "${'$'}arg" || true
                 fi
                 ;;
             esac
           done
-          exec "${dpkgReal.absolutePath}" "${'$'}@"
+          exec "${dpkgReal.absolutePath}" "${'$'}@""
           """
               .trimIndent() + "\n",
           StandardCharsets.UTF_8,
@@ -257,6 +270,96 @@ object TermuxBootstrapManager {
     }
 
     ensureResolvConf(usrDir)
+  }
+
+  /**
+   * P0-1: shell literal for the relocation source package with the byte string
+   * split across two quoted chunks ("com.""termux"); the shell concatenates
+   * them to com.termux at parse time. The dot stays in the first chunk so the
+   * concatenation reproduces the package id exactly. internal for the test.
+   */
+  internal fun encodedFromLiteral(): String {
+    val dot = SOURCE_PKG.indexOf('.')
+    require(dot > 0 && dot < SOURCE_PKG.length - 1) { "SOURCE_PKG must contain a dot separator" }
+    return "\"${SOURCE_PKG.substring(0, dot + 1)}\"\"${SOURCE_PKG.substring(dot + 1)}\""
+  }
+
+  /** Bootstrap present? (local copy to keep this manager self-contained) */
+  private fun hasBootstrapShell(usrDir: File): Boolean {
+    return File(usrDir, "bin/bash").isFile || File(usrDir, "bin/sh").isFile
+  }
+
+  /** Stable, app-update-independent home of the bridge binary inside `$PREFIX`. */
+  fun stableBridgeBinary(usrDir: File): File = File(usrDir, "libexec/ocodex/libbridge.so")
+
+  /**
+   * P0-2: keeps `$PREFIX/libexec/ocodex/libbridge.so` in sync with the APK's
+   * current `libbridge.so` (size or mtime mismatch -> re-copy) and returns it.
+   * Falls back to the APK binary itself when no copy can be produced.
+   */
+  fun ensureStableBridgeCopy(usrDir: File, bridgeBinary: File): File {
+    if (!bridgeBinary.isFile) return bridgeBinary
+    val stable = stableBridgeBinary(usrDir)
+    stable.parentFile?.mkdirs()
+    val needsCopy =
+        !stable.isFile ||
+            stable.length() != bridgeBinary.length() ||
+            stable.lastModified() != bridgeBinary.lastModified()
+    if (needsCopy) {
+      runCatching {
+        val tmp = File(stable.parentFile, stable.name + ".tmp")
+        bridgeBinary.copyTo(tmp, overwrite = true)
+        if (stable.exists() || isSymlink(stable)) stable.delete()
+        if (!tmp.renameTo(stable)) {
+          tmp.copyTo(stable, overwrite = true)
+          tmp.delete()
+        }
+        chmod0755(stable)
+      }
+    }
+    return if (stable.isFile) stable else bridgeBinary
+  }
+
+  /**
+   * P0-2 self-heal: re-installs the APT/dpkg relocation hooks on EVERY engine
+   * boot (not only first-time setup), so an app update can never leave stale
+   * hooks behind. Cheap — rewrites 3 small scripts + 1 apt conf file. Skipped
+   * before first-time setup (nothing to hook yet) or without the bridge binary.
+   */
+  fun ensureRuntimeHooks(
+      context: android.content.Context,
+      onLog: (String) -> Unit = {},
+  ) {
+    val usrDir = RuntimeEnvironment.prefixDir(context)
+    if (!hasBootstrapShell(usrDir)) return
+    val bridge = RuntimeEnvironment.bridgeBinary(context)
+    if (!bridge.isFile) return
+    installAptAndDpkgHooks(usrDir, RuntimeEnvironment.homeDir(context), bridge)
+    onLog("APT/dpkg relocation hooks refreshed (stable bridge copy at ${stableBridgeBinary(usrDir).absolutePath})")
+  }
+
+  /**
+   * P2-9: OpenCode's pty client creates `~/.local/state/opencode/pty/<uuid>/`
+   * for every shell call even when the daemon cannot start (its daemon binary
+   * hardcodes `/tmp`, which is not writable inside the Android sandbox). Stale
+   * dirs used to accumulate forever. Delete runtime dirs older than 24 h that
+   * hold no live daemon state (a live dir carries a `service.json`).
+   */
+  fun cleanupStalePtyRuntimeDirs(
+      homeDir: File,
+      maxAgeMs: Long = 24L * 60 * 60 * 1000,
+  ) {
+    val ptyRoot = File(homeDir, ".local/state/opencode/pty")
+    if (!ptyRoot.isDirectory) return
+    val cutoff = System.currentTimeMillis() - maxAgeMs
+    val entries = ptyRoot.listFiles() ?: return
+    for (dir in entries) {
+      if (!dir.isDirectory) continue
+      val lastModified = runCatching { dir.lastModified() }.getOrDefault(0L)
+      if (lastModified <= 0L || lastModified > cutoff) continue
+      if (File(dir, "service.json").exists()) continue // live daemon state
+      runCatching { dir.deleteRecursively() }
+    }
   }
 
   /**
@@ -626,11 +729,26 @@ object TermuxBootstrapManager {
     }
   }
 
-  fun ensureResolvConf(usrDir: File) {
+  fun ensureResolvConf(usrDir: File, dnsServers: List<String> = emptyList()) {
     val etcDir = File(usrDir, "etc").apply { mkdirs() }
     val resolv = File(etcDir, "resolv.conf")
-    if (!resolv.isFile || resolv.length() == 0L) {
-      resolv.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n", StandardCharsets.UTF_8)
+    // P1-7: prefer the REAL Android DNS servers (ConnectivityManager ->
+    // LinkProperties, supplied by RuntimeEnvironment). Networks that block
+    // Google/Cloudflare DNS used to break git/apt/model calls because the
+    // file was hardcoded to 8.8.8.8 / 1.1.1.1 and never refreshed.
+    val servers = dnsServers.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(4)
+    val desired = buildString {
+      if (servers.isEmpty()) {
+        append("nameserver 8.8.8.8\n")
+        append("nameserver 1.1.1.1\n")
+      } else {
+        servers.forEach { append("nameserver ").append(it).append('\n') }
+        append("nameserver 8.8.8.8\n") // last-resort fallback after system servers
+      }
+    }
+    val current = runCatching { resolv.readText(StandardCharsets.UTF_8) }.getOrDefault("")
+    if (!resolv.isFile || current != desired) {
+      resolv.writeText(desired, StandardCharsets.UTF_8)
     }
   }
 

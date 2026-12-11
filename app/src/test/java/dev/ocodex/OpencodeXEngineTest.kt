@@ -128,11 +128,21 @@ class OpencodeXEngineTest {
 
     TermuxBootstrapManager.installAptAndDpkgHooks(usr, home, fakeBridge)
 
-    assertTrue(File(binDir, "patch-prefix").readText().contains("patch-prefix --from=\"com.termux\" --to=\"dev.ocodex\""))
+    // v4.5.3 (P0-1): the source package is stored as the split shell literal
+    // `"com.""termux"` so the raw 10 bytes never appear in the script — a
+    // stray patch-prefix pass can no longer rewrite the hook into a no-op.
+    val patchPrefix = File(binDir, "patch-prefix").readText()
+    assertTrue(patchPrefix.contains("patch-prefix --from=\"com.\"\"termux\" --to=\"dev.ocodex\""))
+    assertFalse(patchPrefix.contains("--from=\"com.termux\""))
     assertTrue(File(usr, "libexec/ocodex/relocate-debs").readText().contains("relocate-debs --apt"))
     assertTrue(File(usr, "etc/apt/apt.conf.d/99-ocodex-relocate").readText().contains("DPkg::Pre-Install-Pkgs"))
     assertTrue(File(binDir, "dpkg.real").isFile)
     assertTrue(fakeDpkg.readText().contains("OCODEX_DPKG_WRAPPER"))
+    // v4.5.3 (P0-2): hooks exec the stable bridge copy inside $PREFIX, not the
+    // APK native-library path that Android rewrites on every update.
+    assertTrue(File(usr, "libexec/ocodex/libbridge.so").readText() == "fake-bridge")
+    assertTrue(patchPrefix.contains("libexec/ocodex/libbridge.so"))
+    assertFalse(patchPrefix.contains("/data/app/"))
     testRoot.deleteRecursively()
   }
 

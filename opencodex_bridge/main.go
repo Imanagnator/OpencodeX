@@ -24,7 +24,12 @@ import (
 	"opencodex-bridge/pkg/workspace"
 )
 
-const bridgeVersion = "4.5.2"
+// bridgeVersion is the single version constant for the Go bridge binary.
+// scripts/build_bridge.sh injects the value from version.properties via
+// -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
+// app version again (P3-1). The default keeps `go build`/`go test` working
+// without the flag; CI always passes the real version.
+var bridgeVersion = "4.5.3"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -81,14 +86,31 @@ func runServer(args []string) int {
 
 	mux := http.NewServeMux()
 
-	// Unauthenticated liveness probe (loopback only)
+	// Unauthenticated liveness probe (loopback only).
+	// P2-6: this endpoint must not fingerprint the runtime — binary path,
+	// ports and internals live behind auth on /api/bridge/status. The app's
+	// boot loop only reads ok / opencode.running / opencode.port.
 	mux.HandleFunc("/api/bridge/health", func(w http.ResponseWriter, r *http.Request) {
+		ocStatus := mgr.Status(false)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":         true,
-			"version":    bridgeVersion,
-			"capability": relocate.Capability,
-			"uptimeMs":   time.Since(startedAt).Milliseconds(),
-			"opencode":   mgr.Status(false),
+			"ok":       true,
+			"version":  bridgeVersion,
+			"uptimeMs": time.Since(startedAt).Milliseconds(),
+			"opencode": map[string]interface{}{
+				"running":   ocStatus.Running,
+				"installed": ocStatus.Installed,
+				"port":      ocStatus.Port,
+			},
+		})
+	})
+
+	// P2-5: unknown /api/bridge/* routes used to fall through to the OpenCode
+	// proxy and answer with an empty/chunked 404 from upstream, which made
+	// API exploration confusing. ServeMux gives this subtree pattern priority
+	// over the wider /api/ proxy without affecting the concrete routes above.
+	mux.HandleFunc("/api/bridge/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error": "unknown bridge route: " + r.URL.Path,
 		})
 	})
 

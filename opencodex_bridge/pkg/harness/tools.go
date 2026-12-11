@@ -29,6 +29,10 @@ const (
 	maxGrepMatches     = 80
 	maxGlobMatches     = 200
 	maxTodoItems       = 32
+	// maxBashMemoryBytes bounds the bash tool's in-RAM capture; the model
+	// sees at most maxToolOutputBytes of it (P1-3: output used to buffer
+	// unboundedly before the final truncation).
+	maxBashMemoryBytes = 256 << 10
 )
 
 // toolSpec is one native tool exposed to the model. InputSchema follows the
@@ -231,28 +235,41 @@ func (s *Service) toolBash(ctx context.Context, wsRoot string, in toolInput) str
 	cmd := exec.CommandContext(runCtx, s.Workspace.ShellPath(), "-c", command)
 	cmd.Dir = wsRoot
 	cmd.Env = s.Workspace.ShellEnv(wsRoot)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	// P1-2: run in a dedicated process group and SIGKILL the WHOLE group on
+	// timeout; WaitDelay makes Wait return even when orphaned grandchildren
+	// (`sleep 5` under a 500 ms timeout) keep the pipes open.
+	workspace.HardenCommand(cmd)
+	buf := workspace.NewBoundedBuffer(maxBashMemoryBytes)
+	cmd.Stdout = buf
+	cmd.Stderr = buf
 	runErr := cmd.Run()
 
 	exit := 0
+	timedOut := false
 	if runErr != nil {
 		if ee, ok := runErr.(*exec.ExitError); ok {
 			exit = ee.ExitCode()
+			// A group-SIGKILL surfaces as ExitError with code -1.
+			if runCtx.Err() == context.DeadlineExceeded {
+				exit = 124
+				timedOut = true
+			}
 		} else if runCtx.Err() == context.DeadlineExceeded {
 			exit = 124
-			buf.WriteString("\n[command timed out]")
+			timedOut = true
 		} else {
 			return fmt.Sprintf("Error: %v", runErr)
 		}
 	}
-	out := strings.TrimRight(buf.String(), "\r\n")
+	if timedOut {
+		buf.WriteString("\n[command timed out]")
+	}
+	out := strings.TrimRight(buf.String()+buf.TruncationNote(), "\r\n")
 	if out == "" {
 		out = "(no output)"
 	}
 	if len(out) > maxToolOutputBytes {
-		out = out[:maxToolOutputBytes] + fmt.Sprintf("\n…[truncated %d bytes]", len(buf.String())-maxToolOutputBytes)
+		out = out[:maxToolOutputBytes] + fmt.Sprintf("\n…[truncated %d bytes]", len(out)-maxToolOutputBytes)
 	}
 	if exit != 0 {
 		return fmt.Sprintf("[exit code %d]\n%s", exit, out)
@@ -395,6 +412,12 @@ func (s *Service) toolGlob(wsRoot string, in toolInput) string {
 			}
 			return nil
 		}
+		// P1-1: symlink targets can live outside the workspace jail; a
+		// name-only listing is fine, but never report outside paths as
+		// if they were workspace files. Skip symlink entries entirely.
+		if workspace.IsSymlinkEntry(d) {
+			return nil
+		}
 		rel, rerr := filepath.Rel(wsRoot, p)
 		if rerr != nil {
 			return nil
@@ -453,6 +476,11 @@ func (s *Service) toolGrep(wsRoot string, in toolInput) string {
 			if p != wsRoot && workspace.SkippedDir(d.Name()) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		// P1-1: never read symlinked entries — os.ReadFile follows the
+		// link and would leak content from outside the workspace jail.
+		if workspace.IsSymlinkEntry(d) {
 			return nil
 		}
 		if nameRe != nil && !nameRe.MatchString(d.Name()) {

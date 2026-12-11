@@ -22,6 +22,36 @@ import (
 
 const Capability = "opencodex-relocate-debs/1"
 
+// protectedToolRelPaths (relative to the walked prefix root) are OpencodeX's
+// own relocation tooling. patch-prefix used to walk the ENTIRE $PREFIX —
+// including these scripts, whose contents carry the literal source package
+// string ("com.termux") in their --from flags. One apt run rewrote them into
+// `--from="dev.ocodex"` no-ops and every later fresh install failed (P0-1).
+// These paths are never byte-patched, whatever root is walked.
+var protectedToolRelPaths = []string{
+	"libexec/ocodex",
+	"bin/patch-prefix",
+	"bin/dpkg",
+	"bin/dpkg.real",
+	"etc/apt/apt.conf.d/99-ocodex-relocate",
+}
+
+// isProtectedToolPath reports whether path (already cleaned, absolute) is one
+// of the relocation tooling files, relative to root.
+func isProtectedToolPath(root, path string) bool {
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	for _, p := range protectedToolRelPaths {
+		if rel == p {
+			return true
+		}
+	}
+	return false
+}
+
 var defaultSkipExts = map[string]bool{
 	".apk": true, ".jar": true, ".zip": true, ".aar": true,
 	".whl": true, ".dex": true, ".jmod": true, ".png": true,
@@ -196,6 +226,13 @@ func PatchDirectory(root string, oldPkg, newPkg []byte, skipPrefix string) (int,
 		}
 		clean := filepath.Clean(path)
 		if cleanSkip != "" && (clean == cleanSkip || strings.HasPrefix(clean, cleanSkip+string(os.PathSeparator))) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		// Never patch our own relocation tooling (P0-1).
+		if isProtectedToolPath(root, path) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}

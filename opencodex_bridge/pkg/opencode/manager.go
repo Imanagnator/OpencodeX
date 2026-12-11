@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -169,6 +171,13 @@ func (m *Manager) buildEnv() []string {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			// Avoid leaking LD_PRELOAD from mismatched hosts into OpenCode
 			if k == "LD_PRELOAD" {
+				continue
+			}
+			// P1-6: BRIDGE_AUTH_TOKEN is the bridge's own inbound Bearer
+			// secret. The OpenCode child (and every shell tool IT spawns)
+			// must never inherit it — otherwise prompt-injected package
+			// scripts could replay the bridge API.
+			if k == "BRIDGE_AUTH_TOKEN" {
 				continue
 			}
 			envMap[k] = v
@@ -504,10 +513,12 @@ func (m *Manager) probeVersion(bin string) string {
 }
 
 // waitHealthy polls the child until its API answers. OpenCode 2.4.x serves the
-// API password-protected, so the probe sends the pinned Basic credentials and a
-// request only counts as healthy on a 2xx answer — a 401 (wrong/absent password)
-// or 404 (not the API) is NOT healthy. The old "anything below 500" check made a
-// 401 storm count as a healthy boot, which is exactly what shipped in v4.0.1.
+// API password-protected, so the probe sends the pinned Basic credentials.
+// P2-2: a bare 2xx is NOT enough — unknown routes fall through to OpenCode's
+// SPA fallback and return 200 text/html. A response only counts as healthy
+// when it is a 2xx whose Content-Type is JSON and whose body parses as a JSON
+// object (/api/info answers {"version":...}; /global/health answers a JSON
+// status). 401 (wrong/absent password) is reported explicitly.
 func (m *Manager) waitHealthy(ctx context.Context, port int, exited <-chan struct{}) error {
 	client := &http.Client{Timeout: 1200 * time.Millisecond}
 	auth := m.upstreamAuthHeader
@@ -537,12 +548,14 @@ func (m *Manager) waitHealthy(ctx context.Context, port int, exited <-chan struc
 				if err != nil {
 					continue
 				}
+				isJSON := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json")
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 				_ = resp.Body.Close()
 				code := resp.StatusCode
 				if code == http.StatusUnauthorized {
 					return errors.New("opencode serve rejected the bridge credentials (HTTP 401) — OPENCODE_PASSWORD mismatch")
 				}
-				if code >= 200 && code < 300 {
+				if code >= 200 && code < 300 && isJSON && json.Valid(body) {
 					return nil
 				}
 			}

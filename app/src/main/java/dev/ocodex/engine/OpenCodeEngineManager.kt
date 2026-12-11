@@ -176,6 +176,19 @@ object OpenCodeEngineManager {
             )
           }
 
+      // v4.5.3 P0-2: refresh the APT/dpkg relocation hooks against the stable
+      // bridge copy on EVERY boot — an app update used to leave the hooks
+      // pointing at the APK's old (now-dead) native-library path, so relocate-debs
+      // exited 127 and every fresh `pkg install` failed until re-setup.
+      runCatching {
+        TermuxBootstrapManager.ensureRuntimeHooks(app) { msg -> appendLog(LogLevel.INFO, msg) }
+      }
+          .onFailure { appendLog(LogLevel.WARN, "Relocation hook refresh failed: ${it.message}") }
+
+      // v4.5.3 P2-9: purge stale ~/.local/state/opencode/pty runtime dirs (the
+      // pty client leaks one per shell call while the daemon cannot start).
+      runCatching { TermuxBootstrapManager.cleanupStalePtyRuntimeDirs(RuntimeEnvironment.homeDir(app)) }
+
       val env = RuntimeEnvironment.prepareEnvironment(app, proxyPort = 0, config = cfg)
       val prefixDir = RuntimeEnvironment.prefixDir(app)
       val homeDir = RuntimeEnvironment.homeDir(app)
@@ -390,6 +403,14 @@ object OpenCodeEngineManager {
         val token = generateRandomTokenHex(24)
         currentAuthToken = token
         bridgeOnlyMode = true
+
+        // v4.5.3 P0-2/P2-9: same runtime self-heal as the full engine boot —
+        // the harness runtime also exposes exec/git used for `pkg install`.
+        runCatching {
+          TermuxBootstrapManager.ensureRuntimeHooks(app) { msg -> appendLog(LogLevel.INFO, msg) }
+        }
+            .onFailure { appendLog(LogLevel.WARN, "Relocation hook refresh failed: ${it.message}") }
+        runCatching { TermuxBootstrapManager.cleanupStalePtyRuntimeDirs(homeDir) }
 
         val bridgeBin = RuntimeEnvironment.bridgeBinary(app)
         val command =

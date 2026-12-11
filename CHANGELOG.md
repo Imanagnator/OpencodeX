@@ -11,6 +11,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.5.3] - 2026-12-11
+
+Hotfix release driven by the on-device v4.5.2 test & review report (AI agent running inside the app's own bridge/OpenCode stack). Every fix below was verified against the source before changing it.
+
+### Fixed — relocation & package manager (P0)
+- **APT/dpkg relocation no longer self-destructs (P0-1).** The `DPkg::Post-Invoke` pass walked the entire `$PREFIX` — including OpencodeX's own hook scripts, whose `--from="com.termux"` flags were byte-rewritten to `--from="dev.ocodex"`, turning every later fresh install into a `dpkg: unable to stat './data/data/com.termux'` failure. `patch-prefix` now **never touches its own tooling** (`libexec/ocodex/`, `bin/patch-prefix`, `bin/dpkg`, `bin/dpkg.real`, `etc/apt/apt.conf.d/99-ocodex-relocate` are protected paths in the Go walker), and the generated hooks additionally store the source package as a split shell literal (`"com.""termux"`, verified in `sh`/`dash`/`bash` to concatenate back to `com.termux`) so the raw bytes can never match. Verified by new Go regression tests.
+- **Hooks survive app updates (P0-2).** Hook scripts used to embed the APK's native-library path, which Android rewrites on every install/update — after an update `relocate-debs` exited 127 (`libbridge.so: not found`). The bridge binary is now kept at the stable path `$PREFIX/libexec/ocodex/libbridge.so` (auto-refreshed when size/mtime change) and the hooks point there. Hooks are also **re-installed on every engine boot** (`ensureRuntimeHooks`), not only during first-time setup.
+
+### Fixed — security & isolation (P1)
+- **Jail escape via symlinks closed in file search and harness grep/glob (P1-1).** `fs/search` followed symlinked entries with `os.ReadFile` and returned snippets of files outside the private home (reproduced on device with `sources.list`). Search, grep and glob walkers now skip symlinked entries entirely; regression tests included (read/write remain symlink-safe as before).
+- **Exec/harness timeouts actually bound wall-clock time (P1-2).** Commands run in their own process group (`Setpgid`), the context timeout SIGKILLs the whole group, and `WaitDelay` bounds pipe waits — `sleep 5` under a 500 ms timeout now returns after ~0.5 s instead of ~5 s. Applies to `/api/bridge/exec`, all git endpoints and the harness `bash` tool.
+- **Bounded shell output (P1-3).** `/api/bridge/exec` caps captured output at 1 MiB and the harness `bash` tool at 256 KiB with an explicit `…[output truncated — N more bytes were dropped]` marker, instead of buffering unbounded generator output in RAM (OOM risk).
+- **Missing directories are rejected, not silently replaced (P1-4).** `exec`, `files` list and `git/status` return `400 "directory not found: …"` for explicit but missing dirs — `git init` in a nonexistent dir used to run against the workspace root. `git/status` now jail-resolves like the other git endpoints.
+- **Cloud backup disabled (P1-5).** `android:allowBackup="false"` — provider API keys in SharedPreferences and the private `files/home` (OpenCode DB, chats, `opencode.json`, workspace) no longer go to Google Backup or device-to-device transfer. The bundled sample `backup_rules`/`data_extraction_rules` XMLs are no longer referenced.
+- **Bridge token scrubbed from the OpenCode child environment (P1-6).** `BRIDGE_AUTH_TOKEN` (the bridge's own inbound Bearer secret) is stripped from the env of the managed `opencode serve` process, so package-install scripts and tool shells can no longer read it.
+- **DNS no longer hardcoded to 8.8.8.8/1.1.1.1 (P1-7).** `resolv.conf` is generated from the device's real DNS servers (`ConnectivityManager` → `LinkProperties`) on every engine boot, with a public-resolver fallback — networks that block Google/Cloudflare DNS can now resolve apt/git/model traffic.
+
+### Fixed — reliability & UX (P2)
+- **Git panel: untracked files & unborn HEAD now diff correctly (P2-1).** `git diff` shows synthetic new-file diffs for untracked files (capped at 20), falls back to `git diff --cached` on a fresh repo instead of printing the raw `fatal: ambiguous argument 'HEAD'`, and all git invocations run with `-c core.quotepath=false -c color.ui=false` so unicode filenames stop appearing C-quoted. Committing from a subdirectory now stages only that directory (`git add -A -- .`), not the whole repository.
+- **Clone timeout errors surface (P2-11).** A timeout-killed git is no longer treated as a normal non-zero exit — clone responses now carry `error: "git timed out after …"`.
+- **OpenCode health probe can no longer false-positive on the SPA fallback (P2-2).** A boot only counts as healthy when the probe gets a 2xx **JSON** body (the `/global/health` HTML fallback used to pass as healthy).
+- **Unknown `/api/bridge/*` routes return a real JSON 404 (P2-5)** instead of falling through to the OpenCode proxy.
+- **Unauthenticated `/api/bridge/health` no longer leaks the OpenCode binary path, port details or capability (P2-6)** — the app's boot loop only needs `ok`/`opencode.running`/`opencode.port`, which stay.
+- **Editor writes preserve file permissions (P2-3)** — an existing 0644 file no longer becomes 0600 after saving; new files default to 0644.
+- **5 MB editor-write attempts now say the truth (P2-10)** — the write path returns `413` with the editor limit instead of "invalid json or body too large".
+- **Stale `~/.local/state/opencode/pty/` runtime dirs are purged (P2-9)** — dirs older than 24 h without live daemon state (`service.json`) are removed on boot (206 leaked dirs were found on device).
+- **Extensionless files (README, Makefile, Dockerfile, AGENTS.md, …) are now content-searched (P2-4)**, still guarded by the UTF-8/no-NUL sniff.
+- **`exec` uses the same shell resolution as the harness** (bash → prefix sh → system shells), removing a duplicate code path.
+
+### Fixed — build & docs (P3)
+- **Bridge version is generated from `version.properties` (P3-1)** via `-ldflags "-X main.bridgeVersion=…"` in `scripts/build_bridge.sh` (which also writes `bridge-manifest.json`) — the bridge can no longer report a stale version like "4.1.1" while the app is on 4.5.x.
+- README target-SDK and APK-size claims corrected (targetSdk = 28 by design for `execve()`; APK ~21 MB).
+
+### Known limitation (documented, not hidden)
+- The bundled `opencode-pty` 0.6.0 daemon (upstream binary pinned by OpenCode 2.4.6) hardcodes `/tmp`, which is not writable inside the Android sandbox — the daemon still cannot start on-device, so "background commands survive restarts" remains unavailable in this release. OpencodeX keeps installing it (harmless; OpenCode falls back to direct spawns) and now cleans up the runtime dirs it leaks. A real fix requires an upstream daemon honoring `TMPDIR`/`XDG_RUNTIME_DIR`.
+
 ## [4.5.2] - 2026-12-10
 
 ### Fixed

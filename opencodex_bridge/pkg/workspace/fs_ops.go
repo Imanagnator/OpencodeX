@@ -225,7 +225,17 @@ func (s *Service) HandleWriteFile(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxEditorFileBytes+(64<<10))
 	var req WriteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json or body too large"})
+		// P2-10: a MaxBytesReader abort is NOT "invalid json" — say what
+		// actually happened and include the limit.
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+				"error": fmt.Sprintf("request body exceeds the editor limit (%.0f MB) — save a smaller file",
+					float64(maxEditorFileBytes)/(1024*1024)),
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 	path, err := s.jailResolve(req.Path)
@@ -246,6 +256,12 @@ func (s *Service) HandleWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// P2-3: CreateTemp creates 0600 files; a plain rename silently downgraded
+	// existing 0644 files. Preserve the target's mode, defaulting to 0644.
+	fileMode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		fileMode = fi.Mode().Perm()
+	}
 	tmp, err := os.CreateTemp(dir, ".ocodex-write-*")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -254,6 +270,9 @@ func (s *Service) HandleWriteFile(w http.ResponseWriter, r *http.Request) {
 	tmpPath := tmp.Name()
 	_, writeErr := tmp.WriteString(req.Content)
 	closeErr := tmp.Close()
+	if writeErr == nil && closeErr == nil {
+		writeErr = os.Chmod(tmpPath, fileMode)
+	}
 	if writeErr == nil && closeErr == nil {
 		writeErr = os.Rename(tmpPath, path)
 	}
@@ -536,6 +555,12 @@ func (s *Service) HandleSearchFiles(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		}
+		// P1-1: never READ a symlinked entry — os.ReadFile follows the
+		// link and would surface file contents from outside the jail.
+		// (Name matches above are jail-local metadata and stay allowed.)
+		if IsSymlinkEntry(d) {
+			return nil
+		}
 		if fi, statErr := d.Info(); statErr == nil && fi.Size() <= (512<<10) && isTextExt(name) {
 			if raw, readErr := os.ReadFile(p); readErr == nil && utf8.Valid(raw) && !bytes.ContainsRune(raw, 0) {
 				if idx := indexFold(string(raw), query); idx >= 0 {
@@ -592,6 +617,12 @@ func atoiDefault(v string, def int) int {
 }
 
 func isTextExt(name string) bool {
+	// P2-4: extensionless files (README, LICENSE, Makefile, Dockerfile,
+	// AGENTS.md, ...) are common workspace files and were never searched.
+	// The UTF-8 + no-NUL sniff below guards against binary payloads.
+	if filepath.Ext(name) == "" {
+		return true
+	}
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".kt", ".kts", ".java", ".py",
 		".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".sh", ".bash",

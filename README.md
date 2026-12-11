@@ -12,7 +12,7 @@
 
 - **AntiGem-Style Path B Go Bridge (`opencodex_bridge/` → `jniLibs/arm64-v8a/libbridge.so`)**: Static pure-Go ARM64 binary (`GOOS=android GOARCH=arm64 CGO_ENABLED=0`, ~8 MB) extracted automatically by Android, running on `127.0.0.1:1244` with a random per-boot Bearer token, custom Android DNS/TLS support, zero-buffering SSE reverse proxy (`/api/opencode/x/...`), workspace/git/shell APIs, and a built-in `.deb` relocator (`relocate-debs` / `patch-prefix`).
 - **Exact 10-Byte Package Relocation (`dev.ocodex`) + `targetSdk = 28`**: Swaps `com.termux` → `dev.ocodex` byte-for-byte without shifting ELF binary offsets, allowing native `execve()` inside `/data/data/dev.ocodex/files/usr/` on Android 10–16 (distributed via GitHub Releases / F-Droid).
-- **Real First-Install Setup & Download (`TermuxBootstrapManager` + `RuntimeSetupManager`)**: Lean ~15 MB APK! On first launch, downloads & patches Termux `bootstrap-aarch64.zip` (~32 MB), installs APT/dpkg auto-patching hooks (`99-ocodex-relocate` + `dpkg` wrapper), downloads & SHA-256 verifies native Android Bionic **OpenCode v2.4.6** (`bd-loser/opencode-bionic`, ~68 MB), and boots the Go Bridge + OpenCode automatically.
+- **Real First-Install Setup & Download (`TermuxBootstrapManager` + `RuntimeSetupManager`)**: Lean ~21 MB APK! On first launch, downloads & patches Termux `bootstrap-aarch64.zip` (~32 MB), installs APT/dpkg auto-patching hooks (`99-ocodex-relocate` + `dpkg` wrapper, self-healing on every engine boot), downloads & SHA-256 verifies native Android Bionic **OpenCode v2.4.6** (`bd-loser/opencode-bionic`, ~68 MB), and boots the Go Bridge + OpenCode automatically.
 - **OpenCode Login-Free System Preserved**: Highlights OpenCode's built-in **Free models (no login or API key needed)** right at the top of the model picker, with optional provider API keys via `/api/credential`.
 - **Modern Dark & Light Chat UI (`dev.ocodex.ui.chat.*`)**: Built with `Plus Jakarta Sans` + `JetBrains Mono`, frosted app bar with glowing `>_` badge and interactive model/mode pill, slide-in Conversations & Workspace drawer (with search & Markdown export), starter cards, syntax-highlighted code blocks with Copy, full-detail expandable tool-run cards (pretty JSON input, real output, errors, duration), colored diff cards, Play-compliant `OpenDocument` file/image ingest (files are copied into the workspace), and Dark/Light/System theme toggle.
 - **Workspace Tool Panels (v4)**: Slide-over **Files** panel (browse, search names & contents, create/rename/delete, mono-font code editor with save) and **Git** panel (clone by URL, branch/dirty status, commit, recent commits, colored working diff) — both served by the jail-resolved Go Bridge filesystem/git endpoints (`/api/bridge/fs/*`, `/api/bridge/git/*`, `/api/bridge/opencode/logs`).
@@ -55,7 +55,7 @@ OpencodeX/
 ### Prerequisites
 
 - **JDK 21** (Temurin recommended)
-- **Android SDK** (Compile SDK 36.1, Min SDK 24, Target SDK 36)
+- **Android SDK** (Compile SDK 36.1, Min SDK 24; **targetSdk stays 28 by design** — it is required for the native `execve()` runtime; distribution is GitHub Releases / F-Droid, not Play)
 - **Git**
 
 ### Building Locally
