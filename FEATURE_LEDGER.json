@@ -1,10 +1,10 @@
 {
   "project": "OpencodeX",
-  "version": "4.5.1",
-  "versionCode": 16,
-  "tag": "v4.5.1",
-  "commit": "cdfa3dab152d7c1e7648572541f4e8e7a44174da",
-  "updatedAt": "2026-12-10",
+  "version": "4.6.0",
+  "versionCode": 20,
+  "tag": "v4.6.0",
+  "commit": "a3f169c",
+  "updatedAt": "2026-12-12",
   "features": [
     {
       "id": "zero-proot-runtime",
@@ -307,8 +307,38 @@
         "app/src/main/java/dev/ocodex/ui/settings/SettingsScreen.kt",
         "app/src/test/java/dev/ocodex/OpencodeXEngineTest.kt"
       ]
+    },
+    {
+      "area": "git",
+      "since": "4.6.0",
+      "summary": "Interactive git: 6 bridge endpoints (stage/discard/branches/branch/pull/push) + per-file panel rows with stage/unstage/discard, branch switcher + create field, Pull/Push buttons"
+    },
+    {
+      "area": "engine",
+      "since": "4.6.0",
+      "summary": "opencode-pty socket-dir env contract: OPENCODE_PTY_SOCKET_DIR=$PREFIX/tmp + probe/production env parity, :r2 contract markers, disabled-binary restore"
+    },
+    {
+      "area": "downloads",
+      "since": "4.6.0",
+      "summary": "Hardened .part resume: 416 finalize-or-reset, .part.url sidecar (no cross-URL append), 4xx cleanup, pty-tarball 3-attempt retry"
+    },
+    {
+      "area": "search",
+      "since": "4.6.0",
+      "summary": "includeHidden tri-state; hidden dirs searched by default; .git/node_modules/build always excluded"
+    },
+    {
+      "area": "i18n",
+      "since": "4.6.0",
+      "summary": "values-zh-rCN/hi/bn/es/fr/ar full 15-string locale sets"
+    },
+    {
+      "area": "bridge",
+      "since": "4.6.0",
+      "summary": "/api/bridge/health returns {ok:true} only (no runtime fingerprint)"
     }
   ],
-  "lastUpdated": "2026-12-10",
+  "lastUpdated": "2026-12-12",
   "currentVersion": "4.5.2"
 }
