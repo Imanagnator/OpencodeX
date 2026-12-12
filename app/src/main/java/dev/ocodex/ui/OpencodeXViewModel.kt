@@ -30,6 +30,7 @@ import dev.ocodex.opencode.BridgeWorkspaceClient
 import dev.ocodex.opencode.ByoakDirectClient
 import dev.ocodex.opencode.FsEntry
 import dev.ocodex.opencode.FsSearchHit
+import dev.ocodex.opencode.GitBranchEntry
 import dev.ocodex.opencode.GitCommitEntry
 import dev.ocodex.opencode.HarnessClient
 import dev.ocodex.opencode.HarnessEvent
@@ -130,6 +131,25 @@ data class FilesPanelState(
     val openFile: OpenFileState? = null,
 )
 
+data class GitFileStatus(
+    val path: String,
+    val origPath: String?,
+    val indexState: Char,
+    val workState: Char,
+) {
+  /** Has an index entry that differs from HEAD (or is new in the index). */
+  val staged: Boolean
+    get() = indexState != ' ' && indexState != '?'
+
+  /** Untracked file ("??" in both columns). */
+  val untracked: Boolean
+    get() = indexState == '?' && workState == '?'
+
+  /** Working tree differs from the index (or the file is untracked). */
+  val hasUnstagedChanges: Boolean
+    get() = workState != ' ' && workState != '?'
+}
+
 data class GitPanelState(
     val loading: Boolean = false,
     val available: Boolean = true,
@@ -144,6 +164,13 @@ data class GitPanelState(
     val commitMessage: String = "",
     val commitRunning: Boolean = false,
     val error: String? = null,
+    // v4.6.0: interactive git — per-file rows, branch picker, pull/push.
+    val files: List<GitFileStatus> = emptyList(),
+    val branches: List<GitBranchEntry> = emptyList(),
+    val newBranchName: String = "",
+    val fileOpRunning: Boolean = false,
+    val branchOpRunning: Boolean = false,
+    val syncRunning: Boolean = false,
 )
 
 data class ChatUiState(
@@ -2638,6 +2665,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           status.output.lineSequence().count { it.isNotBlank() && !it.startsWith("## ") }
       val commits = runCatching { bridgeClient.gitLog(dir, 30) }.getOrDefault(emptyList())
       val diff = runCatching { bridgeClient.gitDiff(dir) }.getOrDefault("")
+      val branches =
+          runCatching { bridgeClient.gitBranches(dir) }.getOrNull()?.branches ?: emptyList()
       _uiState.update {
         it.copy(
             git =
@@ -2649,11 +2678,31 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
                     dirtyCount = dirty,
                     commits = commits,
                     diffText = diff,
+                    files = parseGitStatusLines(status.output),
+                    branches = branches,
                 )
         )
       }
     }
   }
+
+  /** Parses `git status --short` rows (XY <path> / "R  old -> new"). */
+  private fun parseGitStatusLines(raw: String): List<GitFileStatus> =
+      raw.lineSequence()
+          .filter { it.isNotBlank() && !it.startsWith("## ") && it.length >= 4 }
+          .map { line ->
+            val x = line[0]
+            val y = line[1]
+            var rest = line.substring(3).trim()
+            var orig: String? = null
+            val arrow = rest.indexOf(" -> ")
+            if (arrow >= 0) {
+              orig = rest.substring(0, arrow)
+              rest = rest.substring(arrow + 4)
+            }
+            GitFileStatus(path = rest, origPath = orig, indexState = x, workState = y)
+          }
+          .toList()
 
   fun showGitFileDiff(path: String?) {
     val dir = _uiState.value.activeWorkspacePath
@@ -2697,6 +2746,161 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           .onFailure { e ->
             _uiState.update { it.copy(git = it.git.copy(commitRunning = false)) }
             showToast("Commit failed: ${e.message ?: "unknown error"}", isError = true)
+          }
+    }
+  }
+
+  // ── v4.6.0: interactive git — stage/unstage, discard, branches, pull/push ──
+
+  /** Client-side mirror of the bridge's branch-name rules (git-check-refnames subset). */
+  private fun isValidBranchName(name: String): Boolean =
+      name.matches(Regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$")) &&
+          !name.contains("..") && !name.endsWith(".lock") && !name.contains("//")
+
+  fun stageGitFiles(paths: List<String>, unstage: Boolean) {
+    if (!requireLocalBridge()) return
+    if (paths.isEmpty()) return
+    if (_uiState.value.git.fileOpRunning) return
+    _uiState.update { it.copy(git = it.git.copy(fileOpRunning = true)) }
+    val dir = _uiState.value.activeWorkspacePath
+    viewModelScope.launch {
+      runCatching { bridgeClient.gitStage(dir, paths, unstage) }
+          .onSuccess { result ->
+            _uiState.update { it.copy(git = it.git.copy(fileOpRunning = false)) }
+            if (!result.ok) {
+              showToast(result.error.ifBlank { result.output.ifBlank { "git add failed" } }.take(140), isError = true)
+            }
+            refreshGitData()
+          }
+          .onFailure { e ->
+            _uiState.update { it.copy(git = it.git.copy(fileOpRunning = false)) }
+            showToast("Staging failed: ${e.message ?: "network error"}", isError = true)
+          }
+    }
+  }
+
+  fun discardGitFiles(paths: List<String>) {
+    if (!requireLocalBridge()) return
+    if (paths.isEmpty()) return
+    if (_uiState.value.git.fileOpRunning) return
+    _uiState.update { it.copy(git = it.git.copy(fileOpRunning = true)) }
+    val dir = _uiState.value.activeWorkspacePath
+    viewModelScope.launch {
+      runCatching { bridgeClient.gitDiscard(dir, paths) }
+          .onSuccess { result ->
+            _uiState.update { it.copy(git = it.git.copy(fileOpRunning = false)) }
+            if (result.ok) {
+              val n = result.restored.size + result.removed.size
+              showToast("Discarded $n change${if (n == 1) "" else "s"}")
+            } else {
+              showToast(result.failures.firstOrNull()?.take(140) ?: "discard failed", isError = true)
+            }
+            refreshGitData()
+          }
+          .onFailure { e ->
+            _uiState.update { it.copy(git = it.git.copy(fileOpRunning = false)) }
+            showToast("Discard failed: ${e.message ?: "network error"}", isError = true)
+          }
+    }
+  }
+
+  fun updateNewBranchName(name: String) {
+    _uiState.update { it.copy(git = it.git.copy(newBranchName = name)) }
+  }
+
+  fun switchGitBranch(name: String) {
+    if (!requireLocalBridge()) return
+    if (_uiState.value.git.branchOpRunning) return
+    _uiState.update { it.copy(git = it.git.copy(branchOpRunning = true)) }
+    val dir = _uiState.value.activeWorkspacePath
+    viewModelScope.launch {
+      runCatching { bridgeClient.gitBranchOp(dir, name, create = false) }
+          .onSuccess { result ->
+            _uiState.update { it.copy(git = it.git.copy(branchOpRunning = false)) }
+            if (result.ok) {
+              showToast("Switched to $name")
+            } else {
+              showToast(result.error.ifBlank { result.output.ifBlank { "checkout failed" } }.take(140), isError = true)
+            }
+            refreshGitData()
+          }
+          .onFailure { e ->
+            _uiState.update { it.copy(git = it.git.copy(branchOpRunning = false)) }
+            showToast("Checkout failed: ${e.message ?: "network error"}", isError = true)
+          }
+    }
+  }
+
+  fun createGitBranch() {
+    if (!requireLocalBridge()) return
+    val name = _uiState.value.git.newBranchName.trim()
+    if (!isValidBranchName(name)) {
+      showToast("Branch name: letters, digits, '.', '_' '/' or '-'", isError = true)
+      return
+    }
+    if (_uiState.value.git.branchOpRunning) return
+    _uiState.update { it.copy(git = it.git.copy(branchOpRunning = true)) }
+    val dir = _uiState.value.activeWorkspacePath
+    viewModelScope.launch {
+      runCatching { bridgeClient.gitBranchOp(dir, name, create = true) }
+          .onSuccess { result ->
+            _uiState.update { it.copy(git = it.git.copy(branchOpRunning = false, newBranchName = "")) }
+            if (result.ok) {
+              showToast("Created branch $name")
+            } else {
+              showToast(result.error.ifBlank { result.output.ifBlank { "branch creation failed" } }.take(140), isError = true)
+            }
+            refreshGitData()
+          }
+          .onFailure { e ->
+            _uiState.update { it.copy(git = it.git.copy(branchOpRunning = false)) }
+            showToast("Branch creation failed: ${e.message ?: "network error"}", isError = true)
+          }
+    }
+  }
+
+  fun pullGit() {
+    if (!requireLocalBridge()) return
+    if (_uiState.value.git.syncRunning) return
+    _uiState.update { it.copy(git = it.git.copy(syncRunning = true)) }
+    val dir = _uiState.value.activeWorkspacePath
+    viewModelScope.launch {
+      runCatching { bridgeClient.gitPull(dir) }
+          .onSuccess { result ->
+            _uiState.update { it.copy(git = it.git.copy(syncRunning = false)) }
+            if (result.ok) {
+              showToast(result.output.ifBlank { "Pull complete" }.take(140))
+            } else {
+              showToast(result.error.ifBlank { result.output.ifBlank { "pull failed" } }.take(140), isError = true)
+            }
+            refreshGitData()
+          }
+          .onFailure { e ->
+            _uiState.update { it.copy(git = it.git.copy(syncRunning = false)) }
+            showToast("Pull failed: ${e.message ?: "network error"}", isError = true)
+          }
+    }
+  }
+
+  fun pushGit() {
+    if (!requireLocalBridge()) return
+    if (_uiState.value.git.syncRunning) return
+    _uiState.update { it.copy(git = it.git.copy(syncRunning = true)) }
+    val dir = _uiState.value.activeWorkspacePath
+    viewModelScope.launch {
+      runCatching { bridgeClient.gitPush(dir) }
+          .onSuccess { result ->
+            _uiState.update { it.copy(git = it.git.copy(syncRunning = false)) }
+            if (result.ok) {
+              showToast(result.output.ifBlank { "Push complete" }.take(140))
+            } else {
+              showToast(result.error.ifBlank { result.output.ifBlank { "push failed" } }.take(140), isError = true)
+            }
+            refreshGitData()
+          }
+          .onFailure { e ->
+            _uiState.update { it.copy(git = it.git.copy(syncRunning = false)) }
+            showToast("Push failed: ${e.message ?: "network error"}", isError = true)
           }
     }
   }

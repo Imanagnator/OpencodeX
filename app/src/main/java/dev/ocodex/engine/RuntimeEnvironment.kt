@@ -233,12 +233,19 @@ object RuntimeEnvironment {
     // v2.4.6 sources (packages/core/src/persistent-pty/daemon.ts): the client resolves
     // `process.env.OPENCODE_PTY_BIN || "opencode-pty"`; an absolute pin removes any
     // dependence on $PATH lookup for the daemon spawn.
+    // v4.6.0: the daemon resolves its control-socket root from OPENCODE_PTY_SOCKET_DIR
+    // (verified upstream at the pinned ref: packages/process-daemon/src/daemon/unix.rs
+    // falls back to a hardcoded `/tmp/opencode-pty-<uid>/` when unset — `/tmp` is
+    // unwritable for the app UID, which is what failed the v4.5.4 probe with EACCES /
+    // "Permission denied"). $PREFIX/tmp exists and is app-writable; OpenCode's client
+    // spawns the daemon detached WITHOUT an env override, so the daemon inherits this
+    // variable and both sides agree on the socket location. The runtime dir is already
+    // correct via XDG_STATE_HOME below (client passes --runtime-dir explicitly).
+    env["OPENCODE_PTY_SOCKET_DIR"] = tmp.absolutePath
     // v4.5.4 (P0-2): only when the boot-time probe verdict for the CURRENT daemon
-    // version says "usable". The upstream daemon hardcodes /tmp (unwritable for the
-    // app UID), so pinning it unconditionally made OpenCode attempt — and fail — a
-    // daemon spawn on EVERY shell call. With the probe verdict "unusable" the binary
-    // is moved aside and the env var stays unset; OpenCode then fails its PATH lookup
-    // instantly and spawns shell commands directly.
+    // version says "usable". A failing probe parks the binary aside and leaves the
+    // env var unset; OpenCode then fails its PATH lookup instantly and spawns shell
+    // commands directly.
     val ptyBin = File(usr, "bin/opencode-pty")
     if (ptyBin.isFile && ptyBin.length() > 0L && TermuxBootstrapManager.isPtyDaemonUsable(usr)) {
       env["OPENCODE_PTY_BIN"] = ptyBin.absolutePath

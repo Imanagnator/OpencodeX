@@ -652,11 +652,24 @@ object RuntimeSetupManager {
    *    network I/O) when the destination filesystem has less than
    *    [minFreeBytes] free, so a failed 68 MB download can no longer fill
    *    the last megabytes of a device.
-   *  * **HTTP Range resume** — a completed-but-invalidated `.part` file is
-   *    kept on failure (it used to be deleted) and the next attempt sends
-   *    `Range: bytes=<len>-`; a 206 answer appends to it, a 200 answer
+   *  * **HTTP Range resume** — a partially downloaded `.part` file is kept
+   *    on transient failure (it used to be deleted) and the next attempt
+   *    sends `Range: bytes=<len>-`; a 206 answer appends to it, a 200 answer
    *    restarts from zero. Interrupted 32/68 MB downloads no longer restart
    *    from byte 0.
+   *
+   * v4.6.0 fixes two resume-path defects found by source audit:
+   *  * **416 brick** — a `.part` that reached full size but was never renamed
+   *    (app killed at 100%) made every retry send `Range: bytes=<full>-`, get
+   *    `416 Range Not Satisfiable` and throw forever. Now 416 finalizes a
+   *    part that already satisfies the size contract (rename to destination)
+   *    and otherwise deletes the bogus part so the download can restart.
+   *  * **Cross-URL resume** — the pinned asset can fall back to a different
+   *    upstream URL; appending ITS bytes onto the old `.part` would corrupt.
+   *    A `.part.url` sidecar records the URL a part belongs to; resume only
+   *    happens when both match, otherwise the stale part is discarded.
+   *  * Permanent client errors (403/404/…) now delete the stale part instead
+   *    of hoarding bytes that can never be validated.
    */
   private fun downloadFileWithProgress(
       urlStr: String,
@@ -679,7 +692,16 @@ object RuntimeSetupManager {
 
     var conn: HttpURLConnection? = null
     val tempFile = File(destination.parentFile, "${destination.name}.part")
+    // v4.6.0: a .part belongs to exactly ONE upstream URL. The fallback
+    // release resolution may serve different bytes under the same file name,
+    // so resume without this guard could append foreign bytes.
+    val partUrlNote = File(destination.parentFile, "${destination.name}.part.url")
     try {
+      val stalePart = tempFile.isFile && (!partUrlNote.isFile || runCatching { partUrlNote.readText().trim() }.getOrDefault("") != urlStr)
+      if (stalePart) {
+        tempFile.delete()
+        partUrlNote.delete()
+      }
       // Resume: reuse a previously (partially) downloaded .part file.
       val alreadyHave = if (tempFile.isFile) tempFile.length() else 0L
       conn =
@@ -689,6 +711,7 @@ object RuntimeSetupManager {
             connectTimeout = 15_000
             readTimeout = 60_000
             setRequestProperty("User-Agent", "OpencodeX-Android/${BuildConfig.VERSION_NAME}")
+            setRequestProperty("Accept-Encoding", "identity")
             if (alreadyHave > 0L) {
               setRequestProperty("Range", "bytes=$alreadyHave-")
             }
@@ -699,13 +722,41 @@ object RuntimeSetupManager {
         alreadyHave > 0L && status == 206 -> {
           resumeFrom = alreadyHave
         }
+        // v4.6.0: 416 means our Range start is at/behind EOF — the part is
+        // either already complete (crash between download end and rename) or
+        // nonsense. Finalize a satisfying part, otherwise reset cleanly.
+        status == 416 -> {
+          conn.disconnect()
+          conn = null
+          val partLen = if (tempFile.isFile) tempFile.length() else 0L
+          if (partLen >= minValidBytes && (expectedBytes <= 0L || partLen == expectedBytes)) {
+            if (destination.exists()) destination.delete()
+            if (!tempFile.renameTo(destination)) {
+              tempFile.copyTo(destination, overwrite = true)
+              tempFile.delete()
+            }
+            partUrlNote.delete()
+            return@runCatching partLen
+          }
+          tempFile.delete()
+          partUrlNote.delete()
+          throw IllegalStateException("HTTP 416 for a ${partLen}-byte part (min $minValidBytes) — restart from zero")
+        }
         // Server does not honor Range (or we have nothing to resume): restart.
         status in 200..299 -> {
           resumeFrom = 0L
           if (alreadyHave > 0L) tempFile.delete()
         }
+        // v4.6.0: permanent client errors cannot be fixed by retrying with
+        // the same part — drop it so no stale bytes survive a URL change.
+        status in 400..499 -> {
+          tempFile.delete()
+          partUrlNote.delete()
+          throw IllegalStateException("HTTP $status")
+        }
         else -> throw IllegalStateException("HTTP $status")
       }
+      runCatching { partUrlNote.writeText(urlStr) }
       val total = if (conn.contentLengthLong > 0) conn.contentLengthLong + resumeFrom else -1L
       var downloaded = resumeFrom
 
@@ -740,6 +791,7 @@ object RuntimeSetupManager {
         tempFile.copyTo(destination, overwrite = true)
         tempFile.delete()
       }
+      partUrlNote.delete()
       downloaded
     } catch (e: Exception) {
       // v4.5.4 (P2-6): KEEP the partial file for the next resume attempt,
@@ -747,6 +799,7 @@ object RuntimeSetupManager {
       runCatching {
         if (tempFile.isFile && (expectedBytes > 0L && tempFile.length() > expectedBytes)) {
           tempFile.delete()
+          partUrlNote.delete()
         }
       }
       throw e

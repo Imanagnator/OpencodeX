@@ -21,8 +21,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CallSplit
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Undo
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,6 +51,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ocodex.ui.GitFileStatus
 import dev.ocodex.ui.GitPanelState
 import dev.ocodex.ui.OpencodeXViewModel
 import dev.ocodex.ui.theme.JetBrainsMonoFamily
@@ -57,6 +64,28 @@ fun GitPanel(
     onClose: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
+  var discardTarget by rememberSaveable { mutableStateOf<GitFileStatus?>(null) }
+  discardTarget?.let { target ->
+    AlertDialog(
+        onDismissRequest = { discardTarget = null },
+        title = { Text("Discard changes?") },
+        text = {
+          Text(
+              if (target.untracked)
+                  "\"${target.path}\" is untracked — discarding deletes the file from disk."
+              else "Working-tree changes to \"${target.path}\" are restored to the last staged state.",
+          )
+        },
+        confirmButton = {
+          TextButton(onClick = {
+            val t = discardTarget
+            discardTarget = null
+            if (t != null) viewModel.discardGitFiles(listOf(t.path))
+          }) { Text("Discard", color = palette.red) }
+        },
+        dismissButton = { TextButton(onClick = { discardTarget = null }) { Text("Keep") } },
+    )
+  }
   ToolPanelScaffold(
       title = "Git",
       subtitle = if (state.branch.isBlank()) "workspace" else "branch ${state.branch}",
@@ -181,22 +210,164 @@ fun GitPanel(
                 Modifier.fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 8.dp)
                     .background(palette.codeBg, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
         ) {
-          state.statusRaw.lines()
-              .filter { it.isNotBlank() && !it.startsWith("## ") }
-              .forEach { line ->
-                Text(
-                    text = line,
-                    style =
-                        TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 11.sp, lineHeight = 16.sp),
-                    color = palette.textDim,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-              }
+          state.files.forEach { file ->
+            GitFileRow(
+                file = file,
+                palette = palette,
+                busy = state.fileOpRunning,
+                onStage = { viewModel.stageGitFiles(listOf(file.path), unstage = false) },
+                onUnstage = { viewModel.stageGitFiles(listOf(file.path), unstage = true) },
+                onDiscard = { discardTarget = file },
+                onOpenDiff = { viewModel.showGitFileDiff(file.path) },
+            )
+          }
         }
       }
+
+      // ── Branches ──
+      SectionLabel("Branches")
+      if (state.branches.isEmpty()) {
+        Text(
+            text = "No local branches yet (a commit creates the first one).",
+            style = MonoCaptionStyle,
+            color = palette.faint,
+            modifier = Modifier.padding(horizontal = 14.dp),
+        )
+      } else {
+        Column(modifier = Modifier.padding(horizontal = 14.dp)) {
+          state.branches.forEach { branch ->
+            Row(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .clickable(enabled = !state.branchOpRunning && !branch.current) {
+                          viewModel.switchGitBranch(branch.name)
+                        }
+                        .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(
+                  Icons.Outlined.CallSplit,
+                  contentDescription = "Branch ${branch.name}",
+                  tint = if (branch.current) palette.accent else palette.faint,
+                  modifier = Modifier.size(14.dp),
+              )
+              Column(modifier = Modifier.weight(1f).padding(start = 10.dp)) {
+                Text(
+                    text = branch.name + if (branch.current) "  (current)" else "",
+                    style =
+                        TextStyle(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 12.sp,
+                            fontWeight = if (branch.current) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal,
+                        ),
+                    color = if (branch.current) palette.accent else palette.textDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (branch.upstream.isNotBlank()) {
+                  Text(
+                      text = "upstream ${branch.upstream}",
+                      style = MonoCaptionStyle,
+                      color = palette.faint,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+              if (state.branchOpRunning && branch.current) {
+                CircularProgressIndicator(
+                    color = palette.accent,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(14.dp),
+                )
+              }
+            }
+          }
+        }
+      }
+      Row(
+          modifier =
+              Modifier.fillMaxWidth()
+                  .padding(horizontal = 14.dp)
+                  .background(palette.surface2, RoundedCornerShape(10.dp))
+                  .padding(horizontal = 12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        BasicTextField(
+            value = state.newBranchName,
+            onValueChange = viewModel::updateNewBranchName,
+            singleLine = true,
+            enabled = !state.branchOpRunning,
+            textStyle =
+                TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp, color = palette.text),
+            cursorBrush = SolidColor(palette.accent),
+            decorationBox = { inner ->
+              Box(modifier = Modifier.padding(vertical = 10.dp)) {
+                if (state.newBranchName.isEmpty()) {
+                  Text(
+                      "new branch name",
+                      style =
+                          TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp, color = palette.faint),
+                  )
+                }
+                inner()
+              }
+            },
+            modifier = Modifier.weight(1f),
+        )
+        if (state.branchOpRunning) {
+          CircularProgressIndicator(
+              color = palette.accent,
+              strokeWidth = 2.dp,
+              modifier = Modifier.padding(start = 10.dp).size(16.dp),
+          )
+        } else {
+          Text(
+              text = "Create",
+              style =
+                  TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+              color = if (state.newBranchName.isNotBlank()) palette.accent else palette.faint,
+              modifier =
+                  Modifier.clickable(enabled = state.newBranchName.isNotBlank(), onClick = viewModel::createGitBranch)
+                      .padding(start = 12.dp, top = 10.dp, bottom = 10.dp),
+          )
+        }
+      }
+
+      // ── Sync (pull / push) ──
+      SectionLabel("Sync with remote")
+      Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        SyncButton(
+            label = "Pull",
+            icon = Icons.Outlined.CloudDownload,
+            enabled = !state.syncRunning && state.branch.isNotBlank(),
+            running = state.syncRunning,
+            palette = palette,
+            onClick = viewModel::pullGit,
+        )
+        SyncButton(
+            label = "Push",
+            icon = Icons.Outlined.CloudUpload,
+            enabled = !state.syncRunning && state.branch.isNotBlank(),
+            running = state.syncRunning,
+            palette = palette,
+            onClick = viewModel::pushGit,
+        )
+      }
+      Text(
+          text =
+              "Pull fast-forwards only (no surprise merges). Push uses your remote's " +
+                  "configured credentials — HTTPS remotes need them embedded, SSH needs a key.",
+          style = MonoCaptionStyle,
+          color = palette.faint,
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+      )
 
       // ── Commit section ──
       SectionLabel("Commit changes")
@@ -308,6 +479,138 @@ fun GitPanel(
           }
         }
       }
+    }
+  }
+}
+
+/** v4.6.0: one changed file with stage / unstage / discard actions. */
+@Composable
+private fun GitFileRow(
+    file: GitFileStatus,
+    palette: dev.ocodex.ui.theme.OpencodePalette,
+    busy: Boolean,
+    onStage: () -> Unit,
+    onUnstage: () -> Unit,
+    onDiscard: () -> Unit,
+    onOpenDiff: () -> Unit,
+) {
+  Row(
+      modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+        text = "${file.indexState}${file.workState}",
+        style =
+            TextStyle(
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 11.sp,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+            ),
+        color =
+            when {
+              file.untracked -> palette.amber
+              file.staged -> palette.green
+              else -> palette.accentSecondary
+            },
+        modifier = Modifier.padding(start = 8.dp),
+    )
+    Column(
+        modifier =
+            Modifier.weight(1f)
+                .clickable(enabled = !busy, onClick = onOpenDiff)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+      Text(
+          text = file.path,
+          style =
+              TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 11.5.sp, lineHeight = 15.sp),
+          color = palette.textDim,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+      )
+      if (file.origPath != null) {
+        Text(
+            text = "renamed from ${file.origPath}",
+            style = MonoCaptionStyle,
+            color = palette.faint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+    if (!busy && file.hasUnstagedChanges) {
+      IconButton(onClick = onStage, enabled = !busy, modifier = Modifier.size(30.dp)) {
+        Icon(
+            Icons.Outlined.Add,
+            contentDescription = "Stage ${file.path}",
+            tint = palette.green,
+            modifier = Modifier.size(16.dp),
+        )
+      }
+    }
+    if (!busy && file.staged) {
+      IconButton(onClick = onUnstage, enabled = !busy, modifier = Modifier.size(30.dp)) {
+        Icon(
+            Icons.Outlined.Undo,
+            contentDescription = "Unstage ${file.path}",
+            tint = palette.textDim,
+            modifier = Modifier.size(16.dp),
+        )
+      }
+    }
+    if (!busy && (file.hasUnstagedChanges || file.untracked)) {
+      IconButton(onClick = onDiscard, enabled = !busy, modifier = Modifier.size(30.dp)) {
+        Icon(
+            Icons.Outlined.Delete,
+            contentDescription = "Discard changes in ${file.path}",
+            tint = palette.red,
+            modifier = Modifier.size(16.dp),
+        )
+      }
+    }
+  }
+}
+
+/** v4.6.0: bordered Pull/Push action button with an inline busy spinner. */
+@Composable
+private fun SyncButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean,
+    running: Boolean,
+    palette: dev.ocodex.ui.theme.OpencodePalette,
+    onClick: () -> Unit,
+) {
+  Surface(
+      shape = RoundedCornerShape(10.dp),
+      color = palette.surface2,
+      border = BorderStroke(1.dp, if (enabled) palette.accent.copy(alpha = 0.4f) else palette.border),
+      modifier = Modifier.clickable(enabled = enabled && !running, onClick = onClick),
+  ) {
+    Row(
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+      if (running) {
+        CircularProgressIndicator(
+            color = palette.accent,
+            strokeWidth = 2.dp,
+            modifier = Modifier.size(14.dp),
+        )
+      } else {
+        Icon(icon, contentDescription = label, tint = palette.accent, modifier = Modifier.size(15.dp))
+      }
+      Text(
+          text = label,
+          style =
+              TextStyle(
+                  fontFamily = JetBrainsMonoFamily,
+                  fontSize = 12.sp,
+                  fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+              ),
+          color = if (enabled) palette.accent else palette.faint,
+          modifier = Modifier.padding(start = 8.dp),
+      )
     }
   }
 }

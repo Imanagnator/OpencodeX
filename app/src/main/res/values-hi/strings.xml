@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hindi (hi) -->
+<resources>
+    <string name="app_name">OpencodeX</string>
+    <string name="notification_channel_engine">OpencodeX लोकल इंजन</string>
+    <string name="notification_channel_engine_desc">डिवाइस पर स्थानीय ARM64 OpenCode AI सर्वर को चालू रखता है।</string>
+    <string name="action_stop_engine">रोकें</string>
+    <string name="cd_open_drawer">बातचीत ड्रॉअर खोलें</string>
+    <string name="cd_new_chat">नई बातचीत शुरू करें</string>
+    <string name="cd_open_settings">सेटिंग्स खोलें</string>
+    <string name="cd_model_picker">OpenCode मॉडल और एजेंट चुनें</string>
+    <string name="cd_attach_file">कोड या टेक्स्ट फ़ाइल संलग्न करें</string>
+    <string name="cd_send_message">OpenCode को संदेश भेजें</string>
+    <string name="cd_stop_streaming">जनरेट करना रोकें</string>
+    <string name="cd_scroll_bottom">नवीनतम संदेश पर स्क्रॉल करें</string>
+    <string name="cd_copy_text">क्लिपबोर्ड पर कॉपी करें</string>
+    <string name="cd_delete_session">बातचीत हटाएँ</string>
+    <string name="cd_close">बंद करें</string>
+</resources>

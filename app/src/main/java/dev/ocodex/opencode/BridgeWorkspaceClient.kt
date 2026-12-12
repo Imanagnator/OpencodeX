@@ -65,6 +65,33 @@ data class GitCommitResult(
     val error: String,
 )
 
+data class GitOpResult(
+    val ok: Boolean,
+    val output: String,
+    val error: String,
+)
+
+data class GitBranchEntry(
+    val name: String,
+    val current: Boolean,
+    val upstream: String,
+    val hash: String,
+)
+
+data class GitBranchesResult(
+    val ok: Boolean,
+    val current: String,
+    val branches: List<GitBranchEntry>,
+    val error: String,
+)
+
+data class GitDiscardResult(
+    val ok: Boolean,
+    val restored: List<String>,
+    val removed: List<String>,
+    val failures: List<String>,
+)
+
 /**
  * Native client for the Go Bridge's workspace tool endpoints (`/api/bridge/...`):
  * file browser/editor, search, attachment ingest and git operations.
@@ -278,6 +305,143 @@ class BridgeWorkspaceClient(
             error = obj.optString("error").orEmpty(),
         )
       }
+
+  /** v4.6.0: stage ([unstage]=false) or unstage ([unstage]=true) explicit paths. */
+  suspend fun gitStage(dir: String, paths: List<String>, unstage: Boolean): GitOpResult =
+      withContext(Dispatchers.IO) {
+        val arr = JSONArray()
+        paths.forEach { arr.put(it) }
+        val payload =
+            JSONObject().put("dir", dir).put("paths", arr).put("unstage", unstage)
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/git/stage"),
+                payload.toString(),
+                readTimeoutMs = 60_000,
+            )
+        val obj = JSONObject(body)
+        GitOpResult(
+            ok = obj.optBoolean("ok", false),
+            output = obj.optString("output").orEmpty(),
+            error = obj.optString("error").orEmpty(),
+        )
+      }
+
+  /** v4.6.0: discard working-tree changes (tracked: restore from index; untracked: delete). */
+  suspend fun gitDiscard(dir: String, paths: List<String>): GitDiscardResult =
+      withContext(Dispatchers.IO) {
+        val arr = JSONArray()
+        paths.forEach { arr.put(it) }
+        val payload = JSONObject().put("dir", dir).put("paths", arr)
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/git/discard"),
+                payload.toString(),
+                readTimeoutMs = 60_000,
+            )
+        val obj = JSONObject(body)
+        GitDiscardResult(
+            ok = obj.optBoolean("ok", false),
+            restored = optStringList(obj, "restored"),
+            removed = optStringList(obj, "removed"),
+            failures = optStringList(obj, "failures"),
+        )
+      }
+
+  /** v4.6.0: local branches with current/upstream markers. */
+  suspend fun gitBranches(dir: String): GitBranchesResult =
+      withContext(Dispatchers.IO) {
+        val body = request("GET", endpoint("/api/bridge/git/branches", "dir" to dir))
+        val obj = JSONObject(body)
+        val arr = obj.optJSONArray("branches") ?: JSONArray()
+        GitBranchesResult(
+            ok = obj.optBoolean("ok", false),
+            current = obj.optString("current"),
+            branches =
+                (0 until arr.length()).mapNotNull { i ->
+                  val e = arr.optJSONObject(i) ?: return@mapNotNull null
+                  GitBranchEntry(
+                      name = e.optString("name"),
+                      current = e.optBoolean("current"),
+                      upstream = e.optString("upstream"),
+                      hash = e.optString("hash"),
+                  )
+                },
+            error = obj.optString("error").orEmpty(),
+        )
+      }
+
+  /** v4.6.0: switch to an existing branch ([create]=false) or create + checkout one. */
+  suspend fun gitBranchOp(dir: String, name: String, create: Boolean, from: String = ""): GitOpResult =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject()
+                .put("dir", dir)
+                .put("name", name)
+                .put("create", create)
+                .put("from", from)
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/git/branch"),
+                payload.toString(),
+                readTimeoutMs = 60_000,
+            )
+        val obj = JSONObject(body)
+        GitOpResult(
+            ok = obj.optBoolean("ok", false),
+            output = obj.optString("output").orEmpty(),
+            error = obj.optString("error").orEmpty(),
+        )
+      }
+
+  /** v4.6.0: fast-forward pull of the current branch (--ff-only, no surprise merges). */
+  suspend fun gitPull(dir: String, timeoutMs: Int = 120_000): GitOpResult =
+      withContext(Dispatchers.IO) {
+        val payload = JSONObject().put("dir", dir).put("timeoutMs", timeoutMs)
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/git/pull"),
+                payload.toString(),
+                readTimeoutMs = timeoutMs + 30_000,
+            )
+        val obj = JSONObject(body)
+        GitOpResult(
+            ok = obj.optBoolean("ok", false),
+            output = obj.optString("output").orEmpty(),
+            error = obj.optString("error").orEmpty(),
+        )
+      }
+
+  /** v4.6.0: push the current branch (first push falls back to `-u origin <branch>`). */
+  suspend fun gitPush(dir: String, timeoutMs: Int = 120_000): GitOpResult =
+      withContext(Dispatchers.IO) {
+        val payload = JSONObject().put("dir", dir).put("timeoutMs", timeoutMs)
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/git/push"),
+                payload.toString(),
+                readTimeoutMs = timeoutMs + 30_000,
+            )
+        val obj = JSONObject(body)
+        GitOpResult(
+            ok = obj.optBoolean("ok", false),
+            output = obj.optString("output").orEmpty(),
+            error = obj.optString("error").orEmpty(),
+        )
+      }
+
+  private fun optStringList(obj: JSONObject, key: String): List<String> {
+    val arr = obj.optJSONArray(key) ?: return emptyList()
+    return (0 until arr.length()).mapNotNull { i ->
+      val v = arr.opt(i)
+      if (v is String) v else null
+    }
+  }
 
   private fun request(
       method: String,

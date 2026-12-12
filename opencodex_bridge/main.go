@@ -1,27 +1,27 @@
 package main
 
 import (
-	"context"
-	"crypto/subtle"
-	"encoding/json"
-	"flag"
-	"fmt"
-	"net"
-	"net/http"
-	"os"
-	"os/signal"
-	"path/filepath"
-	"strconv"
-	"strings"
-	"syscall"
-	"time"
+        "context"
+        "crypto/subtle"
+        "encoding/json"
+        "flag"
+        "fmt"
+        "net"
+        "net/http"
+        "os"
+        "os/signal"
+        "path/filepath"
+        "strconv"
+        "strings"
+        "syscall"
+        "time"
 
-	_ "opencodex-bridge/pkg/androidcerts"
-	_ "opencodex-bridge/pkg/androiddns"
-	"opencodex-bridge/pkg/harness"
-	"opencodex-bridge/pkg/opencode"
-	"opencodex-bridge/pkg/relocate"
-	"opencodex-bridge/pkg/workspace"
+        _ "opencodex-bridge/pkg/androidcerts"
+        _ "opencodex-bridge/pkg/androiddns"
+        "opencodex-bridge/pkg/harness"
+        "opencodex-bridge/pkg/opencode"
+        "opencodex-bridge/pkg/relocate"
+        "opencodex-bridge/pkg/workspace"
 )
 
 // bridgeVersion is the single version constant for the Go bridge binary.
@@ -32,252 +32,257 @@ import (
 var bridgeVersion = "4.5.4"
 
 func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "relocate-debs":
-			os.Exit(relocate.MainDebs(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
-		case "patch-prefix":
-			os.Exit(relocate.MainPatchPrefix(os.Args[2:], os.Stdout, os.Stderr))
-		case "version", "--version":
-			fmt.Printf("opencodex-bridge %s (%s)\n", bridgeVersion, relocate.Capability)
-			return
-		case "serve":
-			os.Exit(runServer(os.Args[2:]))
-		}
-	}
-	os.Exit(runServer(os.Args[1:]))
+        if len(os.Args) > 1 {
+                switch os.Args[1] {
+                case "relocate-debs":
+                        os.Exit(relocate.MainDebs(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+                case "patch-prefix":
+                        os.Exit(relocate.MainPatchPrefix(os.Args[2:], os.Stdout, os.Stderr))
+                case "version", "--version":
+                        fmt.Printf("opencodex-bridge %s (%s)\n", bridgeVersion, relocate.Capability)
+                        return
+                case "serve":
+                        os.Exit(runServer(os.Args[2:]))
+                }
+        }
+        os.Exit(runServer(os.Args[1:]))
 }
 
 func runServer(args []string) int {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	port := fs.Int("port", 1244, "loopback HTTP port")
-	token := fs.String("token", os.Getenv("BRIDGE_AUTH_TOKEN"), "bearer authentication token")
-	prefix := fs.String("prefix", os.Getenv("PREFIX"), "relocated Termux $PREFIX directory")
-	home := fs.String("home", os.Getenv("HOME"), "app-private $HOME directory")
-	wsDir := fs.String("workspace", "", "active workspace directory")
-	opencodeBin := fs.String("opencode-bin", "", "optional explicit opencode binary path")
-	autoStart := fs.Bool("autostart", true, "automatically start opencode serve when binary is present")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
+        fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+        port := fs.Int("port", 1244, "loopback HTTP port")
+        token := fs.String("token", os.Getenv("BRIDGE_AUTH_TOKEN"), "bearer authentication token")
+        prefix := fs.String("prefix", os.Getenv("PREFIX"), "relocated Termux $PREFIX directory")
+        home := fs.String("home", os.Getenv("HOME"), "app-private $HOME directory")
+        wsDir := fs.String("workspace", "", "active workspace directory")
+        opencodeBin := fs.String("opencode-bin", "", "optional explicit opencode binary path")
+        autoStart := fs.Bool("autostart", true, "automatically start opencode serve when binary is present")
+        if err := fs.Parse(args); err != nil {
+                return 2
+        }
 
-	if *home == "" {
-		*home = "/data/data/dev.ocodex/files/home"
-	}
-	if *prefix == "" {
-		*prefix = filepath.Join(filepath.Dir(*home), "usr")
-	}
-	if *wsDir == "" {
-		*wsDir = filepath.Join(*home, "workspace")
-	}
-	_ = os.MkdirAll(*home, 0o755)
-	_ = os.MkdirAll(*wsDir, 0o755)
+        if *home == "" {
+                *home = "/data/data/dev.ocodex/files/home"
+        }
+        if *prefix == "" {
+                *prefix = filepath.Join(filepath.Dir(*home), "usr")
+        }
+        if *wsDir == "" {
+                *wsDir = filepath.Join(*home, "workspace")
+        }
+        _ = os.MkdirAll(*home, 0o755)
+        _ = os.MkdirAll(*wsDir, 0o755)
 
-	mgr := opencode.NewManager(*prefix, *home, *wsDir, *opencodeBin)
-	wsSvc := &workspace.Service{
-		PrefixDir:    *prefix,
-		HomeDir:      *home,
-		WorkspaceDir: *wsDir,
-	}
-	harnessSvc := &harness.Service{Workspace: wsSvc}
+        mgr := opencode.NewManager(*prefix, *home, *wsDir, *opencodeBin)
+        wsSvc := &workspace.Service{
+                PrefixDir:    *prefix,
+                HomeDir:      *home,
+                WorkspaceDir: *wsDir,
+        }
+        harnessSvc := &harness.Service{Workspace: wsSvc}
 
-	startedAt := time.Now()
-	authToken := strings.TrimSpace(*token)
+        startedAt := time.Now()
+        authToken := strings.TrimSpace(*token)
 
-	mux := http.NewServeMux()
+        mux := http.NewServeMux()
 
-	// Unauthenticated liveness probe (loopback only).
-	// v4.5.4 (P2-6): this endpoint must not fingerprint the runtime — it
-	// now returns ONLY {ok, opencode.running}. Version, uptime, ports and
-	// internals live behind auth on /api/bridge/status. The boot loop in
-	// OpenCodeEngineManager.waitForOpenCodeViaBridge reads running+port
-	// from the AUTHENTICATED /api/bridge/status endpoint (Bearer token);
-	// waitForBridgeHealth reads only "ok" from here.
-	mux.HandleFunc("/api/bridge/health", func(w http.ResponseWriter, r *http.Request) {
-		ocStatus := mgr.Status(false)
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok": true,
-			"opencode": map[string]interface{}{
-				"running": ocStatus.Running,
-			},
-		})
-	})
+        // Unauthenticated liveness probe (loopback only).
+        // v4.6.0: this endpoint must not fingerprint the runtime at all — it
+        // returns ONLY the constant {ok:true}. Even `opencode.running` was a
+        // fingerprint (it told an unauthenticated local caller whether the
+        // engine had finished booting). Version, uptime, ports and internals
+        // live behind auth on /api/bridge/status. The boot loop in
+        // OpenCodeEngineManager.waitForOpenCodeViaBridge reads running+port
+        // from the AUTHENTICATED /api/bridge/status endpoint (Bearer token);
+        // waitForBridgeHealth reads only "ok" from here.
+        mux.HandleFunc("/api/bridge/health", func(w http.ResponseWriter, r *http.Request) {
+                writeJSON(w, http.StatusOK, map[string]interface{}{
+                        "ok": true,
+                })
+        })
 
-	// P2-5: unknown /api/bridge/* routes used to fall through to the OpenCode
-	// proxy and answer with an empty/chunked 404 from upstream, which made
-	// API exploration confusing. ServeMux gives this subtree pattern priority
-	// over the wider /api/ proxy without affecting the concrete routes above.
-	mux.HandleFunc("/api/bridge/", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "unknown bridge route: " + r.URL.Path,
-		})
-	})
+        // P2-5: unknown /api/bridge/* routes used to fall through to the OpenCode
+        // proxy and answer with an empty/chunked 404 from upstream, which made
+        // API exploration confusing. ServeMux gives this subtree pattern priority
+        // over the wider /api/ proxy without affecting the concrete routes above.
+        mux.HandleFunc("/api/bridge/", func(w http.ResponseWriter, r *http.Request) {
+                writeJSON(w, http.StatusNotFound, map[string]string{
+                        "error": "unknown bridge route: " + r.URL.Path,
+                })
+        })
 
-	// v4.5.4 (P2-6): Bearer header ONLY. The `?token=` query-param fallback
-	// is gone — tokens in URLs leak into logs, history and referrers.
-	// bearerTokenMatches is extracted so the auth contract is unit-tested.
-	requireAuth := func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if authToken != "" &&
-				!bearerTokenMatches(r.Header.Get("Authorization"), authToken) {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized bridge token"})
-				return
-			}
-			next(w, r)
-		}
-	}
+        // v4.5.4 (P2-6): Bearer header ONLY. The `?token=` query-param fallback
+        // is gone — tokens in URLs leak into logs, history and referrers.
+        // bearerTokenMatches is extracted so the auth contract is unit-tested.
+        requireAuth := func(next http.HandlerFunc) http.HandlerFunc {
+                return func(w http.ResponseWriter, r *http.Request) {
+                        if authToken != "" &&
+                                !bearerTokenMatches(r.Header.Get("Authorization"), authToken) {
+                                writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized bridge token"})
+                                return
+                        }
+                        next(w, r)
+                }
+        }
 
-	mux.HandleFunc("/api/bridge/status", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"version":   bridgeVersion,
-			"prefix":    *prefix,
-			"home":      *home,
-			"workspace": *wsDir,
-			"uptimeMs":  time.Since(startedAt).Milliseconds(),
-			"opencode":  mgr.Status(true),
-		})
-	}))
+        mux.HandleFunc("/api/bridge/status", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+                writeJSON(w, http.StatusOK, map[string]interface{}{
+                        "version":   bridgeVersion,
+                        "prefix":    *prefix,
+                        "home":      *home,
+                        "workspace": *wsDir,
+                        "uptimeMs":  time.Since(startedAt).Milliseconds(),
+                        "opencode":  mgr.Status(true),
+                })
+        }))
 
-	mux.HandleFunc("/api/bridge/opencode/start", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
-			return
-		}
-		if err := mgr.Start(r.Context()); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
-				"ok":       false,
-				"error":    err.Error(),
-				"opencode": mgr.Status(true),
-			})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":       true,
-			"opencode": mgr.Status(false),
-		})
-	}))
+        mux.HandleFunc("/api/bridge/opencode/start", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+                if r.Method != http.MethodPost {
+                        writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+                        return
+                }
+                if err := mgr.Start(r.Context()); err != nil {
+                        writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+                                "ok":       false,
+                                "error":    err.Error(),
+                                "opencode": mgr.Status(true),
+                        })
+                        return
+                }
+                writeJSON(w, http.StatusOK, map[string]interface{}{
+                        "ok":       true,
+                        "opencode": mgr.Status(false),
+                })
+        }))
 
-	mux.HandleFunc("/api/bridge/opencode/stop", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
-			return
-		}
-		mgr.Stop()
-		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
-	}))
+        mux.HandleFunc("/api/bridge/opencode/stop", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+                if r.Method != http.MethodPost {
+                        writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+                        return
+                }
+                mgr.Stop()
+                writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+        }))
 
-	mux.HandleFunc("/api/bridge/opencode/restart", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
-			return
-		}
-		if err := mgr.Restart(r.Context()); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
-				"ok":       false,
-				"error":    err.Error(),
-				"opencode": mgr.Status(true),
-			})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":       true,
-			"opencode": mgr.Status(false),
-		})
-	}))
+        mux.HandleFunc("/api/bridge/opencode/restart", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+                if r.Method != http.MethodPost {
+                        writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+                        return
+                }
+                if err := mgr.Restart(r.Context()); err != nil {
+                        writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+                                "ok":       false,
+                                "error":    err.Error(),
+                                "opencode": mgr.Status(true),
+                        })
+                        return
+                }
+                writeJSON(w, http.StatusOK, map[string]interface{}{
+                        "ok":       true,
+                        "opencode": mgr.Status(false),
+                })
+        }))
 
-	mux.HandleFunc("/api/bridge/files", requireAuth(wsSvc.HandleListFiles))
-	mux.HandleFunc("/api/bridge/exec", requireAuth(wsSvc.HandleExec))
+        mux.HandleFunc("/api/bridge/files", requireAuth(wsSvc.HandleListFiles))
+        mux.HandleFunc("/api/bridge/exec", requireAuth(wsSvc.HandleExec))
 
-	// Filesystem tool endpoints (jail-resolved inside the app-private home)
-	mux.HandleFunc("/api/bridge/fs/read", requireAuth(wsSvc.HandleReadFile))
-	mux.HandleFunc("/api/bridge/fs/write", requireAuth(wsSvc.HandleWriteFile))
-	mux.HandleFunc("/api/bridge/fs/mkdir", requireAuth(wsSvc.HandleMkdir))
-	mux.HandleFunc("/api/bridge/fs/delete", requireAuth(wsSvc.HandleDeletePath))
-	mux.HandleFunc("/api/bridge/fs/rename", requireAuth(wsSvc.HandleRenamePath))
-	mux.HandleFunc("/api/bridge/fs/search", requireAuth(wsSvc.HandleSearchFiles))
-	mux.HandleFunc("/api/bridge/fs/upload", requireAuth(wsSvc.HandleUploadFile))
-	mux.HandleFunc("/api/bridge/fs/raw", requireAuth(wsSvc.HandleRawFile))
+        // Filesystem tool endpoints (jail-resolved inside the app-private home)
+        mux.HandleFunc("/api/bridge/fs/read", requireAuth(wsSvc.HandleReadFile))
+        mux.HandleFunc("/api/bridge/fs/write", requireAuth(wsSvc.HandleWriteFile))
+        mux.HandleFunc("/api/bridge/fs/mkdir", requireAuth(wsSvc.HandleMkdir))
+        mux.HandleFunc("/api/bridge/fs/delete", requireAuth(wsSvc.HandleDeletePath))
+        mux.HandleFunc("/api/bridge/fs/rename", requireAuth(wsSvc.HandleRenamePath))
+        mux.HandleFunc("/api/bridge/fs/search", requireAuth(wsSvc.HandleSearchFiles))
+        mux.HandleFunc("/api/bridge/fs/upload", requireAuth(wsSvc.HandleUploadFile))
+        mux.HandleFunc("/api/bridge/fs/raw", requireAuth(wsSvc.HandleRawFile))
 
-	// Git tool endpoints
-	mux.HandleFunc("/api/bridge/git/status", requireAuth(wsSvc.HandleGitStatus))
-	mux.HandleFunc("/api/bridge/git/clone", requireAuth(wsSvc.HandleGitClone))
-	mux.HandleFunc("/api/bridge/git/log", requireAuth(wsSvc.HandleGitLog))
-	mux.HandleFunc("/api/bridge/git/diff", requireAuth(wsSvc.HandleGitDiff))
-	mux.HandleFunc("/api/bridge/git/commit", requireAuth(wsSvc.HandleGitCommit))
+        // Git tool endpoints
+        mux.HandleFunc("/api/bridge/git/status", requireAuth(wsSvc.HandleGitStatus))
+        mux.HandleFunc("/api/bridge/git/clone", requireAuth(wsSvc.HandleGitClone))
+        mux.HandleFunc("/api/bridge/git/log", requireAuth(wsSvc.HandleGitLog))
+        mux.HandleFunc("/api/bridge/git/diff", requireAuth(wsSvc.HandleGitDiff))
+        mux.HandleFunc("/api/bridge/git/commit", requireAuth(wsSvc.HandleGitCommit))
+        // v4.6.0: interactive git — selective staging, discard, branches, pull/push.
+        mux.HandleFunc("/api/bridge/git/stage", requireAuth(wsSvc.HandleGitStage))
+        mux.HandleFunc("/api/bridge/git/discard", requireAuth(wsSvc.HandleGitDiscard))
+        mux.HandleFunc("/api/bridge/git/branches", requireAuth(wsSvc.HandleGitBranches))
+        mux.HandleFunc("/api/bridge/git/branch", requireAuth(wsSvc.HandleGitBranchOp))
+        mux.HandleFunc("/api/bridge/git/pull", requireAuth(wsSvc.HandleGitPull))
+        mux.HandleFunc("/api/bridge/git/push", requireAuth(wsSvc.HandleGitPush))
 
-	// BYOAK agent harness (Claude-Code-style agentic tool loop on-device):
-	// runs the tool loop with the user's own API keys and streams typed SSE
-	// events; /models lists the provider's catalog with key rotation.
-	mux.HandleFunc("/api/bridge/harness/run", requireAuth(harnessSvc.HandleRun))
-	mux.HandleFunc("/api/bridge/harness/models", requireAuth(harnessSvc.HandleModels))
+        // BYOAK agent harness (Claude-Code-style agentic tool loop on-device):
+        // runs the tool loop with the user's own API keys and streams typed SSE
+        // events; /models lists the provider's catalog with key rotation.
+        mux.HandleFunc("/api/bridge/harness/run", requireAuth(harnessSvc.HandleRun))
+        mux.HandleFunc("/api/bridge/harness/models", requireAuth(harnessSvc.HandleModels))
 
-	// Engine logs (ring buffer from the managed opencode serve process)
-	mux.HandleFunc("/api/bridge/opencode/logs", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		tail := 200
-		if v, err := strconv.Atoi(r.URL.Query().Get("tail")); err == nil && v > 0 && v <= 400 {
-			tail = v
-		}
-		st := mgr.Status(true)
-		logs := st.Logs
-		if len(logs) > tail {
-			logs = logs[len(logs)-tail:]
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"logs":    logs,
-			"running": st.Running,
-		})
-	}))
+        // Engine logs (ring buffer from the managed opencode serve process)
+        mux.HandleFunc("/api/bridge/opencode/logs", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+                tail := 200
+                if v, err := strconv.Atoi(r.URL.Query().Get("tail")); err == nil && v > 0 && v <= 400 {
+                        tail = v
+                }
+                st := mgr.Status(true)
+                logs := st.Logs
+                if len(logs) > tail {
+                        logs = logs[len(logs)-tail:]
+                }
+                writeJSON(w, http.StatusOK, map[string]interface{}{
+                        "logs":    logs,
+                        "running": st.Running,
+                })
+        }))
 
-	// AntiGem Path B relay: `/api/opencode/x/...` -> OpenCode `/api/...` (SSE-safe)
-	mux.HandleFunc("/api/opencode/x/", requireAuth(mgr.ServeProxy))
-	// Also relay direct `/api/...` calls seamlessly to OpenCode
-	mux.HandleFunc("/api/", requireAuth(mgr.ServeProxy))
+        // AntiGem Path B relay: `/api/opencode/x/...` -> OpenCode `/api/...` (SSE-safe)
+        mux.HandleFunc("/api/opencode/x/", requireAuth(mgr.ServeProxy))
+        // Also relay direct `/api/...` calls seamlessly to OpenCode
+        mux.HandleFunc("/api/", requireAuth(mgr.ServeProxy))
 
-	addr := fmt.Sprintf("127.0.0.1:%d", *port)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "opencodex-bridge: failed to bind %s: %v\n", addr, err)
-		return 1
-	}
+        addr := fmt.Sprintf("127.0.0.1:%d", *port)
+        ln, err := net.Listen("tcp", addr)
+        if err != nil {
+                fmt.Fprintf(os.Stderr, "opencodex-bridge: failed to bind %s: %v\n", addr, err)
+                return 1
+        }
 
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 15 * time.Second,
-	}
+        srv := &http.Server{
+                Handler:           mux,
+                ReadHeaderTimeout: 15 * time.Second,
+        }
 
-	if *autoStart {
-		go func() {
-			if _, err := mgr.ResolveBinary(); err == nil {
-				if err := mgr.Start(context.Background()); err != nil {
-					fmt.Fprintf(os.Stderr, "opencodex-bridge: autostart opencode failed: %v\n", err)
-				}
-			}
-		}()
-	}
+        if *autoStart {
+                go func() {
+                        if _, err := mgr.ResolveBinary(); err == nil {
+                                if err := mgr.Start(context.Background()); err != nil {
+                                        fmt.Fprintf(os.Stderr, "opencodex-bridge: autostart opencode failed: %v\n", err)
+                                }
+                        }
+                }()
+        }
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		fmt.Println("opencodex-bridge: shutting down")
-		mgr.Stop()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	}()
+        sigCh := make(chan os.Signal, 1)
+        signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+        go func() {
+                <-sigCh
+                fmt.Println("opencodex-bridge: shutting down")
+                mgr.Stop()
+                ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+                defer cancel()
+                _ = srv.Shutdown(ctx)
+        }()
 
-	fmt.Printf("opencodex-bridge %s listening on http://%s (prefix=%s)\n", bridgeVersion, addr, *prefix)
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		fmt.Fprintf(os.Stderr, "opencodex-bridge: serve error: %v\n", err)
-		return 1
-	}
-	return 0
+        fmt.Printf("opencodex-bridge %s listening on http://%s (prefix=%s)\n", bridgeVersion, addr, *prefix)
+        if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+                fmt.Fprintf(os.Stderr, "opencodex-bridge: serve error: %v\n", err)
+                return 1
+        }
+        return 0
 }
 
 func writeJSON(w http.ResponseWriter, code int, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+        w.Header().Set("Content-Type", "application/json")
+        w.WriteHeader(code)
+        _ = json.NewEncoder(w).Encode(v)
 }
 
 // bearerTokenMatches validates an "Authorization: Bearer <token>" header
@@ -285,9 +290,9 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 // parameter is intentionally NOT accepted anymore (v4.5.4 P2-6): tokens in
 // URLs leak via logs, shell history and referrers.
 func bearerTokenMatches(header, authToken string) bool {
-	if !strings.HasPrefix(header, "Bearer ") {
-		return false
-	}
-	got := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
-	return subtle.ConstantTimeCompare([]byte(got), []byte(authToken)) == 1
+        if !strings.HasPrefix(header, "Bearer ") {
+                return false
+        }
+        got := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+        return subtle.ConstantTimeCompare([]byte(got), []byte(authToken)) == 1
 }

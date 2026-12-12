@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Spanish (es) -->
+<resources>
+    <string name="app_name">OpencodeX</string>
+    <string name="notification_channel_engine">Motor local de OpencodeX</string>
+    <string name="notification_channel_engine_desc">Mantiene el servidor de IA OpenCode ARM64 local en ejecución en el dispositivo.</string>
+    <string name="action_stop_engine">Detener</string>
+    <string name="cd_open_drawer">Abrir el panel de conversaciones</string>
+    <string name="cd_new_chat">Iniciar una conversación nueva</string>
+    <string name="cd_open_settings">Abrir ajustes</string>
+    <string name="cd_model_picker">Elegir modelo y agente de OpenCode</string>
+    <string name="cd_attach_file">Adjuntar archivo de código o texto</string>
+    <string name="cd_send_message">Enviar mensaje a OpenCode</string>
+    <string name="cd_stop_streaming">Detener la generación</string>
+    <string name="cd_scroll_bottom">Desplazarse al último mensaje</string>
+    <string name="cd_copy_text">Copiar al portapapeles</string>
+    <string name="cd_delete_session">Eliminar conversación</string>
+    <string name="cd_close">Cerrar</string>
+</resources>

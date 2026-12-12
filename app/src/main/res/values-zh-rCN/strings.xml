@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Simplified Chinese (zh-rCN) -->
+<resources>
+    <string name="app_name">OpencodeX</string>
+    <string name="notification_channel_engine">OpencodeX 本地引擎</string>
+    <string name="notification_channel_engine_desc">让本地 ARM64 OpenCode AI 服务器在设备上保持运行。</string>
+    <string name="action_stop_engine">停止</string>
+    <string name="cd_open_drawer">打开会话抽屉</string>
+    <string name="cd_new_chat">开始新对话</string>
+    <string name="cd_open_settings">打开设置</string>
+    <string name="cd_model_picker">选择 OpenCode 模型与智能体</string>
+    <string name="cd_attach_file">附加代码或文本文件</string>
+    <string name="cd_send_message">向 OpenCode 发送消息</string>
+    <string name="cd_stop_streaming">停止生成</string>
+    <string name="cd_scroll_bottom">滚动到最新消息</string>
+    <string name="cd_copy_text">复制到剪贴板</string>
+    <string name="cd_delete_session">删除对话</string>
+    <string name="cd_close">关闭</string>
+</resources>

@@ -374,7 +374,18 @@ object TermuxBootstrapManager {
   private fun ptyStatusMarkerFile(usrDir: File): File =
       File(usrDir, "libexec/ocodex/pty-daemon-status")
 
-  private fun ptyMarkerUsable(version: String) = "usable:$version"
+  private fun ptyMarkerUsable(version: String) = "usable:$version:r2"
+
+  /**
+   * v4.6.0: the probe contract got its own revision suffix. The `:r2` marks
+   * probes that pass the REAL production env (XDG_STATE_HOME +
+   * OPENCODE_PTY_SOCKET_DIR) instead of the v4.5.4 probe that cleared the env
+   * and left the socket root on the upstream default `/tmp` — unwritable for
+   * the app UID, which is what produced the bogus "unusable" verdict.
+   * Markers written before this revision match neither helper, so every
+   * upgraded install re-probes exactly once.
+   */
+  private fun ptyMarkerUnusablePrefix(version: String) = "unusable:$version:r2"
 
   /**
    * Marker-only check (no process spawn — safe on hot paths): true when the
@@ -388,18 +399,47 @@ object TermuxBootstrapManager {
   }
 
   /**
+   * v4.6.0: a v4.5.4 install that hit the broken probe has its binary parked
+   * as `opencode-pty.disabled`. Restore it before any marker/probe decision,
+   * otherwise the restored probe would see "binary missing" and the daemon
+   * would stay disabled forever even though the env contract is now fixed.
+   */
+  private fun restoreDisabledPtyBinary(usrDir: File, onLog: (String) -> Unit) {
+    val bin = ptyDaemonBinary(usrDir)
+    if (bin.isFile && bin.length() > 0L) return
+    val disabled = File(bin.parentFile, bin.name + ".disabled")
+    if (!disabled.isFile || disabled.length() == 0L) return
+    runCatching {
+      if (!disabled.renameTo(bin)) {
+        disabled.copyTo(bin, overwrite = true)
+        disabled.delete()
+      }
+      chmod0755(bin)
+      onLog("restored opencode-pty from ${disabled.name} for re-probe under the v4.6.0 env contract")
+    }
+  }
+
+  /**
    * Probes (once per daemon version) whether `opencode-pty` can actually run
    * inside the Android sandbox, then caches the verdict in a marker file.
    *
-   * v4.5.4 (P0-2): the upstream daemon hardcodes `/tmp` for its runtime
-   * state; the app UID cannot create that path (`EACCES`), so the shipped
-   * binary never starts — every shell call paid a failed spawn, a WARN line
-   * and a leaked state dir. When the probe fails we DISABLE the daemon:
-   * the binary is moved aside (`opencode-pty.disabled`) so OpenCode's PATH
-   * lookup fails fast and spawns shell commands directly, `OPENCODE_PTY_BIN`
-   * is not exported (see [RuntimeEnvironment]), and the download step skips
-   * re-fetching the ~3 MB tarball on every boot. A future daemon version
-   * re-probes automatically (the marker is version-keyed).
+   * v4.5.4 (P0-2): the shipped binary never starts — every shell call paid a
+   * failed spawn, a WARN line and a leaked state dir. When the probe fails we
+   * DISABLE the daemon: the binary is moved aside (`opencode-pty.disabled`)
+   * so OpenCode's PATH lookup fails fast and spawns shell commands directly,
+   * `OPENCODE_PTY_BIN` is not exported (see [RuntimeEnvironment]), and the
+   * download step skips re-fetching the ~3 MB tarball on every boot.
+   *
+   * v4.6.0 (source audit of upstream `packages/process-daemon/src/daemon/unix.rs`
+   * at the pinned OpenCode ref): the daemon does NOT hardcode `/tmp` for its
+   * state — it resolves the control-socket root from `OPENCODE_PTY_SOCKET_DIR`
+   * (absolute path, upstream default `/tmp`) and the runtime dir from
+   * `--runtime-dir` / `XDG_STATE_HOME`. The v4.5.4 probe cleared the env and
+   * set only TMPDIR, so the socket root still fell back to `/tmp` → `EACCES`
+   * → "Permission denied". The probe now reproduces the EXACT env the OpenCode
+   * client's detached spawn inherits in production (XDG_STATE_HOME +
+   * OPENCODE_PTY_SOCKET_DIR exported by [RuntimeEnvironment]), and upgraded
+   * installs get their disabled binary restored for one honest re-probe.
    *
    * @return true when the daemon is usable (probe passed or cached verdict).
    */
@@ -408,12 +448,13 @@ object TermuxBootstrapManager {
       homeDir: File,
       onLog: (String) -> Unit = {},
   ): Boolean {
+    restoreDisabledPtyBinary(usrDir, onLog)
     val marker = ptyStatusMarkerFile(usrDir)
     if (marker.isFile) {
       val firstLine = runCatching { marker.readText().lineSequence().firstOrNull().orEmpty() }.getOrDefault("").trim()
       if (firstLine == ptyMarkerUsable(PTY_DAEMON_VERSION)) return true
-      if (firstLine.startsWith("unusable:$PTY_DAEMON_VERSION")) return false
-      // Marker from another daemon version — fall through and re-probe.
+      if (firstLine.startsWith(ptyMarkerUnusablePrefix(PTY_DAEMON_VERSION))) return false
+      // Marker from another daemon version or pre-r2 contract — re-probe.
     }
     val bin = ptyDaemonBinary(usrDir)
     if (!bin.isFile || bin.length() == 0L) {
@@ -446,7 +487,7 @@ object TermuxBootstrapManager {
   private fun writePtyMarker(marker: File, usable: Boolean, detail: String) {
     runCatching {
       marker.parentFile?.mkdirs()
-      val verdict = if (usable) ptyMarkerUsable(PTY_DAEMON_VERSION) else "unusable:$PTY_DAEMON_VERSION"
+      val verdict = if (usable) ptyMarkerUsable(PTY_DAEMON_VERSION) else ptyMarkerUnusablePrefix(PTY_DAEMON_VERSION)
       marker.writeText(verdict + "\n" + detail.take(300) + "\n")
     }
   }
@@ -465,6 +506,13 @@ object TermuxBootstrapManager {
     pb.environment()["HOME"] = homeDir.absolutePath
     pb.environment()["TMPDIR"] = File(usrDir, "tmp").apply { mkdirs() }.absolutePath
     pb.environment()["PATH"] = usrDir.absolutePath + "/bin:/system/bin"
+    // v4.6.0: the probe MUST test the exact env production uses, or it lies.
+    // XDG_STATE_HOME and OPENCODE_PTY_SOCKET_DIR are exported by
+    // RuntimeEnvironment for the OpenCode child, whose detached daemon spawn
+    // inherits them; the upstream daemon otherwise defaults its socket root
+    // to /tmp, which the app UID cannot create (EACCES → "Permission denied").
+    pb.environment()["XDG_STATE_HOME"] = File(homeDir, ".local/state").apply { mkdirs() }.absolutePath
+    pb.environment()["OPENCODE_PTY_SOCKET_DIR"] = File(usrDir, "tmp").apply { mkdirs() }.absolutePath
     return try {
       val proc = pb.start()
       val out = StringBuilder()
@@ -622,6 +670,9 @@ object TermuxBootstrapManager {
   /** SHA-1 (`dist.shasum`) published by the npm registry for that exact tarball, re-verified 2026-12-09 by downloading the artifact and comparing `sha1sum`. */
   const val PTY_DAEMON_TARBALL_SHA1 = "d12fbfc14e5ab59fd72f2cb4f988175fe9ab3eae"
 
+  /** v4.6.0: in-call retry budget for [downloadTo]; attempts resume from the kept `.part`. */
+  const val DOWNLOAD_MAX_ATTEMPTS = 3
+
   fun ptyDaemonBinary(usrDir: File): File = File(usrDir, "bin/opencode-pty")
 
   /**
@@ -654,12 +705,16 @@ object TermuxBootstrapManager {
       onLog: (String) -> Unit = {},
   ): Result<File?> =
       runCatching {
+        // v4.6.0: bring back a binary the v4.5.4 probe parked as .disabled —
+        // with the fixed env contract it deserves a re-probe, and if the
+        // restored binary is intact we must NOT waste a re-download.
+        restoreDisabledPtyBinary(usrDir, onLog)
         // Skip the re-download while the current version's probe verdict says
         // the daemon cannot run in this sandbox.
         val marker = ptyStatusMarkerFile(usrDir)
         if (marker.isFile) {
           val firstLine = runCatching { marker.readText().lineSequence().firstOrNull().orEmpty() }.getOrDefault("").trim()
-          if (firstLine.startsWith("unusable:$PTY_DAEMON_VERSION")) {
+          if (firstLine.startsWith(ptyMarkerUnusablePrefix(PTY_DAEMON_VERSION))) {
             onLog("opencode-pty download skipped (probe verdict for $PTY_DAEMON_VERSION: unusable on Android)")
             return@runCatching null
           }
@@ -736,46 +791,121 @@ object TermuxBootstrapManager {
     return md.digest().joinToString("") { "%02x".format(it) }
   }
 
-  /** Streams a real download to [destination] through a temp file, following redirects. */
+  /**
+   * Streams a real download to [destination] through a `.part` temp file,
+   * following redirects and RESUMING an interrupted transfer via HTTP Range.
+   *
+   * v4.6.0: previously any mid-download failure deleted the `.part` file and
+   * the next attempt restarted from byte 0. Now a partial `.part` is kept on
+   * transient I/O failures, the next attempt sends `Range: bytes=<len>-` and
+   * appends a 206 body, a 200 answer (server ignored Range) restarts cleanly,
+   * and 416 finalizes a part that already satisfies [minValidBytes] (or drops
+   * it). A `.part.url` sidecar pins the part to one upstream URL so a changed
+   * release asset can never append foreign bytes onto an old part. Up to
+   * [DOWNLOAD_MAX_ATTEMPTS] attempts run inside this call so short connection
+   * drops heal without surfacing to the caller; permanent 4xx errors (other
+   * than 416) abort immediately and discard the part.
+   */
   private fun downloadTo(
       urlStr: String,
       destination: File,
       minValidBytes: Long,
   ) {
-    var conn: HttpURLConnection? = null
     val tempFile = File(destination.parentFile, "${destination.name}.part")
-    try {
-      conn =
-          (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            connectTimeout = 10_000
-            readTimeout = 30_000
-            setRequestProperty("User-Agent", "OpencodeX-Android/${BuildConfig.VERSION_NAME}")
+    val partUrlNote = File(destination.parentFile, "${destination.name}.part.url")
+    var lastError: Exception? = null
+    for (attempt in 1..DOWNLOAD_MAX_ATTEMPTS) {
+      var conn: HttpURLConnection? = null
+      try {
+        // A .part belongs to exactly one upstream URL (see KDoc).
+        if (tempFile.isFile &&
+            (!partUrlNote.isFile ||
+                runCatching { partUrlNote.readText().trim() }.getOrDefault("") != urlStr)) {
+          tempFile.delete()
+          partUrlNote.delete()
+        }
+        val alreadyHave = if (tempFile.isFile) tempFile.length() else 0L
+        conn =
+            (URL(urlStr).openConnection() as HttpURLConnection).apply {
+              requestMethod = "GET"
+              instanceFollowRedirects = true
+              connectTimeout = 10_000
+              readTimeout = 30_000
+              setRequestProperty("User-Agent", "OpencodeX-Android/${BuildConfig.VERSION_NAME}")
+              setRequestProperty("Accept-Encoding", "identity")
+              if (alreadyHave > 0L) setRequestProperty("Range", "bytes=$alreadyHave-")
+            }
+        val status = conn.responseCode
+        var resumeFrom = 0L
+        when {
+          alreadyHave > 0L && status == 206 -> resumeFrom = alreadyHave
+          status == 416 -> {
+            // Range start at/behind EOF: the part is either complete (crash
+            // between download end and rename) or nonsense.
+            val partLen = if (tempFile.isFile) tempFile.length() else 0L
+            if (partLen >= minValidBytes) {
+              if (destination.exists()) destination.delete()
+              if (!tempFile.renameTo(destination)) {
+                tempFile.copyTo(destination, overwrite = true)
+                tempFile.delete()
+              }
+              partUrlNote.delete()
+              return
+            }
+            tempFile.delete()
+            partUrlNote.delete()
+            throw IOException("HTTP 416 for a ${partLen}-byte part (min $minValidBytes)")
           }
-      val status = conn.responseCode
-      if (status !in 200..299) throw IOException("HTTP $status for $urlStr")
-      BufferedInputStream(conn.inputStream).use { input ->
-        FileOutputStream(tempFile).use { output ->
-          val buffer = ByteArray(64 * 1024)
-          var read: Int
-          while (input.read(buffer).also { read = it } != -1) {
-            output.write(buffer, 0, read)
+          status in 200..299 -> {
+            resumeFrom = 0L
+            if (alreadyHave > 0L) tempFile.delete()
+          }
+          status in 400..499 -> {
+            tempFile.delete()
+            partUrlNote.delete()
+            throw IOException("HTTP $status for $urlStr")
+          }
+          else -> throw IOException("HTTP $status for $urlStr")
+        }
+        runCatching { partUrlNote.writeText(urlStr) }
+        BufferedInputStream(conn.inputStream).use { input ->
+          // Positional args only — Java constructors reject named arguments.
+          FileOutputStream(tempFile, resumeFrom > 0L).use { output ->
+            val buffer = ByteArray(64 * 1024)
+            var read: Int
+            while (input.read(buffer).also { read = it } != -1) {
+              output.write(buffer, 0, read)
+            }
+            output.flush()
           }
         }
+        if (tempFile.length() < minValidBytes) {
+          throw IOException("downloaded file too small (${tempFile.length()} bytes)")
+        }
+        if (destination.exists()) destination.delete()
+        if (!tempFile.renameTo(destination)) {
+          tempFile.copyTo(destination, overwrite = true)
+          tempFile.delete()
+        }
+        partUrlNote.delete()
+        return
+      } catch (e: IOException) {
+        // Keep the .part (and its URL note) so the next attempt — here or on
+        // a later boot — resumes from the byte count we already have.
+        lastError = e
+        if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
+          try {
+            Thread.sleep(500L * attempt)
+          } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            break
+          }
+        }
+      } finally {
+        conn?.disconnect()
       }
-      if (tempFile.length() < minValidBytes) {
-        throw IOException("downloaded file too small (${tempFile.length()} bytes)")
-      }
-      if (destination.exists()) destination.delete()
-      if (!tempFile.renameTo(destination)) {
-        tempFile.copyTo(destination, overwrite = true)
-        tempFile.delete()
-      }
-    } finally {
-      conn?.disconnect()
-      if (tempFile.exists()) tempFile.delete()
     }
+    throw lastError ?: IOException("download failed for $urlStr")
   }
 
   private fun readFully(input: InputStream, buf: ByteArray) {

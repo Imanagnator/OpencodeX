@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Arabic (ar) -->
+<resources>
+    <string name="app_name">OpencodeX</string>
+    <string name="notification_channel_engine">محرك OpencodeX المحلي</string>
+    <string name="notification_channel_engine_desc">يُبقي خادم OpenCode AI المحلي (ARM64) يعمل على الجهاز.</string>
+    <string name="action_stop_engine">إيقاف</string>
+    <string name="cd_open_drawer">فتح قائمة المحادثات</string>
+    <string name="cd_new_chat">بدء محادثة جديدة</string>
+    <string name="cd_open_settings">فتح الإعدادات</string>
+    <string name="cd_model_picker">اختيار نموذج OpenCode والوكيل</string>
+    <string name="cd_attach_file">إرفاق ملف كود أو نص</string>
+    <string name="cd_send_message">إرسال رسالة إلى OpenCode</string>
+    <string name="cd_stop_streaming">إيقاف التوليد</string>
+    <string name="cd_scroll_bottom">التمرير إلى أحدث رسالة</string>
+    <string name="cd_copy_text">النسخ إلى الحافظة</string>
+    <string name="cd_delete_session">حذف المحادثة</string>
+    <string name="cd_close">إغلاق</string>
+</resources>

@@ -595,9 +595,9 @@ object OpenCodeEngineManager {
     var triggerAttempted = false
     while (System.currentTimeMillis() < deadline) {
       if (intentionalStop || !proc.isAlive) return 0
-      // v4.5.4 (P2-6): /api/bridge/health no longer fingerprints the runtime
-      // (it returns only {ok, opencode.running}); the OpenCode port now comes
-      // from the AUTHENTICATED /api/bridge/status endpoint.
+      // v4.6.0: /api/bridge/health no longer fingerprints the runtime at all
+      // (it returns only the constant {ok:true}); the OpenCode running state
+      // and port come from the AUTHENTICATED /api/bridge/status endpoint.
       val status = getJson("http://127.0.0.1:$port/api/bridge/status", token = token)
       val oc = status?.optJSONObject("opencode")
       if (oc?.optBoolean("running", false) == true && oc.optInt("port", 0) > 0) {
