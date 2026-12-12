@@ -32,6 +32,9 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
+          # Pure stdlib bridge (go.mod, zero external deps, no go.sum) — skip
+          # module caching to avoid the "Dependencies file not found: go.sum" warning.
+          cache: false
 
       - name: Run Go bridge tests & verify ARM64 cross-compile
         run: |
@@ -71,10 +74,37 @@ jobs:
           fi
           base64 --decode debug.keystore.base64 > debug.keystore
 
+      # Robolectric fetches its ~100 MB android-all jars from Maven Central at test
+      # runtime (MavenArtifactFetcher -> ~/.m2/repository). Cache them so fresh
+      # runners don't re-download on every CI run.
+      - name: Cache Robolectric android-all artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-m2-${{ runner.os }}-v1
+
+      # Transient network errors during Robolectric's android-all fetch fail every
+      # Robolectric test class at classMethod (seen on the v4.6.0 release build).
+      # Retry up to 3 attempts; a genuine deterministic test failure still fails
+      # the job after all attempts.
       - name: Run unit tests
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest --stacktrace
+          MAX_ATTEMPTS=3
+          for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
+            echo "::group::Unit tests attempt ${ATTEMPT}/${MAX_ATTEMPTS}"
+            if ./gradlew testDebugUnitTest --stacktrace; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              echo "::warning::Unit test attempt ${ATTEMPT} failed - most likely a transient Robolectric/Maven artifact fetch. Retrying in 30s."
+              sleep 30
+            fi
+          done
+          echo "::error::Unit tests failed after ${MAX_ATTEMPTS} attempts."
+          exit 1
 
       - name: Upload test report on failure
         if: failure()
@@ -193,6 +223,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache: false
 
       - name: Build Android ARM64 Go Bridge (libbridge.so)
         if: steps.check_secrets.outputs.ready == 'true'

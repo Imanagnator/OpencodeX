@@ -62,6 +62,9 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
+          # The bridge is pure stdlib (go.mod has zero external deps, no go.sum).
+          # Default module caching always warns "Dependencies file is not found: go.sum".
+          cache: false
 
       - name: Test & cross-compile Android ARM64 Go Bridge (libbridge.so)
         run: |
@@ -97,7 +100,40 @@ jobs:
             keytool -list -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload > /dev/null
           fi
 
-      - name: Run unit tests and build ARM64 APK(s)
+      # Robolectric fetches its ~100 MB android-all jars from Maven Central at test
+      # runtime (MavenArtifactFetcher -> ~/.m2/repository). Cache them so a fresh
+      # runner does not re-download on every release build.
+      - name: Cache Robolectric android-all artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-m2-${{ runner.os }}-v1
+
+      # The v4.6.0 release build failed because a transient network error during
+      # Robolectric's android-all fetch killed all Robolectric test classes at
+      # classMethod (AssertionError at MavenArtifactFetcher.java:129 <- IOException).
+      # Retry unit tests up to 3 attempts with backoff; a genuine deterministic
+      # test failure still fails the release after all attempts.
+      - name: Run unit tests (retries transient Robolectric/Maven fetch errors)
+        run: |
+          chmod +x gradlew
+          MAX_ATTEMPTS=3
+          for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
+            echo "::group::Unit tests attempt ${ATTEMPT}/${MAX_ATTEMPTS}"
+            if ./gradlew testDebugUnitTest --stacktrace; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              echo "::warning::Unit test attempt ${ATTEMPT} failed - most likely a transient Robolectric/Maven artifact fetch. Retrying in 30s."
+              sleep 30
+            fi
+          done
+          echo "::error::Unit tests failed after ${MAX_ATTEMPTS} attempts."
+          exit 1
+
+      - name: Build ARM64 APK(s)
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -105,9 +141,9 @@ jobs:
         run: |
           chmod +x gradlew
           if [ "${{ steps.meta.outputs.release_ready }}" = "true" ]; then
-            ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+            ./gradlew assembleDebug assembleRelease --stacktrace
           else
-            ./gradlew testDebugUnitTest assembleDebug --stacktrace
+            ./gradlew assembleDebug --stacktrace
           fi
 
       - name: Prepare release artifacts and checksums
