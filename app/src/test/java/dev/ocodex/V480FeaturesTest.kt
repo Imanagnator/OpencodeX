@@ -147,6 +147,17 @@ class V480FeaturesTest {
   }
 
   @Test
+  fun edgeTtsFormatsAdjustedTimestampAndExposesDiagnosticState() {
+    val ts = EdgeTtsEngine.jsDateTimestamp(1765574410.0)
+    assertEquals("Fri Dec 12 2025 21:20:10 GMT+0000 (Coordinated Universal Time)", ts)
+
+    val state = dev.ocodex.engine.TtsPlaybackState()
+    assertEquals("", state.lastEngineLabel)
+    assertNull(state.lastError)
+    assertFalse(state.usingOfflineFallback)
+  }
+
+  @Test
   fun agentClockAlarmSoundIsSilentByDefaultAndPersistsToggle() {
     val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
     val store = RuntimeConfigStore(ctx)

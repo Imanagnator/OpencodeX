@@ -73,7 +73,7 @@ data class SwarmTask(
     val dir: String,
     val commands: List<String> = emptyList(),
     val autoMatchPlaybook: Boolean = true,
-    val status: String = "queued", // queued | running | completed | dead_end | cancelled
+    val status: String = "queued", // queued | running | completed | recovered | dead_end | cancelled
     val assignedBotId: String = "",
     val maxRetries: Int = 5,
     val wakeOnDeadEnd: Boolean = true,
@@ -96,6 +96,9 @@ data class SwarmTask(
 
   val isCompleted: Boolean
     get() = status == "completed"
+
+  val isRecovered: Boolean
+    get() = status == "recovered"
 
   fun buildAiReportPrompt(): String =
       buildString {
@@ -225,6 +228,7 @@ data class TechRecipe(
     val newSnippet: String = "",
     val command: String = "",
     val verifyCommand: String = "",
+    val whyNote: String = "",
     val source: String = "ai_recorded",
     val successCount: Int = 1,
     val createdAtMs: Long = 0L,
@@ -246,6 +250,7 @@ data class TechRecipe(
             newSnippet = o.optString("newSnippet"),
             command = o.optString("command"),
             verifyCommand = o.optString("verifyCommand"),
+            whyNote = o.optString("whyNote"),
             source = o.optString("source", "ai_recorded"),
             successCount = o.optInt("successCount", 1),
             createdAtMs = o.optLong("createdAtMs", 0L),
@@ -260,10 +265,14 @@ data class AvoidRule(
     val errorSignature: String = "",
     val reason: String = "",
     val source: String = "swarm_learned",
+    val immediate: Boolean = false,
     val failCount: Int = 1,
     val createdAtMs: Long = 0L,
     val lastSeenMs: Long = 0L,
 ) {
+  val isImmediateBlock: Boolean
+    get() = immediate || source == "manual"
+
   companion object {
     fun fromJson(o: JSONObject): AvoidRule =
         AvoidRule(
@@ -272,6 +281,7 @@ data class AvoidRule(
             errorSignature = o.optString("errorSignature"),
             reason = o.optString("reason"),
             source = o.optString("source", "swarm_learned"),
+            immediate = o.optBoolean("immediate", false),
             failCount = o.optInt("failCount", 1),
             createdAtMs = o.optLong("createdAtMs", 0L),
             lastSeenMs = o.optLong("lastSeenMs", 0L),
@@ -373,6 +383,28 @@ data class SwarmSnapshot(
             avoidRules = jsonObjectList(o.optJSONArray("avoidRules"), AvoidRule::fromJson),
             notes = jsonObjectList(o.optJSONArray("notes"), SwarmNote::fromJson),
             metrics = SwarmMetrics.fromJson(o.optJSONObject("metrics")),
+        )
+  }
+}
+
+data class SwarmSearchResult(
+    val query: String = "",
+    val playbook: List<PlaybookPattern> = emptyList(),
+    val recipes: List<TechRecipe> = emptyList(),
+    val avoidRules: List<AvoidRule> = emptyList(),
+    val notes: List<SwarmNote> = emptyList(),
+) {
+  val totalHits: Int
+    get() = playbook.size + recipes.size + avoidRules.size + notes.size
+
+  companion object {
+    fun fromJson(o: JSONObject): SwarmSearchResult =
+        SwarmSearchResult(
+            query = o.optString("query"),
+            playbook = jsonObjectList(o.optJSONArray("playbook"), PlaybookPattern::fromJson),
+            recipes = jsonObjectList(o.optJSONArray("recipes"), TechRecipe::fromJson),
+            avoidRules = jsonObjectList(o.optJSONArray("avoidRules"), AvoidRule::fromJson),
+            notes = jsonObjectList(o.optJSONArray("notes"), SwarmNote::fromJson),
         )
   }
 }

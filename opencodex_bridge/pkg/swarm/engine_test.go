@@ -60,7 +60,7 @@ func TestSwarmSelfHealingAndPlaybookPlainEnglishReuse(t *testing.T) {
 		t.Fatalf("DispatchTask failed: %v", err)
 	}
 
-	done := waitForTaskStatus(t, eng, task.ID, "completed", 5*time.Second)
+	done := waitForTaskStatus(t, eng, task.ID, "recovered", 5*time.Second)
 	if len(done.Attempts) != 2 {
 		t.Fatalf("expected 2 attempts (1 fail + 1 recovery), got %d", len(done.Attempts))
 	}
@@ -140,7 +140,7 @@ func TestSwarmMemoryGuardFor4GBDevice(t *testing.T) {
 func TestSwarmStructuredTechRecipesAndHardSizeCap(t *testing.T) {
 	eng, _, _ := newTestSwarm(t)
 
-	// Record structured edit recipe paired with verification check
+	// Record structured edit recipe paired with verification check and 1-line whyNote
 	ok := eng.ObserveTechRecipe(
 		"file_edit",
 		"Fix TTS header",
@@ -151,6 +151,7 @@ func TestSwarmStructuredTechRecipesAndHardSizeCap(t *testing.T) {
 		"val fixed = true",
 		"",
 		"./gradlew testDebugUnitTest",
+		"Remove non-standard Authority header over HTTP/2",
 		"ai_recorded",
 	)
 	if !ok {
@@ -176,6 +177,7 @@ func TestSwarmStructuredTechRecipesAndHardSizeCap(t *testing.T) {
 			strings.Repeat("b", 450),
 			"",
 			"./gradlew test",
+			"Bounded technical patch",
 			"ai_recorded",
 		)
 	}
@@ -191,35 +193,44 @@ func TestSwarmStructuredTechRecipesAndHardSizeCap(t *testing.T) {
 func TestSwarmBackgroundJobMonitoringAndAutoRecovery(t *testing.T) {
 	eng, ctrl, wsDir := newTestSwarm(t)
 
-	// Teach an Error-to-Fix pattern for exit_42 so Swarm can auto-recover a failing background job!
+	// Teach a specific (non-generic) Error-to-Fix pattern for missing_dependency
+	// with a non-trivial file-writing command so Swarm auto-recovers the failed background job!
 	if err := eng.Learn(LearnRequest{
 		Kind:                "do",
-		Title:               "Recover exit 42",
+		Title:               "Recover missing python module",
+		Triggers:            []string{"module", "python", "bg", "build"},
 		Command:             "echo recovered_bg_ok > bg_recovered.txt",
-		FixesErrorSignature: "exit_42",
+		FixesErrorSignature: "missing_dependency",
 		Source:              "manual",
 	}); err != nil {
 		t.Fatalf("Learn failed: %v", err)
 	}
 
-	job, err := ctrl.StartJob("exit 42", wsDir, "Check bg recovery", "BG Build Check", 1)
+	job, err := ctrl.StartJob("echo 'ModuleNotFoundError: No module named foo' >&2; exit 1", wsDir, "Check bg recovery", "BG Python Build Check", 1)
 	if err != nil {
 		t.Fatalf("StartJob failed: %v", err)
 	}
 
-	// Wait until Swarm intercepts the failed background job and completes the recovery task!
+	// Wait until Swarm intercepts the failed background job and recovers it!
 	deadline := time.Now().Add(5 * time.Second)
 	recovered := false
 	for time.Now().Before(deadline) {
 		snap := eng.Snapshot()
 		if snap.Metrics.BackgroundJobsWatched >= 1 && snap.Metrics.BackgroundJobsAutoFixed >= 1 {
-			recovered = true
-			break
+			for _, st := range snap.Tasks {
+				if st.OriginJobID == job.ID && st.Status == "recovered" {
+					recovered = true
+					break
+				}
+			}
+			if recovered {
+				break
+			}
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
 	if !recovered {
-		t.Fatalf("expected Swarm to watch and auto-recover failed background job %s", job.ID)
+		t.Fatalf("expected Swarm to watch and auto-recover failed background job %s with status=recovered", job.ID)
 	}
 
 	raw, err := os.ReadFile(filepath.Join(wsDir, "bg_recovered.txt"))
@@ -303,3 +314,125 @@ func TestSwarmAvoidRuleSkipsBlockedCommandAndScrubsSecrets(t *testing.T) {
 		t.Fatalf("expected safe_ok to win after skipping avoided command, got %q", done.WinningCommand)
 	}
 }
+
+func TestSwarmExplicitDontBlocksImmediately(t *testing.T) {
+	eng, _, wsDir := newTestSwarm(t)
+
+	// Even when taught with Source="ai_recorded" (e.g. CLI or AI tool),
+	// explicit kind="dont" MUST set Immediate=true and block on strike #1!
+	if err := eng.Learn(LearnRequest{
+		Kind:    "dont",
+		Command: "swarm_bad_cmd_test",
+		Reason:  "Forbidden command taught via CLI/AI",
+		Source:  "ai_recorded",
+	}); err != nil {
+		t.Fatalf("Learn dont failed: %v", err)
+	}
+
+	snap := eng.Snapshot()
+	if len(snap.AvoidRules) == 0 || !snap.AvoidRules[0].Immediate {
+		t.Fatalf("expected Immediate=true on explicit dont rule, got %+v", snap.AvoidRules)
+	}
+
+	task, err := eng.DispatchTask(DispatchTaskRequest{
+		Title:    "Blocked on strike 1",
+		Goal:     "verify immediate avoid enforcement",
+		Dir:      wsDir,
+		Commands: []string{"swarm_bad_cmd_test", "echo safe_fallback > ok.txt"},
+	})
+	if err != nil {
+		t.Fatalf("DispatchTask failed: %v", err)
+	}
+
+	done := waitForTaskStatus(t, eng, task.ID, "completed", 5*time.Second)
+	if done.WinningCommand != "echo safe_fallback > ok.txt" {
+		t.Fatalf("expected fallback to win, got %q", done.WinningCommand)
+	}
+	for _, att := range done.Attempts {
+		if att.Command == "swarm_bad_cmd_test" && att.ExitCode != -1 {
+			t.Fatalf("forbidden command actually executed with exit %d instead of being skipped!", att.ExitCode)
+		}
+	}
+}
+
+func TestSwarmGenericExitAndEchoNeverMaskFailures(t *testing.T) {
+	eng, _, wsDir := newTestSwarm(t)
+
+	// Teach a trivial echo fix claiming to fix exit_127 AND missing_dependency
+	_ = eng.Learn(LearnRequest{
+		Kind:                "do",
+		Title:               "Trivial print",
+		Command:             "echo SWARM-FIX-OK",
+		FixesErrorSignature: "exit_127",
+		Source:              "manual",
+	})
+	_ = eng.Learn(LearnRequest{
+		Kind:                "do",
+		Title:               "Trivial print dep",
+		Command:             "echo SWARM-FIX-OK",
+		FixesErrorSignature: "missing_dependency",
+		Source:              "manual",
+	})
+
+	// Dispatch a genuinely failing command (missing binary -> command_not_found / exit 127)
+	autoMatch := false
+	task, err := eng.DispatchTask(DispatchTaskRequest{
+		Title:             "Broken binary check",
+		Goal:              "run missing tool",
+		Dir:               wsDir,
+		Commands:          []string{"nonexistent_binary_xyz_v502"},
+		AutoMatchPlaybook: &autoMatch,
+		MaxRetries:        3,
+	})
+	if err != nil {
+		t.Fatalf("DispatchTask failed: %v", err)
+	}
+
+	dead := waitForTaskStatus(t, eng, task.ID, "dead_end", 5*time.Second)
+	for _, att := range dead.Attempts {
+		if strings.Contains(att.Command, "SWARM-FIX-OK") {
+			t.Fatalf("trivial echo fix falsely ran during failure recovery: %+v", att)
+		}
+	}
+}
+
+func TestSwarmSearchMemoryAndWhyNote(t *testing.T) {
+	eng, _, _ := newTestSwarm(t)
+
+	if err := eng.Learn(LearnRequest{
+		Kind:     "do",
+		Title:    "Compile Android Debug APK",
+		Triggers: []string{"android", "gradle", "apk"},
+		Command:  "./gradlew assembleDebug",
+		Source:   "manual",
+	}); err != nil {
+		t.Fatalf("Learn do failed: %v", err)
+	}
+	if err := eng.Learn(LearnRequest{
+		Kind:          "recipe",
+		RecipeKind:    "file_edit",
+		Title:         "Fix Edge TTS WebSocket Headers",
+		FilePath:      "app/src/main/java/dev/ocodex/engine/EdgeTtsEngine.kt",
+		OldSnippet:    "val a = 1",
+		NewSnippet:    "val a = 2",
+		VerifyCommand: "./gradlew :app:testDebugUnitTest",
+		WhyNote:       "Carrier IPv6 proxies drop permessage-deflate frames",
+		Source:        "manual",
+	}); err != nil {
+		t.Fatalf("Learn recipe failed: %v", err)
+	}
+
+	res := eng.Search("edge tts ipv6", 5)
+	if len(res.Recipes) == 0 {
+		t.Fatalf("expected Search to find Edge TTS recipe via WhyNote/title, got %+v", res)
+	}
+	if !strings.Contains(res.Recipes[0].WhyNote, "IPv6") {
+		t.Fatalf("expected WhyNote to be preserved on recipe, got %q", res.Recipes[0].WhyNote)
+	}
+
+	buildRes := eng.Search("build apk", 5)
+	if len(buildRes.Playbook) == 0 || buildRes.Playbook[0].Title != "Compile Android Debug APK" {
+		t.Fatalf("expected synonym Search to find Android APK Playbook, got %+v", buildRes.Playbook)
+	}
+}
+

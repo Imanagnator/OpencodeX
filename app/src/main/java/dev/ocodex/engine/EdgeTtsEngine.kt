@@ -7,9 +7,19 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.EOFException
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -18,6 +28,10 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,12 +45,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 
 data class EdgeVoiceInfo(
@@ -67,13 +84,17 @@ data class TtsPlaybackState(
     val speakingMessageId: String? = null,
     val loadingMessageId: String? = null,
     val usingOfflineFallback: Boolean = false,
+    val lastEngineLabel: String = "",
+    val lastError: String? = null,
 )
 
 /**
  * Microsoft Edge Neural TTS engine (300+ free realistic neural voices via
  * Microsoft Edge Read Aloud WebSocket service using Sec-MS-GEC v2 DRM tokens),
- * with automatic clock-skew recovery and honest fallback to Android system
- * TextToSpeech only when offline or unreachable.
+ * with IPv4-preferred DNS, dual transport (OkHttp HTTP/1.1 WebSocket + clean
+ * raw-TLS RFC-6455 fallback without permessage-deflate), automatic clock-skew
+ * recovery, and honest fallback to Android system TextToSpeech only when both
+ * neural transports fail.
  */
 class EdgeTtsEngine(
     context: Context,
@@ -82,12 +103,28 @@ class EdgeTtsEngine(
   private val appContext = context.applicationContext
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+  private val ipv4FirstDns =
+      object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+          val resolved = Dns.SYSTEM.lookup(hostname)
+          val v4 = resolved.filterIsInstance<Inet4Address>()
+          val rest = resolved.filterNot { it is Inet4Address }
+          return if (v4.isNotEmpty()) v4 + rest else resolved
+        }
+      }
+
   private val httpClient: OkHttpClient =
       OkHttpClient.Builder()
+          .dns(ipv4FirstDns)
           .connectTimeout(12, TimeUnit.SECONDS)
           .readTimeout(25, TimeUnit.SECONDS)
           .writeTimeout(15, TimeUnit.SECONDS)
-          .pingInterval(20, TimeUnit.SECONDS)
+          .build()
+
+  // Dedicated HTTP/1.1 client for Edge TTS WebSocket without unsolicited ping frames.
+  private val wsClient: OkHttpClient =
+      httpClient.newBuilder()
+          .protocols(listOf(Protocol.HTTP_1_1))
           .build()
 
   private val _state = MutableStateFlow(TtsPlaybackState())
@@ -100,6 +137,7 @@ class EdgeTtsEngine(
   val voicesLoading: StateFlow<Boolean> = _voicesLoading.asStateFlow()
 
   @Volatile private var clockSkewSeconds: Double = 0.0
+  @Volatile private var activeRawSocket: SSLSocket? = null
   private val playbackSeq = AtomicLong(0L)
   private var activeJob: Job? = null
   private var mediaPlayer: MediaPlayer? = null
@@ -141,54 +179,70 @@ class EdgeTtsEngine(
       onNotice("Nothing readable in this message", true)
       return
     }
-    stop()
+    stop(clearDiagnostics = true)
     val seq = playbackSeq.incrementAndGet()
     val voice = voiceShortName.trim().ifBlank { DEFAULT_VOICE }
     val clampedRate = ratePercent.coerceIn(-40, 60)
 
-    _state.value = TtsPlaybackState(speakingMessageId = null, loadingMessageId = messageId)
+    _state.value =
+        TtsPlaybackState(
+            speakingMessageId = null,
+            loadingMessageId = messageId,
+            usingOfflineFallback = false,
+            lastEngineLabel = "Connecting to Microsoft Neural TTS…",
+            lastError = null,
+        )
     activeJob =
         scope.launch {
-          val mp3Result =
+          val synthResult =
               withContext(Dispatchers.IO) {
                 runCatching { synthesizeAllChunks(clean, voice, clampedRate) }
               }
           if (seq != playbackSeq.get()) return@launch
-          mp3Result
-              .onSuccess { mp3Bytes ->
+          synthResult
+              .onSuccess { (mp3Bytes, engineLabel) ->
                 if (mp3Bytes.isEmpty()) {
-                  fallbackToSystemTts(seq, messageId, clean, voice, clampedRate, "Empty neural audio")
+                  fallbackToSystemTts(seq, messageId, clean, voice, clampedRate, "Empty neural audio stream")
                 } else {
-                  playMp3Bytes(seq, messageId, mp3Bytes)
+                  playMp3Bytes(seq, messageId, clean, voice, clampedRate, mp3Bytes, engineLabel)
                 }
               }
               .onFailure { err ->
                 Log.w(TAG, "Microsoft Edge Neural TTS failed, falling back to device TTS", err)
+                val reason = err.message?.take(180)?.ifBlank { err.javaClass.simpleName } ?: "network error"
                 fallbackToSystemTts(
                     seq = seq,
                     messageId = messageId,
                     text = clean,
                     voiceShortName = voice,
                     ratePercent = clampedRate,
-                    reason = err.message ?: "network error",
+                    reason = reason,
                 )
               }
         }
   }
 
-  fun stop() {
+  fun stop(clearDiagnostics: Boolean = false) {
     playbackSeq.incrementAndGet()
     activeJob?.cancel()
     activeJob = null
     runCatching { activeWebSocket?.cancel() }
     activeWebSocket = null
+    runCatching { activeRawSocket?.close() }
+    activeRawSocket = null
     releaseMediaPlayer()
     runCatching { systemTts?.stop() }
-    _state.value = TtsPlaybackState()
+    _state.update { prev ->
+      if (clearDiagnostics) {
+        TtsPlaybackState()
+      } else {
+        prev.copy(speakingMessageId = null, loadingMessageId = null)
+      }
+    }
   }
 
   fun release() {
-    stop()
+    stop(clearDiagnostics = true)
     runCatching { systemTts?.shutdown() }
     systemTts = null
     systemTtsReady = false
@@ -234,7 +288,6 @@ class EdgeTtsEngine(
               .header("User-Agent", EDGE_USER_AGENT)
               .header("Accept", "*/*")
               .header("Accept-Language", "en-US,en;q=0.9")
-              .header("Authority", "speech.platform.bing.com")
               .header("Sec-CH-UA", SEC_CH_UA)
               .header("Sec-CH-UA-Mobile", "?0")
               .header("Sec-Fetch-Site", "none")
@@ -245,7 +298,7 @@ class EdgeTtsEngine(
       httpClient.newCall(req).execute().use { resp ->
         if (resp.code == 403 && attempt == 1) {
           val dateHdr = resp.header("Date")
-          if (!dateHdr.isNullOrBlank() && adjustClockSkewFromDateHeader(dateHdr)) {
+          if ((!dateHdr.isNullOrBlank() && adjustClockSkewFromDateHeader(dateHdr)) || syncClockSkewViaHead()) {
             continue
           }
         }
@@ -263,33 +316,72 @@ class EdgeTtsEngine(
       text: String,
       voiceShortName: String,
       ratePercent: Int,
-  ): ByteArray {
+  ): Pair<ByteArray, String> {
     val chunks = splitIntoSpeechChunks(text, MAX_CHUNK_CHARS)
     val merged = ByteArrayOutputStream()
+    var usedLabel = "Microsoft Edge Neural"
     for (chunk in chunks) {
-      val part = synthesizeChunkWithRetry(chunk, voiceShortName, ratePercent)
+      val (part, label) = synthesizeChunkWithFallbackTransport(chunk, voiceShortName, ratePercent)
       merged.write(part)
+      usedLabel = label
     }
-    return merged.toByteArray()
+    return merged.toByteArray() to usedLabel
   }
 
-  private suspend fun synthesizeChunkWithRetry(
+  /**
+   * Tries OkHttp HTTP/1.1 WebSocket first (with 403 clock-skew sync), then
+   * automatically falls back to a clean direct-TLS RFC-6455 WebSocket (zero
+   * `permessage-deflate` extension, IPv4-first socket) before ever falling back
+   * to Android local TTS.
+   */
+  private suspend fun synthesizeChunkWithFallbackTransport(
+      chunk: String,
+      voiceShortName: String,
+      ratePercent: Int,
+  ): Pair<ByteArray, String> {
+    var firstError: Throwable? = null
+    try {
+      val audio = synthesizeViaOkHttpWithRetry(chunk, voiceShortName, ratePercent)
+      if (audio.isNotEmpty()) return audio to "Microsoft Edge Neural"
+      firstError = IOException("OkHttp returned empty audio")
+    } catch (e: Throwable) {
+      firstError = e
+      Log.w(TAG, "Primary OkHttp Edge TTS transport failed (${e.message}); trying Direct TLS WebSocket")
+    }
+
+    return try {
+      val audio = synthesizeViaRawTlsWithRetry(chunk, voiceShortName, ratePercent)
+      if (audio.isEmpty()) {
+        throw IOException("Direct TLS returned empty audio")
+      }
+      audio to "Microsoft Edge Neural (Direct TLS)"
+    } catch (e2: Throwable) {
+      val msg1 = firstError.message ?: firstError.javaClass.simpleName
+      val msg2 = e2.message ?: e2.javaClass.simpleName
+      throw IOException("OkHttp: $msg1 | DirectTLS: $msg2", e2)
+    }
+  }
+
+  private suspend fun synthesizeViaOkHttpWithRetry(
       chunk: String,
       voiceShortName: String,
       ratePercent: Int,
   ): ByteArray {
     return try {
-      synthesizeSingleChunk(chunk, voiceShortName, ratePercent)
+      synthesizeViaOkHttp(chunk, voiceShortName, ratePercent)
     } catch (e: EdgeClockSkewException) {
-      if (e.dateHeader != null && adjustClockSkewFromDateHeader(e.dateHeader)) {
-        synthesizeSingleChunk(chunk, voiceShortName, ratePercent)
+      val synced =
+          (!e.dateHeader.isNullOrBlank() && adjustClockSkewFromDateHeader(e.dateHeader)) ||
+              syncClockSkewViaHead()
+      if (synced) {
+        synthesizeViaOkHttp(chunk, voiceShortName, ratePercent)
       } else {
         throw e
       }
     }
   }
 
-  private suspend fun synthesizeSingleChunk(
+  private suspend fun synthesizeViaOkHttp(
       chunk: String,
       voiceShortName: String,
       ratePercent: Int,
@@ -320,11 +412,11 @@ class EdgeTtsEngine(
     val finished = AtomicBoolean(false)
 
     val ws =
-        httpClient.newWebSocket(
+        wsClient.newWebSocket(
             req,
             object : WebSocketListener() {
               override fun onOpen(webSocket: WebSocket, response: Response) {
-                val ts = jsDateTimestamp()
+                val ts = jsDateTimestamp(currentAdjustedEpochSeconds())
                 val configFrame = buildSpeechConfigFrame(ts)
                 val ssmlFrame = buildSsmlFrame(requestId, ts, voiceShortName, ratePercent, chunk)
                 webSocket.send(configFrame)
@@ -353,14 +445,14 @@ class EdgeTtsEngine(
                   if (response?.code == 403) {
                     deferred.completeExceptionally(
                         EdgeClockSkewException(
-                            "Microsoft Edge TTS rejected handshake (HTTP 403)",
+                            "HTTP 403",
                             response.header("Date"),
                         ),
                     )
                   } else {
-                    val code = response?.code?.let { " (HTTP $it)" }.orEmpty()
+                    val code = response?.code?.let { "HTTP $it " }.orEmpty()
                     deferred.completeExceptionally(
-                        IOException("Edge TTS connection failed$code: ${t.message ?: "unknown"}", t),
+                        IOException("${code}${t.javaClass.simpleName}: ${t.message ?: "failed"}", t),
                     )
                   }
                 }
@@ -373,7 +465,7 @@ class EdgeTtsEngine(
                     deferred.complete(out)
                   } else {
                     deferred.completeExceptionally(
-                        IOException("Edge TTS closed without audio ($code: $reason)"),
+                        IOException("Closed without audio ($code: $reason)"),
                     )
                   }
                 }
@@ -383,17 +475,267 @@ class EdgeTtsEngine(
     activeWebSocket = ws
 
     return try {
-      withTimeout(25_000L) { deferred.await() }
+      withTimeout(22_000L) { deferred.await() }
     } finally {
       if (activeWebSocket === ws) activeWebSocket = null
       runCatching { ws.close(1000, "finished") }
     }
   }
 
-  private suspend fun playMp3Bytes(seq: Long, messageId: String, mp3Bytes: ByteArray) {
+  private fun synthesizeViaRawTlsWithRetry(
+      chunk: String,
+      voiceShortName: String,
+      ratePercent: Int,
+  ): ByteArray {
+    return try {
+      synthesizeViaRawTlsSocket(chunk, voiceShortName, ratePercent)
+    } catch (e: EdgeClockSkewException) {
+      val synced =
+          (!e.dateHeader.isNullOrBlank() && adjustClockSkewFromDateHeader(e.dateHeader)) ||
+              syncClockSkewViaHead()
+      if (synced) {
+        synthesizeViaRawTlsSocket(chunk, voiceShortName, ratePercent)
+      } else {
+        throw e
+      }
+    }
+  }
+
+  /**
+   * Direct RFC-6455 WebSocket over TLS without `permessage-deflate` or HTTP/2
+   * ALPN negotiation. Resolves carrier/CDN proxy rejections on real Android
+   * networks where OkHttp's default WebSocket extensions fail.
+   */
+  private fun synthesizeViaRawTlsSocket(
+      chunk: String,
+      voiceShortName: String,
+      ratePercent: Int,
+  ): ByteArray {
+    val connectionId = UUID.randomUUID().toString().replace("-", "")
+    val requestId = UUID.randomUUID().toString().replace("-", "")
+    val nowSec = currentAdjustedEpochSeconds()
+    val gec = generateSecMsGec(nowSec)
+    val path =
+        "$WSS_PATH?TrustedClientToken=$TRUSTED_CLIENT_TOKEN" +
+            "&ConnectionId=$connectionId" +
+            "&Sec-MS-GEC=$gec" +
+            "&Sec-MS-GEC-Version=$SEC_MS_GEC_VERSION"
+
+    val addresses = ipv4FirstDns.lookup(EDGE_HOST)
+    val targetAddr = addresses.firstOrNull() ?: InetAddress.getByName(EDGE_HOST)
+    val tcpSocket = Socket()
+    tcpSocket.soTimeout = 20_000
+    tcpSocket.connect(InetSocketAddress(targetAddr, 443), 12_000)
+    val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+    val socket = factory.createSocket(tcpSocket, EDGE_HOST, 443, true) as SSLSocket
+    activeRawSocket = socket
+    try {
+      socket.soTimeout = 20_000
+      socket.startHandshake()
+      if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(EDGE_HOST, socket.session)) {
+        throw SSLPeerUnverifiedException("TLS hostname mismatch for $EDGE_HOST")
+      }
+
+      val rand = SecureRandom()
+      val keyBytes = ByteArray(16).also { rand.nextBytes(it) }
+      val wsKey = keyBytes.toByteString().base64()
+
+      val handshake =
+          "GET $path HTTP/1.1\r\n" +
+              "Host: $EDGE_HOST\r\n" +
+              "Upgrade: websocket\r\n" +
+              "Connection: Upgrade\r\n" +
+              "Sec-WebSocket-Key: $wsKey\r\n" +
+              "Sec-WebSocket-Version: 13\r\n" +
+              "Pragma: no-cache\r\n" +
+              "Cache-Control: no-cache\r\n" +
+              "Origin: $EDGE_ORIGIN\r\n" +
+              "User-Agent: $EDGE_USER_AGENT\r\n" +
+              "Accept-Language: en-US,en;q=0.9\r\n" +
+              "Cookie: muid=${generateMuid()};\r\n\r\n"
+
+      val out = socket.outputStream
+      val input = socket.inputStream
+      out.write(handshake.toByteArray(StandardCharsets.US_ASCII))
+      out.flush()
+
+      val headerBlock = readHttpHeaderBlock(input)
+      val lines = headerBlock.split("\r\n")
+      val statusLine = lines.firstOrNull().orEmpty()
+      if (!statusLine.contains(" 101")) {
+        val dateHdr =
+            lines.firstOrNull { it.startsWith("Date:", ignoreCase = true) }
+                ?.substringAfter(':')
+                ?.trim()
+        if (statusLine.contains(" 403")) {
+          throw EdgeClockSkewException("HTTP 403", dateHdr)
+        }
+        throw IOException("Handshake failed: ${statusLine.ifBlank { "empty response" }}")
+      }
+
+      val ts = jsDateTimestamp(currentAdjustedEpochSeconds())
+      writeWsClientFrame(out, 0x1, buildSpeechConfigFrame(ts).toByteArray(StandardCharsets.UTF_8), rand)
+      writeWsClientFrame(
+          out,
+          0x1,
+          buildSsmlFrame(requestId, ts, voiceShortName, ratePercent, chunk).toByteArray(StandardCharsets.UTF_8),
+          rand,
+      )
+      out.flush()
+
+      val dataIn = DataInputStream(input)
+      val audioBuffer = ByteArrayOutputStream()
+      var fragOpcode = -1
+      val fragBuf = ByteArrayOutputStream()
+
+      while (true) {
+        val b0 = try {
+          dataIn.readUnsignedByte()
+        } catch (_: EOFException) {
+          break
+        }
+        val b1 = dataIn.readUnsignedByte()
+        val fin = (b0 and 0x80) != 0
+        val opcode = b0 and 0x0F
+        val masked = (b1 and 0x80) != 0
+        var payloadLen = (b1 and 0x7F).toLong()
+        if (payloadLen == 126L) {
+          payloadLen = dataIn.readUnsignedShort().toLong()
+        } else if (payloadLen == 127L) {
+          payloadLen = dataIn.readLong()
+        }
+        if (payloadLen < 0 || payloadLen > 8L * 1024L * 1024L) {
+          throw IOException("Invalid WebSocket frame length: $payloadLen")
+        }
+        val maskKey = if (masked) ByteArray(4).also { dataIn.readFully(it) } else null
+        val payload = ByteArray(payloadLen.toInt())
+        if (payload.isNotEmpty()) {
+          dataIn.readFully(payload)
+          if (maskKey != null) {
+            for (i in payload.indices) {
+              payload[i] = (payload[i].toInt() xor maskKey[i and 3].toInt()).toByte()
+            }
+          }
+        }
+
+        when (opcode) {
+          0x8 -> break // Close frame
+          0x9 -> { // Ping -> Pong
+            writeWsClientFrame(out, 0xA, payload, rand)
+            out.flush()
+          }
+          0xA -> Unit // Pong
+          0x1, 0x2 -> {
+            if (fin) {
+              if (opcode == 0x1) {
+                val txt = String(payload, StandardCharsets.UTF_8)
+                if (txt.contains("Path:turn.end")) {
+                  runCatching { writeWsClientFrame(out, 0x8, byteArrayOf(0x03, 0xE8.toByte()), rand); out.flush() }
+                  break
+                }
+              } else {
+                extractAudioPayload(payload)?.let { if (it.isNotEmpty()) audioBuffer.write(it) }
+              }
+            } else {
+              fragOpcode = opcode
+              fragBuf.reset()
+              fragBuf.write(payload)
+            }
+          }
+          0x0 -> {
+            if (fragOpcode != -1) {
+              fragBuf.write(payload)
+              if (fin) {
+                val full = fragBuf.toByteArray()
+                val op = fragOpcode
+                fragOpcode = -1
+                fragBuf.reset()
+                if (op == 0x1) {
+                  if (String(full, StandardCharsets.UTF_8).contains("Path:turn.end")) {
+                    break
+                  }
+                } else if (op == 0x2) {
+                  extractAudioPayload(full)?.let { if (it.isNotEmpty()) audioBuffer.write(it) }
+                }
+              }
+            }
+          }
+        }
+      }
+      return audioBuffer.toByteArray()
+    } finally {
+      if (activeRawSocket === socket) activeRawSocket = null
+      runCatching { socket.close() }
+    }
+  }
+
+  private fun readHttpHeaderBlock(input: InputStream): String {
+    val buf = ByteArrayOutputStream(512)
+    var state = 0
+    var count = 0
+    while (count < 16_384) {
+      val b = input.read()
+      if (b < 0) break
+      buf.write(b)
+      count++
+      state =
+          when {
+            state == 0 && b == '\r'.code -> 1
+            state == 1 && b == '\n'.code -> 2
+            state == 2 && b == '\r'.code -> 3
+            state == 3 && b == '\n'.code -> return buf.toString(StandardCharsets.ISO_8859_1.name())
+            b == '\r'.code -> 1
+            else -> 0
+          }
+    }
+    return buf.toString(StandardCharsets.ISO_8859_1.name())
+  }
+
+  private fun writeWsClientFrame(
+      out: OutputStream,
+      opcode: Int,
+      payload: ByteArray,
+      rand: SecureRandom,
+  ) {
+    val len = payload.size
+    val mask = ByteArray(4).also { rand.nextBytes(it) }
+    val frame = ByteArrayOutputStream(len + 14)
+    frame.write(0x80 or (opcode and 0x0F))
+    when {
+      len <= 125 -> frame.write(0x80 or len)
+      len <= 65_535 -> {
+        frame.write(0x80 or 126)
+        frame.write((len ushr 8) and 0xFF)
+        frame.write(len and 0xFF)
+      }
+      else -> {
+        frame.write(0x80 or 127)
+        val l = len.toLong()
+        for (shift in 56 downTo 0 step 8) {
+          frame.write(((l ushr shift) and 0xFFL).toInt())
+        }
+      }
+    }
+    frame.write(mask)
+    val masked = ByteArray(len)
+    for (i in 0 until len) {
+      masked[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+    }
+    frame.write(masked)
+    out.write(frame.toByteArray())
+  }
+
+  private suspend fun playMp3Bytes(
+      seq: Long,
+      messageId: String,
+      cleanText: String,
+      voiceShortName: String,
+      ratePercent: Int,
+      mp3Bytes: ByteArray,
+      engineLabel: String,
+  ) {
     val tmpFile =
         withContext(Dispatchers.IO) {
-          // Clean up older temp mp3 files on IO thread so cache never grows unbounded
           appContext.cacheDir
               .listFiles { f -> f.name.startsWith("opencodex_tts_") && f.name.endsWith(".mp3") }
               ?.forEach { old -> runCatching { old.delete() } }
@@ -417,7 +759,8 @@ class EdgeTtsEngine(
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
-            setDataSource(tmpFile.absolutePath)
+            // Use FileDescriptor for reliable playback across MIUI / ColorOS / Samsung ROMs
+            FileInputStream(tmpFile).use { fis -> setDataSource(fis.fd) }
             setOnPreparedListener { mp ->
               if (seq != playbackSeq.get()) {
                 runCatching {
@@ -432,6 +775,8 @@ class EdgeTtsEngine(
                       speakingMessageId = messageId,
                       loadingMessageId = null,
                       usingOfflineFallback = false,
+                      lastEngineLabel = engineLabel,
+                      lastError = null,
                   )
               mp.start()
             }
@@ -440,7 +785,9 @@ class EdgeTtsEngine(
               scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
               if (seq == playbackSeq.get()) {
                 _state.update {
-                  if (it.speakingMessageId == messageId) TtsPlaybackState() else it
+                  if (it.speakingMessageId == messageId) {
+                    it.copy(speakingMessageId = null, loadingMessageId = null)
+                  } else it
                 }
               }
             }
@@ -449,8 +796,14 @@ class EdgeTtsEngine(
               releaseMediaPlayer()
               scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
               if (seq == playbackSeq.get()) {
-                _state.value = TtsPlaybackState()
-                onNotice("Could not play neural voice audio", true)
+                fallbackToSystemTts(
+                    seq = seq,
+                    messageId = messageId,
+                    text = cleanText,
+                    voiceShortName = voiceShortName,
+                    ratePercent = ratePercent,
+                    reason = "MediaPlayer error ($what/$extra)",
+                )
               }
               true
             }
@@ -461,8 +814,14 @@ class EdgeTtsEngine(
       Log.e(TAG, "Failed to start MediaPlayer", e)
       scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
       if (seq == playbackSeq.get()) {
-        _state.value = TtsPlaybackState()
-        onNotice("Audio playback failed: ${e.message ?: "unknown"}", true)
+        fallbackToSystemTts(
+            seq = seq,
+            messageId = messageId,
+            text = cleanText,
+            voiceShortName = voiceShortName,
+            ratePercent = ratePercent,
+            reason = "Audio playback error: ${e.message ?: e.javaClass.simpleName}",
+        )
       }
     }
   }
@@ -489,14 +848,45 @@ class EdgeTtsEngine(
   ) {
     if (seq != playbackSeq.get()) return
     Log.i(TAG, "Falling back to Android system TTS ($reason)")
-    onNotice("Microsoft Neural TTS unreachable ($reason) — using device voice", false)
+    onNotice("Microsoft Neural TTS failed ($reason) — using device voice", true)
 
     val speechRate = (1.0f + ratePercent / 100f).coerceIn(0.6f, 1.8f)
     val locale = parseLocaleFromVoiceShortName(voiceShortName)
+    val desiredGender =
+        _voices.value.firstOrNull { it.shortName == voiceShortName }?.gender?.lowercase(Locale.US).orEmpty()
+
+    _state.value =
+        TtsPlaybackState(
+            speakingMessageId = null,
+            loadingMessageId = messageId,
+            usingOfflineFallback = true,
+            lastEngineLabel = "Android Device TTS (Fallback)",
+            lastError = reason,
+        )
 
     fun speakNow(tts: TextToSpeech) {
       if (seq != playbackSeq.get()) return
       tts.language = locale
+      // Pick best matching local Android voice by locale & gender when available
+      runCatching {
+        val candidates =
+            tts.voices
+                ?.filter { !it.isNetworkConnectionRequired && it.locale.language.equals(locale.language, ignoreCase = true) }
+                .orEmpty()
+        if (candidates.isNotEmpty()) {
+          val regionMatches = candidates.filter { it.locale.country.equals(locale.country, ignoreCase = true) }
+          val pool = regionMatches.ifEmpty { candidates }
+          val genderMatched =
+              if (desiredGender.isNotBlank()) {
+                pool.firstOrNull { v ->
+                  val n = v.name.lowercase(Locale.US)
+                  (desiredGender == "female" && (n.contains("female") || n.contains("-f-") || n.contains("sfg"))) ||
+                      (desiredGender == "male" && (n.contains("male") || n.contains("-m-") || n.contains("iom")))
+                }
+              } else null
+          (genderMatched ?: pool.firstOrNull())?.let { tts.voice = it }
+        }
+      }
       tts.setSpeechRate(speechRate)
       tts.setOnUtteranceProgressListener(
           object : UtteranceProgressListener() {
@@ -507,20 +897,24 @@ class EdgeTtsEngine(
                       speakingMessageId = messageId,
                       loadingMessageId = null,
                       usingOfflineFallback = true,
+                      lastEngineLabel = "Android Device TTS (Fallback)",
+                      lastError = reason,
                   )
             }
 
             override fun onDone(utteranceId: String?) {
               if (seq != playbackSeq.get()) return
               _state.update {
-                if (it.speakingMessageId == messageId) TtsPlaybackState() else it
+                if (it.speakingMessageId == messageId) {
+                  it.copy(speakingMessageId = null, loadingMessageId = null)
+                } else it
               }
             }
 
             @Deprecated("Deprecated in Android API")
             override fun onError(utteranceId: String?) {
               if (seq == playbackSeq.get()) {
-                _state.value = TtsPlaybackState()
+                _state.update { it.copy(speakingMessageId = null, loadingMessageId = null) }
               }
             }
           },
@@ -543,7 +937,12 @@ class EdgeTtsEngine(
               created?.let { speakNow(it) }
             }
           } else if (seq == playbackSeq.get()) {
-            _state.value = TtsPlaybackState()
+            _state.value =
+                TtsPlaybackState(
+                    usingOfflineFallback = true,
+                    lastEngineLabel = "TTS Unavailable",
+                    lastError = "$reason · Device TTS unavailable",
+                )
             onNotice("Device TTS engine is unavailable", true)
           }
         }
@@ -552,6 +951,14 @@ class EdgeTtsEngine(
 
   private fun currentAdjustedEpochSeconds(): Double =
       System.currentTimeMillis() / 1000.0 + clockSkewSeconds
+
+  private fun syncClockSkewViaHead(): Boolean = runCatching {
+    val req = Request.Builder().url("https://$EDGE_HOST/").head().build()
+    httpClient.newCall(req).execute().use { resp ->
+      val dateHdr = resp.header("Date")
+      !dateHdr.isNullOrBlank() && adjustClockSkewFromDateHeader(dateHdr)
+    }
+  }.getOrDefault(false)
 
   private fun adjustClockSkewFromDateHeader(dateHeader: String): Boolean {
     val parsed = parseRfc1123EpochSeconds(dateHeader) ?: return false
@@ -943,10 +1350,11 @@ class EdgeTtsEngine(
     private const val SEC_CH_UA =
         "\" Not;A Brand\";v=\"99\", \"Microsoft Edge\";v=\"$CHROMIUM_MAJOR_VERSION\", \"Chromium\";v=\"$CHROMIUM_MAJOR_VERSION\""
 
+    private const val EDGE_HOST = "speech.platform.bing.com"
+    private const val WSS_PATH = "/consumer/speech/synthesize/readaloud/edge/v1"
     private const val VOICES_LIST_URL =
-        "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=$TRUSTED_CLIENT_TOKEN"
-    private const val WSS_BASE_URL =
-        "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
+        "https://$EDGE_HOST/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=$TRUSTED_CLIENT_TOKEN"
+    private const val WSS_BASE_URL = "wss://$EDGE_HOST$WSS_PATH"
     private const val WIN_EPOCH_SECONDS = 11644473600.0
     private const val S_TO_NS_TICKS = 10_000_000.0 // 100ns intervals per second
     private const val MAX_CHUNK_CHARS = 1500
@@ -1002,12 +1410,12 @@ class EdgeTtsEngine(
       return runCatching { fmt.parse(dateHeader.trim())?.time?.div(1000.0) }.getOrNull()
     }
 
-    fun jsDateTimestamp(): String {
+    fun jsDateTimestamp(epochSeconds: Double = System.currentTimeMillis() / 1000.0): String {
       val fmt =
           SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
           }
-      return fmt.format(Date())
+      return fmt.format(Date((epochSeconds * 1000.0).toLong()))
     }
 
     fun buildSpeechConfigFrame(timestamp: String): String =

@@ -696,6 +696,7 @@ private fun SwarmTaskCard(
         "running" -> palette.green
         "queued" -> palette.accent
         "completed" -> palette.green
+        "recovered" -> palette.amber
         "dead_end" -> palette.red
         else -> palette.muted
       }
@@ -707,7 +708,11 @@ private fun SwarmTaskCard(
               .background(palette.surface2)
               .border(
                   1.dp,
-                  if (task.isDeadEnd) palette.red.copy(alpha = 0.55f) else palette.border,
+                  when {
+                    task.isDeadEnd -> palette.red.copy(alpha = 0.55f)
+                    task.isRecovered -> palette.amber.copy(alpha = 0.45f)
+                    else -> palette.border
+                  },
                   RoundedCornerShape(11.dp),
               )
               .padding(11.dp),
@@ -750,9 +755,14 @@ private fun SwarmTaskCard(
 
     if (task.winningCommand.isNotBlank()) {
       Text(
-          text = "Won with: ${task.winningCommand}",
+          text =
+              if (task.isRecovered) {
+                "Recovered with: ${task.winningCommand}"
+              } else {
+                "Won with: ${task.winningCommand}"
+              },
           style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 11.sp),
-          color = palette.green,
+          color = if (task.isRecovered) palette.amber else palette.green,
           maxLines = 2,
           overflow = TextOverflow.Ellipsis,
       )
@@ -762,7 +772,7 @@ private fun SwarmTaskCard(
       Text(
           text = task.finalNote,
           style = MaterialTheme.typography.bodySmall,
-          color = if (task.isDeadEnd) palette.amber else palette.textDim,
+          color = if (task.isDeadEnd || task.isRecovered) palette.amber else palette.textDim,
       )
     }
 
@@ -875,17 +885,46 @@ private fun SwarmPlaybookTab(
 ) {
   val palette = LocalOpencodePalette.current
   var showAddForm by rememberSaveable { mutableStateOf(false) }
+  var searchQuery by rememberSaveable { mutableStateOf("") }
   var title by rememberSaveable { mutableStateOf("") }
   var triggers by rememberSaveable { mutableStateOf("") }
   var commands by rememberSaveable { mutableStateOf("") }
   var fixesErr by rememberSaveable { mutableStateOf("") }
   var notes by rememberSaveable { mutableStateOf("") }
 
+  val filteredPatterns =
+      remember(patterns, searchQuery) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) {
+          patterns
+        } else {
+          val terms = q.split(Regex("\\s+")).filter { it.isNotBlank() }
+          patterns.filter { pat ->
+            val hay =
+                buildString {
+                  append(pat.title).append(' ')
+                  append(pat.triggers.joinToString(" ")).append(' ')
+                  append(pat.commands.joinToString(" ")).append(' ')
+                  append(pat.fixesErrorSignature).append(' ')
+                  append(pat.notes)
+                }.lowercase(Locale.US)
+            terms.all { hay.contains(it) }
+          }
+        }
+      }
+
   Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
   ) {
-    SwarmSectionLabel("Learned DO Patterns (${patterns.size})", modifier = Modifier.weight(1f))
+    SwarmSectionLabel(
+        if (searchQuery.isBlank()) {
+          "Learned DO Patterns (${patterns.size})"
+        } else {
+          "Learned DO Patterns (${filteredPatterns.size}/${patterns.size})"
+        },
+        modifier = Modifier.weight(1f),
+    )
     TextButton(
         onClick = { showAddForm = !showAddForm },
         modifier = Modifier.testTag("swarm_add_pattern_toggle"),
@@ -894,6 +933,16 @@ private fun SwarmPlaybookTab(
       Spacer(Modifier.width(3.dp))
       Text(if (showAddForm) "Close" else "Teach DO", style = MonoCaptionStyle, color = palette.accent)
     }
+  }
+
+  if (patterns.isNotEmpty()) {
+    SwarmTextField(
+        value = searchQuery,
+        onValueChange = { searchQuery = it },
+        placeholder = "Search playbook by title, trigger, command, or error...",
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth().testTag("swarm_playbook_search"),
+    )
   }
 
   if (showAddForm) {
@@ -973,8 +1022,10 @@ private fun SwarmPlaybookTab(
     SwarmEmptyCard(
         "No Playbook patterns yet. As the AI runs bash commands or bots solve tasks, working recipes are automatically recorded here so future bots can run plain-English instructions.",
     )
+  } else if (filteredPatterns.isEmpty()) {
+    SwarmEmptyCard("No Playbook patterns match \"$searchQuery\".")
   } else {
-    patterns.forEach { pat ->
+    filteredPatterns.forEach { pat ->
       val sourceLabel =
           when (pat.source) {
             "ai_recorded" -> "AI Recorded"
@@ -1069,13 +1120,54 @@ private fun SwarmRecipesTab(
     onDeleteRecipe: (String) -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
-  SwarmSectionLabel("Structured Technical Recipes (${recipes.size})")
+  var searchQuery by rememberSaveable { mutableStateOf("") }
+  val filteredRecipes =
+      remember(recipes, searchQuery) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) {
+          recipes
+        } else {
+          val terms = q.split(Regex("\\s+")).filter { it.isNotBlank() }
+          recipes.filter { rcp ->
+            val hay =
+                buildString {
+                  append(rcp.title).append(' ')
+                  append(rcp.filePath).append(' ')
+                  append(rcp.command).append(' ')
+                  append(rcp.verifyCommand).append(' ')
+                  append(rcp.errorSignature).append(' ')
+                  append(rcp.whyNote).append(' ')
+                  append(rcp.triggers.joinToString(" "))
+                }.lowercase(Locale.US)
+            terms.all { hay.contains(it) }
+          }
+        }
+      }
+
+  SwarmSectionLabel(
+      if (searchQuery.isBlank()) {
+        "Structured Technical Recipes (${recipes.size})"
+      } else {
+        "Structured Technical Recipes (${filteredRecipes.size}/${recipes.size})"
+      },
+  )
+  if (recipes.isNotEmpty()) {
+    SwarmTextField(
+        value = searchQuery,
+        onValueChange = { searchQuery = it },
+        placeholder = "Search recipes by file, command, verify check, or why-note...",
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth().testTag("swarm_recipes_search"),
+    )
+  }
   if (recipes.isEmpty()) {
     SwarmEmptyCard(
         "No technical recipes yet. When the AI edits files or outputs verified shell recipes, structured diffs & verify commands are captured here (never conversational chat prose) under a strict 256 KB cap.",
     )
+  } else if (filteredRecipes.isEmpty()) {
+    SwarmEmptyCard("No technical recipes match \"$searchQuery\".")
   } else {
-    recipes.forEach { rcp ->
+    filteredRecipes.forEach { rcp ->
       val kindLabel =
           when (rcp.kind) {
             "file_edit" -> "FILE EDIT"
@@ -1182,6 +1274,15 @@ private fun SwarmRecipesTab(
               text = "Verify: ${rcp.verifyCommand}",
               style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp),
               color = palette.green,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+          )
+        }
+        if (rcp.whyNote.isNotBlank()) {
+          Text(
+              text = "Why: ${rcp.whyNote}",
+              style = MaterialTheme.typography.bodySmall,
+              color = palette.textDim,
               maxLines = 2,
               overflow = TextOverflow.Ellipsis,
           )
@@ -1313,14 +1414,22 @@ private fun SwarmAvoidTab(
               modifier = Modifier.weight(1f),
           )
           Text(
-              text = "${rule.failCount}✗",
+              text = if (rule.isImmediateBlock) "IMMEDIATE · ${rule.failCount}✗" else "${rule.failCount}✗",
               style = MonoCaptionStyle,
+              fontWeight = if (rule.isImmediateBlock) FontWeight.Bold else FontWeight.Normal,
               color = palette.red,
           )
         }
-        if (rule.errorSignature.isNotBlank()) {
+        if (rule.errorSignature.isNotBlank() || rule.isImmediateBlock) {
           Text(
-              text = "Signature: ${rule.errorSignature} · ${rule.source}",
+              text =
+                  buildString {
+                    if (rule.errorSignature.isNotBlank()) {
+                      append("Signature: ${rule.errorSignature} · ")
+                    }
+                    append(rule.source)
+                    if (rule.isImmediateBlock) append(" · blocks on strike #1")
+                  },
               style = MonoCaptionStyle,
               color = palette.amber,
           )

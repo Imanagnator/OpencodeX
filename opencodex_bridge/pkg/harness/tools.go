@@ -251,11 +251,24 @@ func toolDefinitions() []toolSpec {
 					"old_snippet":           map[string]any{"type": "string", "description": "Exact old code snippet replaced (max 400 bytes, for file_edit recipes)"},
 					"new_snippet":           map[string]any{"type": "string", "description": "Exact new code snippet written (max 500 bytes, for file_edit/file_write recipes)"},
 					"verify_command":        map[string]any{"type": "string", "description": "Verification command proving the recipe works (e.g. ./gradlew testDebugUnitTest)"},
-					"fixes_error_signature": map[string]any{"type": "string", "description": "Optional error signature this DO/recipe pattern fixes"},
+					"why_note":              map[string]any{"type": "string", "description": "Optional 1-line technical rationale (max 140 chars, no prose)"},
+					"fixes_error_signature": map[string]any{"type": "string", "description": "Optional specific error signature this DO/recipe pattern fixes (never generic exit_N)"},
 					"error_signature":       map[string]any{"type": "string", "description": "Optional error signature for a DON'T rule or recipe"},
 					"reason":                map[string]any{"type": "string", "description": "Concise technical reason (no prose)"},
 				},
 				"required": []string{"kind"},
+			},
+		},
+		{
+			Name:        "swarm_search",
+			Description: "Fast, $0-cost local search across the Agent Swarm Playbook, Structured Technical Recipes, DO-NOT-DO AvoidRules, and Field Notes. Use this instead of dumping full swarm state when looking up prior fixes or commands.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "Keywords, file path, error signature, or plain-English goal to search"},
+					"limit": map[string]any{"type": "integer", "description": "Max hits per category (default 5, max 20)"},
+				},
+				"required": []string{"query"},
 			},
 		},
 	}
@@ -337,6 +350,8 @@ func (s *Service) runToolWithControl(ctx context.Context, wsRoot string, name st
 		return s.toolSwarmStatus(), nil
 	case "swarm_learn":
 		return s.toolSwarmLearn(input), nil
+	case "swarm_search":
+		return s.toolSwarmSearch(input), nil
 	default:
 		return fmt.Sprintf("Error: unknown tool %q", name), nil
 	}
@@ -560,8 +575,14 @@ func (s *Service) toolSwarmLearn(in toolInput) string {
 	if s.Swarm == nil {
 		return "Error: Agent Swarm Engine is unavailable"
 	}
+	kind := strings.TrimSpace(in.str("kind"))
+	source := "ai_recorded"
+	lowKind := strings.ToLower(kind)
+	if lowKind == "dont" || lowKind == "don't" || lowKind == "avoid" {
+		source = "manual"
+	}
 	err := s.Swarm.Learn(swarm.LearnRequest{
-		Kind:                strings.TrimSpace(in.str("kind")),
+		Kind:                kind,
 		RecipeKind:          strings.TrimSpace(in.str("recipe_kind")),
 		Title:               strings.TrimSpace(in.str("title")),
 		Triggers:            in.strSlice("triggers"),
@@ -570,15 +591,80 @@ func (s *Service) toolSwarmLearn(in toolInput) string {
 		OldSnippet:          in.str("old_snippet"),
 		NewSnippet:          in.str("new_snippet"),
 		VerifyCommand:       strings.TrimSpace(in.str("verify_command")),
+		WhyNote:             strings.TrimSpace(in.str("why_note")),
 		FixesErrorSignature: strings.TrimSpace(in.str("fixes_error_signature")),
 		ErrorSignature:      strings.TrimSpace(in.str("error_signature")),
 		Reason:              strings.TrimSpace(in.str("reason")),
-		Source:              "ai_recorded",
+		Source:              source,
 	})
 	if err != nil {
 		return "Error: " + err.Error()
 	}
 	return "Saved structured learning entry into Agent Swarm Engine."
+}
+
+func (s *Service) toolSwarmSearch(in toolInput) string {
+	if s.Swarm == nil {
+		return "Error: Agent Swarm Engine is unavailable"
+	}
+	q := strings.TrimSpace(in.str("query"))
+	limit := in.intVal("limit")
+	if limit <= 0 {
+		limit = 5
+	}
+	res := s.Swarm.Search(q, limit)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Swarm Search %q -> playbook=%d recipes=%d avoid=%d notes=%d\n",
+		res.Query, len(res.Playbook), len(res.Recipes), len(res.AvoidRules), len(res.Notes))
+	if len(res.Playbook) > 0 {
+		b.WriteString("\nDO Playbook:\n")
+		for _, p := range res.Playbook {
+			fmt.Fprintf(&b, "- %s (won %dx): `%s`", p.Title, p.SuccessCount, strings.Join(p.Commands, " && "))
+			if p.FixesErrorSignature != "" {
+				fmt.Fprintf(&b, " [fixes:%s]", p.FixesErrorSignature)
+			}
+			b.WriteString("\n")
+		}
+	}
+	if len(res.Recipes) > 0 {
+		b.WriteString("\nTechnical Recipes:\n")
+		for _, r := range res.Recipes {
+			fmt.Fprintf(&b, "- [%s] %s", r.Kind, r.Title)
+			if r.FilePath != "" {
+				fmt.Fprintf(&b, " (%s)", r.FilePath)
+			}
+			if r.Command != "" {
+				fmt.Fprintf(&b, " cmd=`%s`", r.Command)
+			}
+			if r.VerifyCommand != "" {
+				fmt.Fprintf(&b, " verify=`%s`", r.VerifyCommand)
+			}
+			if r.WhyNote != "" {
+				fmt.Fprintf(&b, " why=%q", r.WhyNote)
+			}
+			b.WriteString("\n")
+		}
+	}
+	if len(res.AvoidRules) > 0 {
+		b.WriteString("\nDO-NOT-DO Rules:\n")
+		for _, a := range res.AvoidRules {
+			tag := ""
+			if a.Immediate || a.Source == "manual" {
+				tag = " [IMMEDIATE]"
+			}
+			fmt.Fprintf(&b, "- `%s`%s (%s)\n", a.CommandPattern, tag, a.Reason)
+		}
+	}
+	if len(res.Notes) > 0 {
+		b.WriteString("\nNotes:\n")
+		for _, n := range res.Notes {
+			fmt.Fprintf(&b, "- [%s] %s: %s\n", n.Kind, n.Title, n.Body)
+		}
+	}
+	if len(res.Playbook) == 0 && len(res.Recipes) == 0 && len(res.AvoidRules) == 0 && len(res.Notes) == 0 {
+		b.WriteString("(no matching Swarm memory entries)\n")
+	}
+	return b.String()
 }
 
 // jsonish is the model-supplied tool input before normalization.

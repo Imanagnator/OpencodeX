@@ -166,6 +166,7 @@ func (s *Service) HandleRun(w http.ResponseWriter, r *http.Request) {
 				pe.newSnippet,
 				"",
 				verifyCmd,
+				"",
 				"ai_recorded",
 			)
 		}

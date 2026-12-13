@@ -32,7 +32,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "5.0.1"
+var bridgeVersion = "5.0.2"
 
 func main() {
         if len(os.Args) > 1 {
@@ -246,6 +246,7 @@ func runServer(args []string) int {
         mux.HandleFunc("/api/bridge/swarm/tasks/retry", requireAuth(swarmEng.HandleRetryTask))
         mux.HandleFunc("/api/bridge/swarm/tasks/delete", requireAuth(swarmEng.HandleDeleteTask))
         mux.HandleFunc("/api/bridge/swarm/learn", requireAuthOrControl(swarmEng.HandleLearn))
+        mux.HandleFunc("/api/bridge/swarm/search", requireAuthOrControl(swarmEng.HandleSearch))
         mux.HandleFunc("/api/bridge/swarm/playbook/delete", requireAuth(swarmEng.HandleDeletePlaybook))
         mux.HandleFunc("/api/bridge/swarm/notes/clear", requireAuth(swarmEng.HandleClearNotes))
         mux.HandleFunc("/api/bridge/swarm/config", requireAuth(swarmEng.HandleConfig))

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -179,17 +181,47 @@ func runCtlCLI(args []string) int {
 			"sessionTitle":   *sessionTitle,
 		})
 	case "swarm-status":
+		fs := flag.NewFlagSet("swarm-status", flag.ContinueOnError)
+		summary := fs.Bool("summary", false, "print compact phone/AI-friendly overview instead of full JSON")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
 		respBody, code := doCtlHTTP("GET", baseURL+"/api/bridge/swarm/state", token, nil)
+		if code != 0 || !*summary {
+			fmt.Println(respBody)
+			return code
+		}
+		printSwarmSummary(respBody)
+		return 0
+	case "swarm-search":
+		fs := flag.NewFlagSet("swarm-search", flag.ContinueOnError)
+		query := fs.String("query", "", "search query across Playbook, Recipes, AvoidRules, and Notes")
+		limit := fs.Int("limit", 6, "max results per category (1..20)")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		q := strings.TrimSpace(*query)
+		if q == "" && fs.NArg() > 0 {
+			q = strings.TrimSpace(strings.Join(fs.Args(), " "))
+		}
+		endpoint := baseURL + "/api/bridge/swarm/search?q=" + url.QueryEscape(q) + "&limit=" + strconv.Itoa(*limit)
+		respBody, code := doCtlHTTP("GET", endpoint, token, nil)
 		fmt.Println(respBody)
 		return code
 	case "swarm-learn":
 		fs := flag.NewFlagSet("swarm-learn", flag.ContinueOnError)
-		kind := fs.String("type", "do", "do | dont | note")
-		title := fs.String("title", "", "pattern or note title")
+		kind := fs.String("type", "do", "do | dont | recipe | note")
+		recipeKind := fs.String("recipe-kind", "", "file_edit | file_write | shell_recipe (for --type recipe)")
+		title := fs.String("title", "", "pattern, recipe, or note title")
 		trigger := fs.String("trigger", "", "comma-separated plain-English keywords")
 		cmdStr := fs.String("cmd", "", "shell command to learn or avoid")
-		fixesErr := fs.String("fixes-error", "", "optional error signature this pattern fixes")
-		errSig := fs.String("error", "", "optional error signature for avoid rule")
+		filePath := fs.String("file", "", "workspace-relative file path (for --type recipe)")
+		oldSnippet := fs.String("old", "", "exact old snippet replaced (for --type recipe)")
+		newSnippet := fs.String("new", "", "exact new snippet written (for --type recipe)")
+		verifyCmd := fs.String("verify", "", "verification command (for --type recipe)")
+		whyNote := fs.String("why", "", "short 1-line technical rationale (max 140 chars)")
+		fixesErr := fs.String("fixes-error", "", "optional specific error signature this pattern fixes")
+		errSig := fs.String("error", "", "optional error signature for avoid rule or recipe")
 		reason := fs.String("reason", "", "explanation or note body")
 		if err := fs.Parse(subArgs); err != nil {
 			return 2
@@ -200,20 +232,102 @@ func runCtlCLI(args []string) int {
 				triggers = append(triggers, p)
 			}
 		}
+		source := "ai_recorded"
+		normKind := strings.ToLower(strings.TrimSpace(*kind))
+		if normKind == "dont" || normKind == "don't" || normKind == "avoid" {
+			source = "manual"
+		}
 		return postCtlJSON(baseURL+"/api/bridge/swarm/learn", token, map[string]any{
 			"kind":                *kind,
+			"recipeKind":          *recipeKind,
 			"title":               *title,
 			"triggers":            triggers,
 			"command":             *cmdStr,
+			"filePath":            *filePath,
+			"oldSnippet":          *oldSnippet,
+			"newSnippet":          *newSnippet,
+			"verifyCommand":       *verifyCmd,
+			"whyNote":             *whyNote,
 			"fixesErrorSignature": *fixesErr,
 			"errorSignature":      *errSig,
 			"reason":              *reason,
-			"source":              "ai_recorded",
+			"source":              source,
 		})
 	default:
 		fmt.Fprintf(os.Stderr, "ocodex-ctl: unknown subcommand %q\n", sub)
 		printCtlUsage()
 		return 2
+	}
+}
+
+func printSwarmSummary(rawJSON string) {
+	var parsed struct {
+		Swarm struct {
+			WorkerCount       int  `json:"workerCount"`
+			MaxSafeWorkers    int  `json:"maxSafeWorkers"`
+			DeviceRamMb       int  `json:"deviceRamMb"`
+			RamGuardActive    bool `json:"ramGuardActive"`
+			AutoLearnEnabled  bool `json:"autoLearnEnabled"`
+			AutoRecoverBgJobs bool `json:"autoRecoverBgJobs"`
+			StateSizeBytes    int  `json:"stateSizeBytes"`
+			Workers           []struct {
+				Name             string `json:"name"`
+				Status           string `json:"status"`
+				CurrentTaskTitle string `json:"currentTaskTitle"`
+				CompletedCount   int    `json:"completedCount"`
+				FailedCount      int    `json:"failedCount"`
+			} `json:"workers"`
+			Tasks []struct {
+				ID             string `json:"id"`
+				Title          string `json:"title"`
+				Status         string `json:"status"`
+				WinningCommand string `json:"winningCommand"`
+				FinalNote      string `json:"finalNote"`
+				Attempts       []any  `json:"attempts"`
+			} `json:"tasks"`
+			Playbook   []any `json:"playbook"`
+			Recipes    []any `json:"recipes"`
+			AvoidRules []any `json:"avoidRules"`
+			Notes      []any `json:"notes"`
+			Metrics    struct {
+				TotalTasksCompleted     int `json:"totalTasksCompleted"`
+				TotalAutoRecoveries     int `json:"totalAutoRecoveries"`
+				TotalDeadEnds           int `json:"totalDeadEnds"`
+				BackgroundJobsWatched   int `json:"backgroundJobsWatched"`
+				BackgroundJobsAutoFixed int `json:"backgroundJobsAutoFixed"`
+				EstimatedAiCallsSaved   int `json:"estimatedAiCallsSaved"`
+			} `json:"metrics"`
+		} `json:"swarm"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+		fmt.Println(rawJSON)
+		return
+	}
+	s := parsed.Swarm
+	fmt.Printf("Agent Swarm: %d/%d safe bots | RAM=%dMB guard=%v | memory=%.1f/256 KB | learn=%v bg_recover=%v\n",
+		s.WorkerCount, s.MaxSafeWorkers, s.DeviceRamMb, s.RamGuardActive,
+		float64(s.StateSizeBytes)/1024.0, s.AutoLearnEnabled, s.AutoRecoverBgJobs)
+	fmt.Printf("Counts: playbook=%d recipes=%d avoid=%d notes=%d | done=%d recovered=%d dead_ends=%d bg_watched=%d bg_fixed=%d saved_ai_calls=%d\n",
+		len(s.Playbook), len(s.Recipes), len(s.AvoidRules), len(s.Notes),
+		s.Metrics.TotalTasksCompleted, s.Metrics.TotalAutoRecoveries, s.Metrics.TotalDeadEnds,
+		s.Metrics.BackgroundJobsWatched, s.Metrics.BackgroundJobsAutoFixed, s.Metrics.EstimatedAiCallsSaved)
+	for _, w := range s.Workers {
+		line := fmt.Sprintf("  - %s [%s] done=%d fail=%d", w.Name, w.Status, w.CompletedCount, w.FailedCount)
+		if w.CurrentTaskTitle != "" {
+			line += fmt.Sprintf(" task=%q", w.CurrentTaskTitle)
+		}
+		fmt.Println(line)
+	}
+	if len(s.Tasks) > 0 {
+		fmt.Println("Recent tasks:")
+		limit := len(s.Tasks)
+		if limit > 6 {
+			limit = 6
+		}
+		for i := 0; i < limit; i++ {
+			t := s.Tasks[i]
+			fmt.Printf("  - %s [%s] %q (attempts=%d): %s\n", t.ID, t.Status, t.Title, len(t.Attempts), t.FinalNote)
+		}
 	}
 }
 
@@ -226,8 +340,9 @@ Usage:
   ocodex-ctl job-list
   ocodex-ctl job-kill     --id <job_id>
   ocodex-ctl swarm-add    --title "Run tests" --goal "run project tests" [--cmd "pytest -q"] [--alt "python -m pytest"] [--retries 5] [--wake-on-complete]
-  ocodex-ctl swarm-status
-  ocodex-ctl swarm-learn  --type do|dont|note --title "..." [--trigger "test,build"] --cmd "..." [--fixes-error "missing_dependency"] [--reason "..."]`)
+  ocodex-ctl swarm-status [--summary]
+  ocodex-ctl swarm-search --query "gradle test" [--limit 6]
+  ocodex-ctl swarm-learn  --type do|dont|recipe|note --title "..." [--trigger "test,build"] [--cmd "..."] [--file "..."] [--old "..."] [--new "..."] [--verify "..."] [--why "..."] [--fixes-error "missing_dependency"] [--reason "..."]`)
 }
 
 func postCtlJSON(url, token string, body map[string]any) int {

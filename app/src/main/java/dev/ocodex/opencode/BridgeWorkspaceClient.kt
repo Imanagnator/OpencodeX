@@ -431,6 +431,7 @@ class BridgeWorkspaceClient(
       oldSnippet: String = "",
       newSnippet: String = "",
       verifyCommand: String = "",
+      whyNote: String = "",
       fixesErrorSignature: String = "",
       errorSignature: String = "",
       reason: String = "",
@@ -451,6 +452,7 @@ class BridgeWorkspaceClient(
               .put("oldSnippet", oldSnippet)
               .put("newSnippet", newSnippet)
               .put("verifyCommand", verifyCommand)
+              .put("whyNote", whyNote)
               .put("fixesErrorSignature", fixesErrorSignature)
               .put("errorSignature", errorSignature)
               .put("reason", reason)
@@ -472,6 +474,15 @@ class BridgeWorkspaceClient(
       Unit
     }
   }
+
+  suspend fun searchSwarm(query: String, limit: Int = 6): dev.ocodex.engine.SwarmSearchResult =
+      withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val clamped = limit.coerceIn(1, 20)
+        val body = request("GET", endpoint("/api/bridge/swarm/search?q=$encoded&limit=$clamped"))
+        val obj = JSONObject(body)
+        dev.ocodex.engine.SwarmSearchResult.fromJson(obj.optJSONObject("results") ?: obj)
+      }
 
   suspend fun deleteSwarmPlaybookEntry(id: String) {
     withContext(Dispatchers.IO) {

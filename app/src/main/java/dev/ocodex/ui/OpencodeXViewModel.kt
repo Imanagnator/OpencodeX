@@ -261,6 +261,8 @@ data class ChatUiState(
     val ttsSpeakingMessageId: String? = null,
     val ttsLoadingMessageId: String? = null,
     val ttsUsingOfflineFallback: Boolean = false,
+    val ttsEngineLabel: String = "",
+    val ttsLastError: String? = null,
     val ttsVoices: List<EdgeVoiceInfo> = EdgeTtsEngine.CURATED_FALLBACK_VOICES,
     val ttsVoicesLoading: Boolean = false,
     // v5.0.0: Agent Swarm multi-bot engine, learned Playbook & Avoid rules.
@@ -534,6 +536,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               ttsSpeakingMessageId = tts.speakingMessageId,
               ttsLoadingMessageId = tts.loadingMessageId,
               ttsUsingOfflineFallback = tts.usingOfflineFallback,
+              ttsEngineLabel = tts.lastEngineLabel,
+              ttsLastError = tts.lastError,
           )
         }
       }

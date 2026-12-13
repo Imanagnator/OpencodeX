@@ -616,7 +616,7 @@ object RuntimeEnvironment {
     val shouldWriteAgents =
         !agentsMd.isFile ||
             existingAgents.length <= 2 ||
-            (existingAgents.startsWith("# OpencodeX Android Environment") && !existingAgents.contains("swarm-add"))
+            (existingAgents.startsWith("# OpencodeX Android Environment") && !existingAgents.contains("swarm-search"))
     if (shouldWriteAgents) {
       agentsMd.writeText(
           """
@@ -635,14 +635,17 @@ object RuntimeEnvironment {
           - **Light Sleep Background Job** (for local builds/tests — keeps running while user switches apps and wakes you on exit with exit code + output tail):
             `ocodex-ctl job-start --cmd "pytest -q" --label "Tests" --wake-prompt "Inspect the test output and summarize"`
             Check or stop jobs with `ocodex-ctl job-list` / `ocodex-ctl job-kill --id <id>`.
-          - **Agent Swarm Engine** (multi-bot multitasking, self-healing retries, DO/DON'T learning Playbook — only wakes you on true dead ends with full bot attempt notes):
+          - **Agent Swarm Engine** (multi-bot multitasking, self-healing retries, DO/DON'T learning Playbook, structured 256 KB technical memory — only wakes you on true dead ends with full bot attempt notes):
             - Queue a task for local bots (with optional fallback patterns separated by `;;`, or plain-English `--goal` alone to auto-match learned Playbook):
               `ocodex-ctl swarm-add --title "Build & Test" --goal "run project tests" --cmd "./gradlew test" --alt "./gradlew test --no-daemon"`
-            - Inspect live bots, tasks, Playbook patterns & notes:
-              `ocodex-ctl swarm-status`
-            - Teach the Swarm a winning DO pattern, a DO-NOT-DO avoid rule, or a technical note:
+            - Inspect compact human/AI summary (low token) or full JSON snapshot:
+              `ocodex-ctl swarm-status --summary` (or `ocodex-ctl swarm-status` for full JSON)
+            - Search learned Playbook, Technical Recipes, Avoid Rules, and Notes locally at $0 cost:
+              `ocodex-ctl swarm-search --query "gradle test" --limit 6`
+            - Teach the Swarm a winning DO pattern, an immediate DO-NOT-DO avoid rule, or a structured technical recipe with a 1-line `--why` note:
               `ocodex-ctl swarm-learn --type do --title "Run Android tests" --trigger "test,gradle,unit" --cmd "./gradlew :app:testDebugUnitTest --no-daemon"`
               `ocodex-ctl swarm-learn --type dont --cmd "gradle clean" --reason "Slows builds unnecessarily"`
+              `ocodex-ctl swarm-learn --type recipe --recipe-kind shell_recipe --title "Build release" --cmd "./gradlew assembleRelease" --verify "ls app/build/outputs/apk/release" --why "Verifies signed APK artifact exists"`
           """
               .trimIndent() + "\n",
           StandardCharsets.UTF_8,

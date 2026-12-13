@@ -41,7 +41,7 @@ type SwarmTask struct {
 	Dir               string       `json:"dir"`
 	Commands          []string     `json:"commands"`
 	AutoMatchPlaybook bool         `json:"autoMatchPlaybook"`
-	Status            string       `json:"status"` // queued | running | completed | dead_end | cancelled
+	Status            string       `json:"status"` // queued | running | completed | recovered | dead_end | cancelled
 	AssignedBotID     string       `json:"assignedBotId,omitempty"`
 	MaxRetries        int          `json:"maxRetries"`
 	WakeOnDeadEnd     bool         `json:"wakeOnDeadEnd"`
@@ -90,6 +90,7 @@ type TechRecipe struct {
 	NewSnippet     string   `json:"newSnippet,omitempty"`
 	Command        string   `json:"command,omitempty"`
 	VerifyCommand  string   `json:"verifyCommand,omitempty"`
+	WhyNote        string   `json:"whyNote,omitempty"`
 	Source         string   `json:"source"` // ai_recorded | swarm_learned | manual
 	SuccessCount   int      `json:"successCount"`
 	CreatedAtMs    int64    `json:"createdAtMs"`
@@ -104,6 +105,7 @@ type AvoidRule struct {
 	ErrorSignature string `json:"errorSignature,omitempty"`
 	Reason         string `json:"reason"`
 	Source         string `json:"source"` // ai_recorded | swarm_learned | manual
+	Immediate      bool   `json:"immediate,omitempty"`
 	FailCount      int    `json:"failCount"`
 	CreatedAtMs    int64  `json:"createdAtMs"`
 	LastSeenMs     int64  `json:"lastSeenMs"`
@@ -182,6 +184,7 @@ type LearnRequest struct {
 	OldSnippet          string   `json:"oldSnippet,omitempty"`
 	NewSnippet          string   `json:"newSnippet,omitempty"`
 	VerifyCommand       string   `json:"verifyCommand,omitempty"`
+	WhyNote             string   `json:"whyNote,omitempty"`
 	FixesErrorSignature string   `json:"fixesErrorSignature,omitempty"`
 	ErrorSignature      string   `json:"errorSignature,omitempty"`
 	Reason              string   `json:"reason,omitempty"`
@@ -189,6 +192,16 @@ type LearnRequest struct {
 	IsError             bool     `json:"isError,omitempty"`
 	DurationMs          int64    `json:"durationMs,omitempty"`
 	Source              string   `json:"source,omitempty"`
+}
+
+// SwarmSearchResult holds compact, locally ranked matches across Playbook,
+// TechRecipes, AvoidRules, and Field Notes at $0 AI cost.
+type SwarmSearchResult struct {
+	Query      string            `json:"query"`
+	Playbook   []PlaybookPattern `json:"playbook"`
+	Recipes    []TechRecipe      `json:"recipes"`
+	AvoidRules []AvoidRule       `json:"avoidRules"`
+	Notes      []SwarmNote       `json:"notes"`
 }
 
 type persistedState struct {

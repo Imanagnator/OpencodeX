@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ const (
 	maxOldSnippetBytes    = 400
 	maxNewSnippetBytes    = 500
 	maxRecipeCommandBytes = 300
+	maxRecipeWhyBytes     = 140
 	stepTimeout           = 10 * time.Minute
 	stepOutputBufferBytes = 12 << 10
 )
@@ -280,7 +282,7 @@ func (e *Engine) OnBackgroundJobFinished(job workspace.BackgroundJob) bool {
 
 	// Check whether Swarm has a concrete, non-duplicate recovery strategy before waking AI!
 	tried := map[string]bool{cmd: true}
-	adjustments := SuggestAdjustments(cmd, errSig, job.OutputTail, playbookSnap, avoidSnap, tried)
+	adjustments := SuggestAdjustments(cmd, job.WakeLabel+" "+cmd, errSig, job.OutputTail, playbookSnap, avoidSnap, tried)
 	recoveryCmds := make([]string, 0, len(adjustments)+2)
 	seen := map[string]bool{cmd: true}
 	for _, adj := range adjustments {
@@ -675,6 +677,7 @@ func (e *Engine) executeTask(botID, taskID string) {
 
 	tried := make(map[string]bool)
 	attemptNum := 0
+	primaryAttemptFailed := false
 	var firstErrorSig string
 
 	for len(queue) > 0 && attemptNum < maxRetries {
@@ -717,10 +720,11 @@ func (e *Engine) executeTask(botID, taskID string) {
 				TimestampMs: time.Now().UnixMilli(),
 			}, "success", "Task succeeded · "+taskTitle, note)
 
-			e.finishSuccess(botID, taskID, norm, firstErrorSig, attemptNum, durMs, autoLearn)
+			e.finishSuccess(botID, taskID, norm, step.Strategy, firstErrorSig, attemptNum, primaryAttemptFailed, durMs, autoLearn)
 			return
 		}
 
+		primaryAttemptFailed = true
 		errSig := ClassifyErrorSignature(exitCode, outTail)
 		if firstErrorSig == "" {
 			firstErrorSig = errSig
@@ -748,7 +752,7 @@ func (e *Engine) executeTask(botID, taskID string) {
 		latestAvoid := append([]AvoidRule(nil), e.avoidRules...)
 		e.mu.Unlock()
 
-		adjustments := SuggestAdjustments(norm, errSig, outTail, latestPlaybook, latestAvoid, tried)
+		adjustments := SuggestAdjustments(norm, taskGoal, errSig, outTail, latestPlaybook, latestAvoid, tried)
 		for _, adj := range adjustments {
 			if !queuedNorm[adj.Command] {
 				queuedNorm[adj.Command] = true
@@ -817,7 +821,7 @@ func (e *Engine) runShellStep(parentCtx context.Context, dir, command string) (i
 	return exitCode, durMs, tail
 }
 
-func (e *Engine) finishSuccess(botID, taskID, winningCmd, recoveredFromErrSig string, attempts int, durMs int64, autoLearn bool) {
+func (e *Engine) finishSuccess(botID, taskID, winningCmd, winningStrategy, recoveredFromErrSig string, attempts int, primaryAttemptFailed bool, durMs int64, autoLearn bool) {
 	now := time.Now().UnixMilli()
 	e.setWorkerState(botID, "idle", "", "", "", 1, 0)
 
@@ -827,27 +831,33 @@ func (e *Engine) finishSuccess(botID, taskID, winningCmd, recoveredFromErrSig st
 		e.mu.Unlock()
 		return
 	}
-	task.Status = "completed"
-	task.EndedAtMs = now
-	task.WinningCommand = ScrubSecrets(winningCmd)
-	if attempts > 1 || task.OriginJobID != "" {
-		task.FinalNote = fmt.Sprintf("Self-healed and completed on attempt #%d using %s", attempts, ScrubSecrets(winningCmd))
+	wasRecovered := primaryAttemptFailed || winningStrategy == "error_fix" || winningStrategy == "auto_adjust" || task.OriginJobID != ""
+	if wasRecovered {
+		task.Status = "recovered"
+		task.FinalNote = fmt.Sprintf("Recovered on attempt #%d (%s) using %s", attempts, winningStrategy, ScrubSecrets(winningCmd))
 		e.metrics.TotalAutoRecoveries++
 		if task.OriginJobID != "" {
 			e.metrics.BackgroundJobsAutoFixed++
 		}
 	} else {
+		task.Status = "completed"
 		task.FinalNote = fmt.Sprintf("Completed on attempt #1 using %s", ScrubSecrets(winningCmd))
 	}
+	task.EndedAtMs = now
+	task.WinningCommand = ScrubSecrets(winningCmd)
 	e.metrics.TotalTasksCompleted++
 	e.metrics.EstimatedAiCallsSaved += attempts
 
 	if autoLearn && !IsUnsafeToAutoLearn(winningCmd) {
+		bindErrSig := recoveredFromErrSig
+		if IsGenericErrorSignature(bindErrSig) || IsTrivialNoOpCommand(winningCmd) {
+			bindErrSig = ""
+		}
 		e.upsertPlaybookLocked(
 			task.Title,
 			ExtractKeywords(task.Goal+" "+task.Title),
 			[]string{ScrubSecrets(winningCmd)},
-			recoveredFromErrSig,
+			bindErrSig,
 			fmt.Sprintf("Self-learned by %s on %s", botID, task.Title),
 			"swarm_learned",
 			durMs,
@@ -938,6 +948,9 @@ func (e *Engine) BuildTaskReportPrompt(taskID string, isDeadEnd bool) string {
 		fmt.Fprintf(&b, "Goal: %s\n", cp.Goal)
 		fmt.Fprintf(&b, "Workspace: %s\n", cp.Dir)
 		fmt.Fprintf(&b, "The Swarm bots tried %d attempt(s) and hit a dead end. Do NOT repeat failed commands below.\n\n", len(cp.Attempts))
+	} else if cp.Status == "recovered" {
+		fmt.Fprintf(&b, "[Agent Swarm Recovered · %s]\n", cp.Title)
+		fmt.Fprintf(&b, "Goal: %s\nRecovery command: %s\n\n", cp.Goal, cp.WinningCommand)
 	} else {
 		fmt.Fprintf(&b, "[Agent Swarm Completed · %s]\n", cp.Title)
 		fmt.Fprintf(&b, "Goal: %s\nWinning command: %s\n\n", cp.Goal, cp.WinningCommand)
@@ -972,6 +985,9 @@ func (e *Engine) BuildTaskReportPrompt(taskID string, isDeadEnd bool) string {
 				if r.VerifyCommand != "" {
 					fmt.Fprintf(&b, " · verify: `%s`", r.VerifyCommand)
 				}
+				if r.WhyNote != "" {
+					fmt.Fprintf(&b, " · why: %s", r.WhyNote)
+				}
 				b.WriteString("\n")
 			}
 		}
@@ -1002,7 +1018,7 @@ func (e *Engine) ObserveAIExecution(goal, command, output string, isError bool, 
 			errSig:    errSig,
 			timestamp: now,
 		}
-		e.recordAvoidLocked(scrubbedCmd, errSig, "Observed failing AI execution: "+errSig, "ai_recorded")
+		e.recordAvoidLocked(scrubbedCmd, errSig, "Observed failing AI execution: "+errSig, "ai_recorded", false)
 		e.addNoteLocked("ai", "failure", "", "AI command failed", fmt.Sprintf("Recorded failure (%s) for `%s`", errSig, scrubbedCmd))
 		e.saveStateLocked()
 		e.mu.Unlock()
@@ -1011,8 +1027,11 @@ func (e *Engine) ObserveAIExecution(goal, command, output string, isError bool, 
 
 	fixesErr := ""
 	if e.lastAIFailure != nil && now-e.lastAIFailure.timestamp < 5*60*1000 && e.lastAIFailure.command != scrubbedCmd {
-		fixesErr = e.lastAIFailure.errSig
+		candidateErr := e.lastAIFailure.errSig
 		e.lastAIFailure = nil
+		if !IsGenericErrorSignature(candidateErr) && !IsTrivialNoOpCommand(scrubbedCmd) {
+			fixesErr = candidateErr
+		}
 	}
 	title := strings.TrimSpace(goal)
 	if title == "" {
@@ -1034,7 +1053,7 @@ func (e *Engine) ObserveAIExecution(goal, command, output string, isError bool, 
 // (file edit diff, small config write, or verified shell command — NEVER raw
 // conversational prose) into persistent Swarm memory.
 func (e *Engine) ObserveTechRecipe(
-	recipeKind, title, goal, errSig, filePath, oldSnippet, newSnippet, command, verifyCmd, source string,
+	recipeKind, title, goal, errSig, filePath, oldSnippet, newSnippet, command, verifyCmd, whyNote, source string,
 ) bool {
 	kind := strings.ToLower(strings.TrimSpace(recipeKind))
 	if kind == "" {
@@ -1052,6 +1071,7 @@ func (e *Engine) ObserveTechRecipe(
 	cleanNew := capString(ScrubSecrets(strings.TrimSpace(newSnippet)), maxNewSnippetBytes)
 	cleanCmd := capString(ScrubSecrets(NormalizeCommand(command)), maxRecipeCommandBytes)
 	cleanVerify := capString(ScrubSecrets(NormalizeCommand(verifyCmd)), maxRecipeCommandBytes)
+	cleanWhy := capString(ScrubSecrets(strings.Join(strings.Fields(strings.TrimSpace(whyNote)), " ")), maxRecipeWhyBytes)
 
 	if cleanCmd != "" && IsUnsafeToAutoLearn(cleanCmd) {
 		return false
@@ -1102,7 +1122,7 @@ func (e *Engine) ObserveTechRecipe(
 		}
 	}
 	cleanTitle = truncateTitle(cleanTitle)
-	triggers := ExtractKeywords(goal + " " + cleanTitle + " " + cleanPath + " " + cleanCmd + " " + cleanVerify)
+	triggers := ExtractKeywords(goal + " " + cleanTitle + " " + cleanPath + " " + cleanCmd + " " + cleanVerify + " " + cleanWhy)
 	if len(triggers) > 12 {
 		triggers = triggers[:12]
 	}
@@ -1117,6 +1137,7 @@ func (e *Engine) ObserveTechRecipe(
 		NewSnippet:     cleanNew,
 		Command:        cleanCmd,
 		VerifyCommand:  cleanVerify,
+		WhyNote:        cleanWhy,
 		Source:         source,
 	})
 	e.addNoteLocked(sourceToNoteActor(source), "learned", "", "Recipe saved · "+cleanTitle, recipeSummaryLine(kind, cleanPath, cleanCmd, cleanVerify, resolvedErr))
@@ -1130,7 +1151,7 @@ func (e *Engine) ObserveReplyRecipes(goal, replyText, source string) int {
 	cmds := ExtractShellRecipesFromReply(replyText)
 	saved := 0
 	for _, cmd := range cmds {
-		if e.ObserveTechRecipe("shell_recipe", truncateTitle(goal), goal, "", "", "", "", cmd, "", source) {
+		if e.ObserveTechRecipe("shell_recipe", truncateTitle(goal), goal, "", "", "", "", cmd, "", "", source) {
 			saved++
 		}
 	}
@@ -1159,6 +1180,7 @@ func (e *Engine) Learn(req LearnRequest) error {
 			req.NewSnippet,
 			req.Command,
 			req.VerifyCommand,
+			firstNonEmpty(req.WhyNote, req.Reason),
 			source,
 		) {
 			return fmt.Errorf("structured recipe requires a valid file diff/write or safe shell command")
@@ -1185,8 +1207,12 @@ func (e *Engine) Learn(req LearnRequest) error {
 		if len(triggers) == 0 {
 			triggers = ExtractKeywords(title + " " + req.Goal + " " + strings.Join(cmds, " "))
 		}
+		fixesErr := strings.TrimSpace(req.FixesErrorSignature)
+		if IsGenericErrorSignature(fixesErr) || IsTrivialNoOpCommand(strings.Join(cmds, " && ")) {
+			fixesErr = ""
+		}
 		e.mu.Lock()
-		e.upsertPlaybookLocked(title, triggers, cmds, strings.TrimSpace(req.FixesErrorSignature), ScrubSecrets(req.Reason), source, req.DurationMs)
+		e.upsertPlaybookLocked(title, triggers, cmds, fixesErr, ScrubSecrets(req.Reason), source, req.DurationMs)
 		e.addNoteLocked(sourceToNoteActor(source), "learned", "", "Playbook saved · "+title, strings.Join(cmds, " && "))
 		e.saveStateLocked()
 		e.mu.Unlock()
@@ -1201,7 +1227,9 @@ func (e *Engine) Learn(req LearnRequest) error {
 			reason = "Marked as DO-NOT-DO pattern"
 		}
 		e.mu.Lock()
-		e.recordAvoidLocked(cmd, strings.TrimSpace(req.ErrorSignature), reason, source)
+		// Explicit DO-NOT-DO rules (from UI, ocodex-ctl, or AI swarm_learn)
+		// take effect immediately on strike #1.
+		e.recordAvoidLocked(cmd, strings.TrimSpace(req.ErrorSignature), reason, source, true)
 		e.addNoteLocked(sourceToNoteActor(source), "avoid", "", "Avoid rule saved", fmt.Sprintf("Never run `%s` (%s)", cmd, reason))
 		e.saveStateLocked()
 		e.mu.Unlock()
@@ -1306,6 +1334,18 @@ func (e *Engine) Snapshot() SwarmSnapshot {
 	}
 }
 
+// Search performs a fast, $0-cost local search across Playbook, TechRecipes,
+// AvoidRules, and Field Notes.
+func (e *Engine) Search(query string, limit int) SwarmSearchResult {
+	e.mu.Lock()
+	playbook := append([]PlaybookPattern(nil), e.playbook...)
+	recipes := append([]TechRecipe(nil), e.recipes...)
+	avoid := append([]AvoidRule(nil), e.avoidRules...)
+	notes := append([]SwarmNote(nil), e.notes...)
+	e.mu.Unlock()
+	return SearchMemory(query, playbook, recipes, avoid, notes, limit)
+}
+
 func (e *Engine) appendAttemptAndNote(taskID string, log AttemptLog, noteKind, noteTitle, noteBody string) {
 	e.mu.Lock()
 	if t := e.tasks[taskID]; t != nil {
@@ -1350,6 +1390,9 @@ func (e *Engine) upsertTechRecipeLocked(in TechRecipe) {
 			r.LastUsedMs = now
 			if in.VerifyCommand != "" {
 				r.VerifyCommand = in.VerifyCommand
+			}
+			if in.WhyNote != "" {
+				r.WhyNote = in.WhyNote
 			}
 			if in.ErrorSignature != "" && r.ErrorSignature == "" {
 				r.ErrorSignature = in.ErrorSignature
@@ -1433,11 +1476,11 @@ func (e *Engine) recordPatternFailure(cmd, errSig, reason, source string) {
 			e.playbook[i].FailCount++
 		}
 	}
-	e.recordAvoidLocked(ScrubSecrets(cmd), errSig, capString(reason, 200), source)
+	e.recordAvoidLocked(ScrubSecrets(cmd), errSig, capString(reason, 200), source, false)
 	e.saveStateLocked()
 }
 
-func (e *Engine) recordAvoidLocked(cmd, errSig, reason, source string) {
+func (e *Engine) recordAvoidLocked(cmd, errSig, reason, source string, immediate bool) {
 	now := time.Now().UnixMilli()
 	normKey := strings.ToLower(NormalizeCommand(cmd))
 	for i := range e.avoidRules {
@@ -1453,6 +1496,9 @@ func (e *Engine) recordAvoidLocked(cmd, errSig, reason, source string) {
 			if source == "manual" {
 				e.avoidRules[i].Source = "manual"
 			}
+			if immediate {
+				e.avoidRules[i].Immediate = true
+			}
 			return
 		}
 	}
@@ -1462,6 +1508,7 @@ func (e *Engine) recordAvoidLocked(cmd, errSig, reason, source string) {
 		ErrorSignature: errSig,
 		Reason:         capString(reason, 200),
 		Source:         source,
+		Immediate:      immediate || source == "manual",
 		FailCount:      1,
 		CreatedAtMs:    now,
 		LastSeenMs:     now,
@@ -1714,6 +1761,24 @@ func (e *Engine) HandleLearn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeSwarmJSON(w, http.StatusOK, map[string]any{"ok": true, "swarm": e.Snapshot()})
+}
+
+func (e *Engine) HandleSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeSwarmJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		q = strings.TrimSpace(r.URL.Query().Get("query"))
+	}
+	limit := 6
+	if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+		if n, err := strconv.Atoi(rawLim); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	writeSwarmJSON(w, http.StatusOK, map[string]any{"ok": true, "results": e.Search(q, limit)})
 }
 
 func (e *Engine) HandleDeletePlaybook(w http.ResponseWriter, r *http.Request) {

@@ -11,6 +11,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [5.0.2] - 2026-12-13
+
+Agent Swarm Correctness & Best-Hybrid Upgrade (Immediate DO-NOT-DO Enforcement, Honest `recovered` Status, Local `$0`-Cost Memory Search, 1-Line Recipe `whyNote`, Compact `--summary`) + Dual-Transport Microsoft Edge Neural TTS Fix & Live Diagnostics.
+
+### Fixed
+- **Immediate DO-NOT-DO Enforcement (Strike #1):**
+  - Explicit avoid rules taught via `ocodex-ctl swarm-learn --type dont`, BYOAK `swarm_learn(kind="dont")`, or the Swarm UI are now marked `immediate: true` (`source: "manual"`) and block immediately on the very first run, while passive failure observations still require `failCount >= 2` so one-off flakes don't over-block.
+  - Added `IMMEDIATE` badge and strike-#1 indicator on manual avoid rules in `AgentSwarmPanel`.
+- **Prevented Generic `exit_N` & Trivial `echo` Fixes from Masking Real Failures:**
+  - Added `IsGenericErrorSignature` (`exit_*`, `command_not_found`) and `IsTrivialNoOpCommand` (`echo`, `printf`, `true`, `:`, `pwd` without file redirection) guards so unrelated or trivial commands can never be auto-bound as `error_fix` rules or applied to mask real command failures.
+  - Added domain-affinity checks on `error_fix` suggestions when triggers are present.
+  - Separated honest task status **`recovered`** (amber badge in UI, `Recovered with:`) from clean **`completed`** (green badge, `Won with:`) whenever a task failed initially and succeeded only via a fallback or auto-adjusted command.
+- **Microsoft Edge Neural TTS on Real Android Devices (Dual-Transport + Live Diagnostics):**
+  - Added IPv4-first DNS resolution (`ipv4FirstDns`) and a dedicated HTTP/1.1 OkHttp WebSocket client (eliminating carrier IPv6 hangs, HTTP/2 ALPN mismatches, and `permessage-deflate` negotiation issues) plus a secondary raw-TLS RFC-6455 WebSocket transport (`synthesizeViaRawTlsSocket`) with verified TLS hostname checking if OkHttp fails.
+  - Aligned `X-Timestamp` frames with server clock-skew adjustments (`jsDateTimestamp(currentAdjustedEpochSeconds())`) and added a lightweight `HEAD` clock-skew probe on `HTTP 403`.
+  - Switched `MediaPlayer` playback to `FileInputStream.fd` for reliable audio playback on OEM Android ROMs and improved offline fallback voice matching by locale and gender.
+  - Surfaced live engine status (`Microsoft Neural TTS` vs `Android device TTS`) and exact fallback error diagnostics directly inside both **App Settings → Voice & Read Aloud** and the **Microsoft Neural Voices** picker dialog.
+
+### Added
+- **Best-Hybrid Swarm Memory Upgrade (Zero Chat Bloat, 256 KB Cap):**
+  - Added fast `$0`-cost local memory search across Playbook, Technical Recipes, Avoid Rules, and Field Notes: `Engine.Search`, `GET /api/bridge/swarm/search`, BYOAK `swarm_search` tool, `ocodex-ctl swarm-search --query "..." [--limit 6]`, `BridgeWorkspaceClient.searchSwarm`, and live search filters in the Playbook and Recipes tabs of `AgentSwarmPanel`.
+  - Added optional 1-line `whyNote` (max 140 chars) on `TechRecipe` (CLI `--type recipe --why "..."`, BYOAK `swarm_learn`, and displayed cleanly in `AgentSwarmPanel`).
+  - Added compact low-token `ocodex-ctl swarm-status --summary` output and full `--type recipe` flags (`--recipe-kind`, `--file`, `--old`, `--new`, `--verify`, `--why`), and updated OpenCode's auto-generated `AGENTS.md`.
+
 ## [5.0.1] - 2026-12-13
 
 Agent Swarm Engine Hardening: Structured Technical Memory (Zero Chat Bloat + 256 KB Cap), Synonym & Action-Verb Plain-English Matcher, 4 GB RAM Concurrency Guard, and Passive Background Job Monitoring + Auto-Recovery.

@@ -320,4 +320,82 @@ class V500SwarmEngineTest {
     assertFalse(recipes.any { it.command.contains("conversational prose") || it.command.contains("<YOUR_REMOTE>") })
     assertFalse(recipes.any { it.filePath == "dump.txt" })
   }
+
+  @Test
+  fun swarmV502Models_parseRecoveredStatusImmediateAvoidWhyNoteAndSearchResult() {
+    val snapRaw =
+        """
+        {
+          "tasks": [
+            {
+              "id": "swm_rec_1",
+              "title": "Build project",
+              "goal": "build project",
+              "dir": "/workspace",
+              "status": "recovered",
+              "winningCommand": "./gradlew test --no-daemon",
+              "finalNote": "Recovered via auto_adjust after initial failure"
+            }
+          ],
+          "recipes": [
+            {
+              "id": "rcp_why_1",
+              "kind": "shell_recipe",
+              "title": "Gradle no-daemon",
+              "command": "./gradlew test --no-daemon",
+              "whyNote": "Avoids OOM on 4GB Android phones"
+            }
+          ],
+          "avoidRules": [
+            {
+              "id": "avd_imm_1",
+              "commandPattern": "swarm_bad_cmd_test",
+              "reason": "Explicitly forbidden",
+              "source": "manual",
+              "immediate": true,
+              "failCount": 1
+            },
+            {
+              "id": "avd_obs_1",
+              "commandPattern": "flaky_cmd",
+              "source": "swarm_learned",
+              "immediate": false,
+              "failCount": 1
+            }
+          ]
+        }
+        """.trimIndent()
+    val snap = SwarmSnapshot.fromJson(JSONObject(snapRaw))
+    assertTrue(snap.tasks.first().isRecovered)
+    assertFalse(snap.tasks.first().isCompleted)
+    assertEquals("Avoids OOM on 4GB Android phones", snap.recipes.first().whyNote)
+    assertTrue(snap.avoidRules[0].immediate)
+    assertTrue(snap.avoidRules[0].isImmediateBlock)
+    assertFalse(snap.avoidRules[1].immediate)
+    assertFalse(snap.avoidRules[1].isImmediateBlock)
+
+    val searchRaw =
+        """
+        {
+          "query": "gradle oom",
+          "playbook": [
+            {"id": "pat_1", "title": "Gradle tests", "commands": ["./gradlew test --no-daemon"]}
+          ],
+          "recipes": [
+            {"id": "rcp_why_1", "kind": "shell_recipe", "title": "Gradle no-daemon", "command": "./gradlew test --no-daemon", "whyNote": "Avoids OOM on 4GB Android phones"}
+          ],
+          "avoidRules": [
+            {"id": "avd_imm_1", "commandPattern": "gradle clean", "source": "manual", "immediate": true}
+          ],
+          "notes": [
+            {"id": "n_1", "kind": "recovery", "title": "Recovered Gradle", "body": "Switched to --no-daemon"}
+          ]
+        }
+        """.trimIndent()
+    val res = dev.ocodex.engine.SwarmSearchResult.fromJson(JSONObject(searchRaw))
+    assertEquals("gradle oom", res.query)
+    assertEquals(4, res.totalHits)
+    assertEquals("Avoids OOM on 4GB Android phones", res.recipes.first().whyNote)
+    assertTrue(res.avoidRules.first().isImmediateBlock)
+  }
 }

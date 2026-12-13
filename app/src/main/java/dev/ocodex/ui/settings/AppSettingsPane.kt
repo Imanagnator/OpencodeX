@@ -296,12 +296,19 @@ fun AppSettingsPane(
             text =
                 when {
                   isLoadingActive -> "Connecting to Microsoft Neural TTS…"
-                  isTestingActive && state.ttsUsingOfflineFallback -> "Offline fallback · using device voice"
-                  isTestingActive -> "Playing via Microsoft Neural TTS"
+                  isTestingActive && state.ttsUsingOfflineFallback -> "Fallback · Android device voice"
+                  isTestingActive -> "Playing via ${state.ttsEngineLabel.ifBlank { "Microsoft Edge Neural" }}"
+                  state.ttsEngineLabel.isNotBlank() && !state.ttsUsingOfflineFallback ->
+                      "${activeVoice.languageLabel} · Ready (${state.ttsEngineLabel})"
                   else -> "${activeVoice.languageLabel} · ${state.ttsVoices.size} free Microsoft neural voices"
                 },
             style = MonoPillStyle,
-            color = if (isTestingActive && state.ttsUsingOfflineFallback) palette.amber else palette.muted,
+            color =
+                when {
+                  state.ttsUsingOfflineFallback && state.ttsLastError != null -> palette.amber
+                  isTestingActive && !state.ttsUsingOfflineFallback -> palette.green
+                  else -> palette.muted
+                },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -328,6 +335,20 @@ fun AppSettingsPane(
       ) {
         Text("Choose", style = MonoPillStyle, color = palette.accent, fontWeight = FontWeight.SemiBold)
       }
+    }
+    if (!state.ttsLastError.isNullOrBlank()) {
+      Text(
+          text = "Neural TTS fallback reason: ${state.ttsLastError}",
+          style = MonoPillStyle,
+          color = palette.amber,
+          modifier =
+              Modifier.fillMaxWidth()
+                  .clip(RoundedCornerShape(7.dp))
+                  .background(palette.bg)
+                  .border(1.dp, palette.amber.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                  .padding(horizontal = 8.dp, vertical = 5.dp)
+                  .testTag("tts_diagnostic_banner"),
+      )
     }
     Text(
         text = "Speech speed",
@@ -364,6 +385,9 @@ fun AppSettingsPane(
         loading = state.ttsVoicesLoading,
         speakingId = state.ttsSpeakingMessageId,
         loadingId = state.ttsLoadingMessageId,
+        usingOfflineFallback = state.ttsUsingOfflineFallback,
+        engineLabel = state.ttsEngineLabel,
+        lastError = state.ttsLastError,
         onRefresh = { onLoadTtsVoices(true) },
         onSelect = { voice ->
           onSetTtsVoice(voice.shortName)
@@ -768,6 +792,9 @@ private fun EdgeVoicePickerDialog(
     loading: Boolean,
     speakingId: String?,
     loadingId: String?,
+    usingOfflineFallback: Boolean,
+    engineLabel: String,
+    lastError: String?,
     onRefresh: () -> Unit,
     onSelect: (EdgeVoiceInfo) -> Unit,
     onPreview: (EdgeVoiceInfo) -> Unit,
@@ -853,7 +880,44 @@ private fun EdgeVoicePickerDialog(
         }
       }
 
-      Spacer(Modifier.height(10.dp))
+      Spacer(Modifier.height(8.dp))
+
+      if (engineLabel.isNotBlank() || !lastError.isNullOrBlank()) {
+        val statusColor =
+            when {
+              usingOfflineFallback || !lastError.isNullOrBlank() -> palette.amber
+              speakingId != null -> palette.green
+              else -> palette.accent
+            }
+        Column(
+            modifier =
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(palette.surface2)
+                    .border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          Text(
+              text = "Engine: ${engineLabel.ifBlank { "Microsoft Edge Neural" }}",
+              style = MonoPillStyle,
+              color = statusColor,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+          )
+          if (!lastError.isNullOrBlank()) {
+            Text(
+                text = "Fallback detail: $lastError",
+                style = MonoPillStyle,
+                color = palette.muted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+        Spacer(Modifier.height(8.dp))
+      }
 
       // Search box
       Row(

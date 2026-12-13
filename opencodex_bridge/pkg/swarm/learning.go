@@ -17,6 +17,7 @@ var (
 	tokenSplitRe   = regexp.MustCompile(`[^a-z0-9_./+-]+`)
 	execScriptRe   = regexp.MustCompile(`^\./([^\s;&|]+)`)
 	fencedShellRe  = regexp.MustCompile("(?s)```(?:bash|sh|shell|zsh)\\s*\\n(.*?)```")
+	cmdSplitRe     = regexp.MustCompile(`\s*(?:&&|;)\s*`)
 )
 
 var stopWords = map[string]struct{}{
@@ -381,6 +382,54 @@ func ClassifyErrorSignature(exitCode int, output string) string {
 	}
 }
 
+// IsGenericErrorSignature returns true for broad catch-all error signatures
+// (empty, command_not_found, or raw exit_N) that must NEVER be bound globally
+// as automatic Error-to-Fix rules (otherwise an unrelated fix masks real failures).
+func IsGenericErrorSignature(errSig string) bool {
+	low := strings.ToLower(strings.TrimSpace(errSig))
+	if low == "" || low == "command_not_found" {
+		return true
+	}
+	return strings.HasPrefix(low, "exit_")
+}
+
+// IsTrivialNoOpCommand returns true when a command only prints text or exits 0
+// without writing files or performing real work (e.g., `echo OK`, `printf hi`,
+// `true`, `:`, `pwd`). Such commands must never be applied as error_fix
+// recoveries so they cannot mask real command failures.
+func IsTrivialNoOpCommand(cmd string) bool {
+	norm := strings.TrimSpace(cmd)
+	if norm == "" {
+		return true
+	}
+	// File redirections or pipes into tee/files perform real workspace side effects.
+	if strings.Contains(norm, ">") || strings.Contains(strings.ToLower(norm), "| tee") {
+		return false
+	}
+	parts := cmdSplitRe.Split(norm, -1)
+	if len(parts) == 0 {
+		return true
+	}
+	for _, rawPart := range parts {
+		p := strings.TrimSpace(rawPart)
+		if p == "" {
+			continue
+		}
+		fields := strings.Fields(p)
+		if len(fields) == 0 {
+			continue
+		}
+		head := strings.ToLower(fields[0])
+		switch head {
+		case "echo", "printf", "true", ":", "pwd":
+			// trivial print/no-op segment; keep checking remaining segments
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // IsAvoided returns the matching AvoidRule if a command is currently blocked as
 // a known Do-Not-Do anti-pattern.
 func IsAvoided(cmd string, rules []AvoidRule) *AvoidRule {
@@ -394,9 +443,10 @@ func IsAvoided(cmd string, rules []AvoidRule) *AvoidRule {
 		if pat == "" {
 			continue
 		}
-		// Manual rules take effect immediately (failCount >= 0); auto-learned
-		// avoid rules block once a command has failed at least twice.
-		if r.Source != "manual" && r.FailCount < 2 {
+		// Explicitly taught DO-NOT-DO rules (Immediate or Source=="manual")
+		// take effect immediately on strike #1; passive failure observations
+		// block once a command has failed at least twice.
+		if !r.Immediate && r.Source != "manual" && r.FailCount < 2 {
 			continue
 		}
 		if norm == pat || strings.HasPrefix(norm, pat+" ") {
@@ -577,7 +627,7 @@ func MatchTechRecipes(goal, errSig string, recipes []TechRecipe, limit int) []Te
 		}
 		if len(goalIdx.tokens) > 0 {
 			candTokens := append([]string{}, r.Triggers...)
-			candTokens = append(candTokens, ExtractKeywords(r.Title+" "+r.FilePath+" "+r.Command+" "+r.VerifyCommand)...)
+			candTokens = append(candTokens, ExtractKeywords(r.Title+" "+r.FilePath+" "+r.Command+" "+r.VerifyCommand+" "+r.WhyNote)...)
 			score += semanticSimilarity(goalIdx, buildTokenIndex(candTokens))
 		}
 		if score >= 0.25 {
@@ -600,12 +650,158 @@ func MatchTechRecipes(goal, errSig string, recipes []TechRecipe, limit int) []Te
 	return out
 }
 
+// SearchMemory performs fast, zero-token local search across Playbook patterns,
+// Structured Technical Recipes, DO-NOT-DO AvoidRules, and Field Notes using
+// synonym-aware semantic scoring plus direct substring matching.
+func SearchMemory(
+	query string,
+	playbook []PlaybookPattern,
+	recipes []TechRecipe,
+	avoidRules []AvoidRule,
+	notes []SwarmNote,
+	limit int,
+) SwarmSearchResult {
+	q := strings.TrimSpace(query)
+	if limit <= 0 {
+		limit = 6
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	res := SwarmSearchResult{
+		Query:      q,
+		Playbook:   []PlaybookPattern{},
+		Recipes:    []TechRecipe{},
+		AvoidRules: []AvoidRule{},
+		Notes:      []SwarmNote{},
+	}
+	if q == "" {
+		if len(playbook) > limit {
+			res.Playbook = append(res.Playbook, playbook[:limit]...)
+		} else {
+			res.Playbook = append(res.Playbook, playbook...)
+		}
+		if len(recipes) > limit {
+			res.Recipes = append(res.Recipes, recipes[:limit]...)
+		} else {
+			res.Recipes = append(res.Recipes, recipes...)
+		}
+		if len(avoidRules) > limit {
+			res.AvoidRules = append(res.AvoidRules, avoidRules[:limit]...)
+		} else {
+			res.AvoidRules = append(res.AvoidRules, avoidRules...)
+		}
+		if len(notes) > limit {
+			res.Notes = append(res.Notes, notes[:limit]...)
+		} else {
+			res.Notes = append(res.Notes, notes...)
+		}
+		return res
+	}
+
+	lowQ := strings.ToLower(q)
+	qIdx := buildTokenIndex(ExtractKeywords(q))
+	scoreText := func(haystack string, extraTokens []string) float64 {
+		lowH := strings.ToLower(haystack)
+		var score float64
+		if strings.Contains(lowH, lowQ) {
+			score += 0.95
+		}
+		if len(qIdx.tokens) > 0 {
+			toks := append([]string{}, extraTokens...)
+			toks = append(toks, ExtractKeywords(haystack)...)
+			score += semanticSimilarity(qIdx, buildTokenIndex(toks))
+		}
+		return score
+	}
+
+	var scoredP []scoredPattern
+	for _, p := range playbook {
+		hay := p.Title + " " + strings.Join(p.Commands, " ") + " " + p.FixesErrorSignature + " " + p.Notes
+		if sc := scoreText(hay, p.Triggers); sc >= 0.20 {
+			scoredP = append(scoredP, scoredPattern{pattern: p, score: sc})
+		}
+	}
+	sort.Slice(scoredP, func(i, j int) bool {
+		if scoredP[i].score != scoredP[j].score {
+			return scoredP[i].score > scoredP[j].score
+		}
+		return scoredP[i].pattern.SuccessCount > scoredP[j].pattern.SuccessCount
+	})
+	for i := 0; i < len(scoredP) && i < limit; i++ {
+		res.Playbook = append(res.Playbook, scoredP[i].pattern)
+	}
+
+	var scoredR []scoredRecipe
+	for _, r := range recipes {
+		hay := r.Title + " " + r.FilePath + " " + r.Command + " " + r.VerifyCommand + " " + r.ErrorSignature + " " + r.WhyNote + " " + r.OldSnippet + " " + r.NewSnippet
+		if sc := scoreText(hay, r.Triggers); sc >= 0.20 {
+			scoredR = append(scoredR, scoredRecipe{recipe: r, score: sc})
+		}
+	}
+	sort.Slice(scoredR, func(i, j int) bool {
+		if scoredR[i].score != scoredR[j].score {
+			return scoredR[i].score > scoredR[j].score
+		}
+		return scoredR[i].recipe.SuccessCount > scoredR[j].recipe.SuccessCount
+	})
+	for i := 0; i < len(scoredR) && i < limit; i++ {
+		res.Recipes = append(res.Recipes, scoredR[i].recipe)
+	}
+
+	type scoredAvoid struct {
+		rule  AvoidRule
+		score float64
+	}
+	var scoredA []scoredAvoid
+	for _, a := range avoidRules {
+		hay := a.CommandPattern + " " + a.ErrorSignature + " " + a.Reason
+		if sc := scoreText(hay, nil); sc >= 0.20 {
+			scoredA = append(scoredA, scoredAvoid{rule: a, score: sc})
+		}
+	}
+	sort.Slice(scoredA, func(i, j int) bool {
+		if scoredA[i].score != scoredA[j].score {
+			return scoredA[i].score > scoredA[j].score
+		}
+		return scoredA[i].rule.FailCount > scoredA[j].rule.FailCount
+	})
+	for i := 0; i < len(scoredA) && i < limit; i++ {
+		res.AvoidRules = append(res.AvoidRules, scoredA[i].rule)
+	}
+
+	type scoredNote struct {
+		note  SwarmNote
+		score float64
+	}
+	var scoredN []scoredNote
+	for _, n := range notes {
+		hay := n.Kind + " " + n.Title + " " + n.Body
+		if sc := scoreText(hay, nil); sc >= 0.20 {
+			scoredN = append(scoredN, scoredNote{note: n, score: sc})
+		}
+	}
+	sort.Slice(scoredN, func(i, j int) bool {
+		if scoredN[i].score != scoredN[j].score {
+			return scoredN[i].score > scoredN[j].score
+		}
+		return scoredN[i].note.TimestampMs > scoredN[j].note.TimestampMs
+	})
+	for i := 0; i < len(scoredN) && i < limit; i++ {
+		res.Notes = append(res.Notes, scoredN[i].note)
+	}
+
+	return res
+}
+
 // SuggestAdjustments generates real, safe follow-up commands after a failure:
-// first from learned Error-to-Fix Playbook rules matching errSig, then from
-// safe deterministic shell recoveries (e.g., chmod +x on EACCES, go mod tidy
-// on missing go.sum, backoff retry on transient network/timeout errors).
+// first from learned Error-to-Fix Playbook rules matching specific (non-generic)
+// errSig with domain affinity and non-trivial commands, then from safe
+// deterministic shell recoveries (e.g., chmod +x on EACCES, go mod tidy on
+// missing go.sum, backoff retry on transient network/timeout errors).
 func SuggestAdjustments(
 	failedCmd string,
+	taskGoal string,
 	errSig string,
 	output string,
 	playbook []PlaybookPattern,
@@ -628,13 +824,30 @@ func SuggestAdjustments(
 		})
 	}
 
-	// 1. Learned Error-to-Fix Playbook entries matching this exact error signature
-	if errSig != "" {
+	// 1. Learned Error-to-Fix Playbook entries matching a SPECIFIC (non-generic)
+	// error signature. Never apply fixes for generic exit_N / command_not_found,
+	// never apply trivial print/no-op commands, and verify domain affinity when
+	// the fix declares trigger keywords.
+	if !IsGenericErrorSignature(errSig) {
+		ctxTokens := ExtractKeywords(taskGoal + " " + failedCmd + " " + tailText(output, 400))
+		ctxIdx := buildTokenIndex(ctxTokens)
 		var fixes []PlaybookPattern
 		for _, p := range playbook {
-			if strings.EqualFold(strings.TrimSpace(p.FixesErrorSignature), errSig) && len(p.Commands) > 0 {
-				fixes = append(fixes, p)
+			if !strings.EqualFold(strings.TrimSpace(p.FixesErrorSignature), errSig) || len(p.Commands) == 0 {
+				continue
 			}
+			joinedCmd := strings.Join(p.Commands, " && ")
+			if IsTrivialNoOpCommand(joinedCmd) {
+				continue
+			}
+			if len(p.Triggers) > 0 && len(ctxIdx.tokens) > 0 {
+				candTokens := append([]string{}, p.Triggers...)
+				candTokens = append(candTokens, ExtractKeywords(p.Title+" "+joinedCmd)...)
+				if semanticSimilarity(ctxIdx, buildTokenIndex(candTokens)) < 0.12 {
+					continue
+				}
+			}
+			fixes = append(fixes, p)
 		}
 		sort.Slice(fixes, func(i, j int) bool {
 			return fixes[i].SuccessCount > fixes[j].SuccessCount
