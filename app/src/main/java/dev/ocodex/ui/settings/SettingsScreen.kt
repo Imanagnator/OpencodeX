@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -86,6 +88,11 @@ enum class SettingsCategory(
       windowTitle = "BYOAK Harness",
       windowSubtitle = "agents · key pools · APIs · direct chat",
   ),
+  GITHUB(
+      id = "github",
+      windowTitle = "GitHub Cloud",
+      windowSubtitle = "cloud workspace · local scoped proxy · remote builds",
+  ),
 }
 
 @Composable
@@ -146,6 +153,15 @@ fun SettingsScreen(
     onStopTts: () -> Unit,
     onRefreshClockPermissions: () -> Unit,
     onOpenAgentClockPanel: () -> Unit,
+    onConnectGitHubCloud: (String, String) -> Unit,
+    onCreateCloudWorkspace: () -> Unit,
+    onRefreshCloudWorkspace: () -> Unit,
+    onPushToCloudWorkspace: () -> Unit,
+    onPullFromCloudWorkspace: (Boolean) -> Unit,
+    onCleanCloudWorkspace: (Boolean) -> Unit,
+    onSetCloudVisibility: (String) -> Unit,
+    onSetCloudAutoClean: (Boolean) -> Unit,
+    onLogoutGitHubCloud: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   var selectedCategory by rememberSaveable(initialCategory) { mutableStateOf(initialCategory) }
@@ -171,7 +187,12 @@ fun SettingsScreen(
                     .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-          CategoryGlyph(category = selectedCategory, active = true, size = 30.dp)
+          CategoryGlyph(
+              category = selectedCategory,
+              active = true,
+              size = 30.dp,
+              cloudActive = state.cloudWorkspace.workspaceCreated,
+          )
           Spacer(Modifier.width(10.dp))
           Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -294,6 +315,20 @@ fun SettingsScreen(
                     onClearHarnessLogs = onClearHarnessLogs,
                 )
               }
+              SettingsCategory.GITHUB -> {
+                GitHubCloudSettingsPane(
+                    state = state,
+                    onConnectGitHub = onConnectGitHubCloud,
+                    onCreateCloudWorkspace = onCreateCloudWorkspace,
+                    onRefreshCloudWorkspace = onRefreshCloudWorkspace,
+                    onPushToCloud = onPushToCloudWorkspace,
+                    onPullFromCloud = onPullFromCloudWorkspace,
+                    onCleanCloudRepo = onCleanCloudWorkspace,
+                    onSetVisibility = onSetCloudVisibility,
+                    onSetAutoClean = onSetCloudAutoClean,
+                    onLogoutGitHub = onLogoutGitHubCloud,
+                )
+              }
             }
             Spacer(Modifier.height(18.dp))
           }
@@ -345,6 +380,7 @@ fun SettingsScreen(
                 category = category,
                 active = active,
                 size = 38.dp,
+                cloudActive = state.cloudWorkspace.workspaceCreated,
             )
           }
           Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.border))
@@ -404,6 +440,7 @@ private fun CategoryGlyph(
     category: SettingsCategory,
     active: Boolean,
     size: Dp,
+    cloudActive: Boolean = false,
 ) {
   val palette = LocalOpencodePalette.current
   val iconInnerSize = if (size >= 36.dp) 20.dp else 16.dp
@@ -447,6 +484,33 @@ private fun CategoryGlyph(
           borderColor = if (active) palette.accent else palette.border,
           borderWidth = if (active) 1.5.dp else 1.dp,
       )
+    }
+    SettingsCategory.GITHUB -> {
+      val tint =
+          when {
+            active -> palette.accent
+            cloudActive -> palette.green
+            else -> palette.muted
+          }
+      Box(
+          modifier =
+              Modifier.size(size)
+                  .clip(CircleShape)
+                  .background(if (active) palette.accentSoftStrong else palette.surface2)
+                  .border(
+                      width = if (active) 1.5.dp else 1.dp,
+                      color = if (active) palette.accent else if (cloudActive) palette.green.copy(alpha = 0.6f) else palette.border,
+                      shape = CircleShape,
+                  ),
+          contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+            imageVector = if (cloudActive) Icons.Outlined.CloudDone else Icons.Outlined.CloudQueue,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(iconInnerSize),
+        )
+      }
     }
   }
 }

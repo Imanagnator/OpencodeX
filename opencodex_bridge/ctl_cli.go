@@ -255,6 +255,73 @@ func runCtlCLI(args []string) int {
 			"reason":              *reason,
 			"source":              source,
 		})
+	case "cloud-status":
+		respBody, code := doCtlHTTP("GET", baseURL+"/api/bridge/cloud/status", token, nil)
+		fmt.Println(respBody)
+		return code
+	case "cloud-push":
+		fs := flag.NewFlagSet("cloud-push", flag.ContinueOnError)
+		dir := fs.String("dir", "", "optional workspace directory to push")
+		msg := fs.String("msg", "", "commit message")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		respBody, code := doCtlHTTPTimeout("POST", baseURL+"/api/bridge/cloud/push", token, map[string]any{
+			"dir":     strings.TrimSpace(*dir),
+			"message": strings.TrimSpace(*msg),
+		}, 120*time.Second)
+		fmt.Println(respBody)
+		return code
+	case "cloud-dispatch":
+		fs := flag.NewFlagSet("cloud-dispatch", flag.ContinueOnError)
+		workflow := fs.String("workflow", "", "workflow filename (e.g. build.yml); leave empty to auto-detect")
+		ref := fs.String("ref", "main", "git ref (default main)")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		respBody, code := doCtlHTTPTimeout("POST", baseURL+"/api/bridge/cloud/dispatch", token, map[string]any{
+			"workflow": strings.TrimSpace(*workflow),
+			"ref":      strings.TrimSpace(*ref),
+		}, 30*time.Second)
+		fmt.Println(respBody)
+		return code
+	case "cloud-runs":
+		fs := flag.NewFlagSet("cloud-runs", flag.ContinueOnError)
+		limit := fs.Int("limit", 8, "max workflow runs to list")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		respBody, code := doCtlHTTPTimeout("GET", baseURL+"/api/bridge/cloud/runs?limit="+strconv.Itoa(*limit), token, nil, 30*time.Second)
+		fmt.Println(respBody)
+		return code
+	case "cloud-pull":
+		fs := flag.NewFlagSet("cloud-pull", flag.ContinueOnError)
+		runID := fs.Int64("run-id", 0, "optional workflow run id (0 = latest completed)")
+		dir := fs.String("dir", "", "optional local target directory for pulled source")
+		autoClean := fs.Bool("auto-clean", false, "clean cloud repo contents & runs immediately after pulling locally")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		respBody, code := doCtlHTTPTimeout("POST", baseURL+"/api/bridge/cloud/pull", token, map[string]any{
+			"runId":     *runID,
+			"sourceDir": strings.TrimSpace(*dir),
+			"autoClean": *autoClean,
+		}, 180*time.Second)
+		fmt.Println(respBody)
+		return code
+	case "cloud-clean":
+		fs := flag.NewFlagSet("cloud-clean", flag.ContinueOnError)
+		pullFirst := fs.Bool("pull-first", false, "download source + latest build artifacts locally before wiping cloud repo")
+		dir := fs.String("dir", "", "optional local target directory when --pull-first is set")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		respBody, code := doCtlHTTPTimeout("POST", baseURL+"/api/bridge/cloud/clean", token, map[string]any{
+			"pullFirst": *pullFirst,
+			"sourceDir": strings.TrimSpace(*dir),
+		}, 180*time.Second)
+		fmt.Println(respBody)
+		return code
 	default:
 		fmt.Fprintf(os.Stderr, "ocodex-ctl: unknown subcommand %q\n", sub)
 		printCtlUsage()
@@ -334,17 +401,23 @@ func printSwarmSummary(rawJSON string) {
 }
 
 func printCtlUsage() {
-	fmt.Println(`ocodex-ctl — OpencodeX app control, Agent Clock, background jobs & Agent Swarm CLI
+	fmt.Println(`ocodex-ctl — OpencodeX app control, Agent Clock, background jobs, Agent Swarm & Cloud Workspace CLI
 Usage:
-  ocodex-ctl close        --reason "Task finished" [--mode full|minimize]
-  ocodex-ctl clock        --delay 10 --prompt "Check CI build" [--label "CI"] [--mode deep_sleep|light_sleep] [--session same_session|new_session] [--session-title "Nightly Audit"]
-  ocodex-ctl job-start    --cmd "make test" [--wake-prompt "Inspect test output"] [--label "Tests"] [--session same_session|new_session] [--session-title "Test Run"]
+  ocodex-ctl close          --reason "Task finished" [--mode full|minimize]
+  ocodex-ctl clock          --delay 10 --prompt "Check CI build" [--label "CI"] [--mode deep_sleep|light_sleep] [--session same_session|new_session] [--session-title "Nightly Audit"]
+  ocodex-ctl job-start      --cmd "make test" [--wake-prompt "Inspect test output"] [--label "Tests"] [--session same_session|new_session] [--session-title "Test Run"]
   ocodex-ctl job-list
-  ocodex-ctl job-kill     --id <job_id>
-  ocodex-ctl swarm-add    --title "Run tests" --goal "run project tests" [--cmd "pytest -q"] [--alt "python -m pytest"] [--verify "test -f report.xml"] [--retries 5] [--wake-on-complete]
-  ocodex-ctl swarm-status [--summary]
-  ocodex-ctl swarm-search --query "gradle test" [--limit 6]
-  ocodex-ctl swarm-learn  --type do|dont|recipe|note --title "..." [--trigger "test,build"] [--cmd "..."] [--file "..."] [--old "..."] [--new "..."] [--verify "..."] [--why "..."] [--fixes-error "missing_dependency"] [--reason "..."]`)
+  ocodex-ctl job-kill       --id <job_id>
+  ocodex-ctl swarm-add      --title "Run tests" --goal "run project tests" [--cmd "pytest -q"] [--alt "python -m pytest"] [--verify "test -f report.xml"] [--retries 5] [--wake-on-complete]
+  ocodex-ctl swarm-status   [--summary]
+  ocodex-ctl swarm-search   --query "gradle test" [--limit 6]
+  ocodex-ctl swarm-learn    --type do|dont|recipe|note --title "..." [--trigger "test,build"] [--cmd "..."] [--file "..."] [--old "..."] [--new "..."] [--verify "..."] [--why "..."] [--fixes-error "missing_dependency"] [--reason "..."]
+  ocodex-ctl cloud-status
+  ocodex-ctl cloud-push     [--dir "."] [--msg "Build app"]
+  ocodex-ctl cloud-dispatch [--workflow build.yml] [--ref main]
+  ocodex-ctl cloud-runs     [--limit 8]
+  ocodex-ctl cloud-pull     [--run-id 0] [--dir ""] [--auto-clean]
+  ocodex-ctl cloud-clean    [--pull-first] [--dir ""]`)
 }
 
 func postCtlJSON(url, token string, body map[string]any) int {
@@ -354,6 +427,10 @@ func postCtlJSON(url, token string, body map[string]any) int {
 }
 
 func doCtlHTTP(method, url, token string, body map[string]any) (string, int) {
+	return doCtlHTTPTimeout(method, url, token, body, 10*time.Second)
+}
+
+func doCtlHTTPTimeout(method, url, token string, body map[string]any, timeout time.Duration) (string, int) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -372,7 +449,7 @@ func doCtlHTTP(method, url, token string, body map[string]any) (string, int) {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Sprintf(`{"error":%q}`, err.Error()), 1

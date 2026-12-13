@@ -1,5 +1,11 @@
 package dev.ocodex.opencode
 
+import dev.ocodex.engine.CloudCleanResult
+import dev.ocodex.engine.CloudPullResult
+import dev.ocodex.engine.CloudPushResult
+import dev.ocodex.engine.CloudWorkflowRun
+import dev.ocodex.engine.CloudWorkspaceParser
+import dev.ocodex.engine.CloudWorkspaceStatus
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
@@ -814,6 +820,171 @@ class BridgeWorkspaceClient(
             output = obj.optString("output").orEmpty(),
             error = obj.optString("error").orEmpty(),
         )
+      }
+
+  // ---- v5.1.0: OpencodeX Cloud Workspace ----
+
+  suspend fun getCloudStatus(): CloudWorkspaceStatus =
+      withContext(Dispatchers.IO) {
+        val body = request("GET", endpoint("/api/bridge/cloud/status"), readTimeoutMs = 15_000)
+        val obj = JSONObject(body)
+        CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
+      }
+
+  suspend fun connectCloudGitHub(
+      pat: String,
+      mainUrl: String,
+      visibility: String = "public",
+      autoClean: Boolean = true,
+  ): CloudWorkspaceStatus =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject()
+                .put("pat", pat.trim())
+                .put("mainUrl", mainUrl.trim())
+                .put("visibility", visibility.trim().lowercase())
+                .put("autoClean", autoClean)
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/cloud/connect"),
+                payload.toString(),
+                readTimeoutMs = 30_000,
+            )
+        val obj = JSONObject(body)
+        CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
+      }
+
+  suspend fun createCloudWorkspace(
+      visibility: String = "public",
+      autoClean: Boolean = true,
+  ): CloudWorkspaceStatus =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject()
+                .put("visibility", visibility.trim().lowercase())
+                .put("autoClean", autoClean)
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/cloud/create"),
+                payload.toString(),
+                readTimeoutMs = 45_000,
+            )
+        val obj = JSONObject(body)
+        CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
+      }
+
+  suspend fun pushCloudWorkspace(
+      dir: String = "",
+      message: String = "",
+  ): Pair<CloudPushResult, CloudWorkspaceStatus> =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject()
+                .put("dir", dir.trim())
+                .put("message", message.trim())
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/cloud/push"),
+                payload.toString(),
+                readTimeoutMs = 120_000,
+            )
+        val obj = JSONObject(body)
+        CloudWorkspaceParser.parsePushResult(obj.optJSONObject("result")) to
+            CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
+      }
+
+  suspend fun dispatchCloudWorkflow(
+      workflow: String = "",
+      ref: String = "main",
+  ): Pair<String, CloudWorkspaceStatus> =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject()
+                .put("workflow", workflow.trim())
+                .put("ref", ref.trim().ifBlank { "main" })
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/cloud/dispatch"),
+                payload.toString(),
+                readTimeoutMs = 30_000,
+            )
+        val obj = JSONObject(body)
+        obj.optString("message", "Workflow dispatched") to
+            CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
+      }
+
+  suspend fun listCloudRuns(limit: Int = 8): Pair<List<CloudWorkflowRun>, CloudWorkspaceStatus> =
+      withContext(Dispatchers.IO) {
+        val body =
+            request(
+                "GET",
+                endpoint("/api/bridge/cloud/runs?limit=${limit.coerceIn(1, 20)}"),
+                readTimeoutMs = 30_000,
+            )
+        val obj = JSONObject(body)
+        CloudWorkspaceParser.parseRuns(obj.optJSONArray("runs")) to
+            CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
+      }
+
+  suspend fun pullCloudWorkspace(
+      runId: Long = 0L,
+      sourceDir: String = "",
+      autoClean: Boolean = false,
+  ): Pair<CloudPullResult, CloudWorkspaceStatus> =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject()
+                .put("runId", runId)
+                .put("sourceDir", sourceDir.trim())
+                .put("autoClean", autoClean)
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/cloud/pull"),
+                payload.toString(),
+                readTimeoutMs = 180_000,
+            )
+        val obj = JSONObject(body)
+        CloudWorkspaceParser.parsePullResult(obj.optJSONObject("result")) to
+            CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
+      }
+
+  suspend fun cleanCloudWorkspace(
+      pullFirst: Boolean = false,
+      sourceDir: String = "",
+  ): Pair<CloudCleanResult, CloudWorkspaceStatus> =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject()
+                .put("pullFirst", pullFirst)
+                .put("sourceDir", sourceDir.trim())
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/cloud/clean"),
+                payload.toString(),
+                readTimeoutMs = 180_000,
+            )
+        val obj = JSONObject(body)
+        CloudWorkspaceParser.parseCleanResult(obj.optJSONObject("result")) to
+            CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
+      }
+
+  suspend fun disconnectCloudGitHub(): CloudWorkspaceStatus =
+      withContext(Dispatchers.IO) {
+        val body =
+            request(
+                "POST",
+                endpoint("/api/bridge/cloud/disconnect"),
+                "{}",
+                readTimeoutMs = 15_000,
+            )
+        val obj = JSONObject(body)
+        CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
       }
 
   private fun optStringList(obj: JSONObject, key: String): List<String> {

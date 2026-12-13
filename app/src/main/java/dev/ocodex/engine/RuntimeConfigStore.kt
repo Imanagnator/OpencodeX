@@ -42,6 +42,12 @@ class RuntimeConfigStore(context: Context) {
           agentClockSoundEnabled = prefs.getBoolean(KEY_AGENT_CLOCK_SOUND, false),
           ttsVoiceShortName = prefs.getString(KEY_TTS_VOICE, EdgeTtsEngine.DEFAULT_VOICE).orEmpty().ifBlank { EdgeTtsEngine.DEFAULT_VOICE },
           ttsRatePercent = prefs.getInt(KEY_TTS_RATE_PERCENT, 0).coerceIn(-40, 60),
+          githubPat = readSecret(KEY_GITHUB_PAT),
+          githubMainUrl = prefs.getString(KEY_GITHUB_MAIN_URL, "").orEmpty(),
+          githubLogin = prefs.getString(KEY_GITHUB_LOGIN, "").orEmpty(),
+          githubCloudVisibility = prefs.getString(KEY_GITHUB_VISIBILITY, "public").orEmpty().ifBlank { "public" },
+          githubCloudAutoClean = prefs.getBoolean(KEY_GITHUB_AUTO_CLEAN, true),
+          githubWorkspaceCreated = prefs.getBoolean(KEY_GITHUB_WORKSPACE_CREATED, false),
       )
 
   fun save(config: ProviderConfig) {
@@ -74,6 +80,12 @@ class RuntimeConfigStore(context: Context) {
         .putBoolean(KEY_AGENT_CLOCK_SOUND, config.agentClockSoundEnabled)
         .putString(KEY_TTS_VOICE, config.ttsVoiceShortName.trim().ifBlank { EdgeTtsEngine.DEFAULT_VOICE })
         .putInt(KEY_TTS_RATE_PERCENT, config.ttsRatePercent.coerceIn(-40, 60))
+        .putString(KEY_GITHUB_PAT, writeSecret(config.githubPat.trim()))
+        .putString(KEY_GITHUB_MAIN_URL, config.githubMainUrl.trim())
+        .putString(KEY_GITHUB_LOGIN, config.githubLogin.trim())
+        .putString(KEY_GITHUB_VISIBILITY, config.githubCloudVisibility.trim().lowercase().ifBlank { "public" })
+        .putBoolean(KEY_GITHUB_AUTO_CLEAN, config.githubCloudAutoClean)
+        .putBoolean(KEY_GITHUB_WORKSPACE_CREATED, config.githubWorkspaceCreated)
         .apply()
   }
 
@@ -143,6 +155,48 @@ class RuntimeConfigStore(context: Context) {
 
   fun setTtsRatePercent(ratePercent: Int) {
     prefs.edit().putInt(KEY_TTS_RATE_PERCENT, ratePercent.coerceIn(-40, 60)).apply()
+  }
+
+  // ── v5.1.0: OpencodeX Cloud Workspace (encrypted GitHub PAT via KeyVault) ──
+
+  fun saveGitHubCloudSession(
+      pat: String,
+      mainUrl: String,
+      login: String,
+      visibility: String,
+      autoClean: Boolean,
+  ) {
+    prefs
+        .edit()
+        .putString(KEY_GITHUB_PAT, writeSecret(pat.trim()))
+        .putString(KEY_GITHUB_MAIN_URL, mainUrl.trim())
+        .putString(KEY_GITHUB_LOGIN, login.trim())
+        .putString(KEY_GITHUB_VISIBILITY, visibility.trim().lowercase().ifBlank { "public" })
+        .putBoolean(KEY_GITHUB_AUTO_CLEAN, autoClean)
+        .apply()
+  }
+
+  fun setGitHubWorkspaceCreated(created: Boolean) {
+    prefs.edit().putBoolean(KEY_GITHUB_WORKSPACE_CREATED, created).apply()
+  }
+
+  fun setGitHubCloudVisibility(visibility: String) {
+    val norm = if (visibility.equals("private", ignoreCase = true)) "private" else "public"
+    prefs.edit().putString(KEY_GITHUB_VISIBILITY, norm).apply()
+  }
+
+  fun setGitHubCloudAutoClean(autoClean: Boolean) {
+    prefs.edit().putBoolean(KEY_GITHUB_AUTO_CLEAN, autoClean).apply()
+  }
+
+  fun clearGitHubCloudSession() {
+    prefs
+        .edit()
+        .remove(KEY_GITHUB_PAT)
+        .remove(KEY_GITHUB_MAIN_URL)
+        .remove(KEY_GITHUB_LOGIN)
+        .putBoolean(KEY_GITHUB_WORKSPACE_CREATED, false)
+        .apply()
   }
 
   // ── v4.4.0: BYOAK agent-harness profiles ──
@@ -276,5 +330,11 @@ class RuntimeConfigStore(context: Context) {
     private const val KEY_AGENT_CLOCK_SOUND = "agent_clock_sound_enabled"
     private const val KEY_TTS_VOICE = "tts_voice_short_name"
     private const val KEY_TTS_RATE_PERCENT = "tts_rate_percent"
+    private const val KEY_GITHUB_PAT = "github_cloud_pat_enc"
+    private const val KEY_GITHUB_MAIN_URL = "github_cloud_main_url"
+    private const val KEY_GITHUB_LOGIN = "github_cloud_login"
+    private const val KEY_GITHUB_VISIBILITY = "github_cloud_visibility"
+    private const val KEY_GITHUB_AUTO_CLEAN = "github_cloud_auto_clean"
+    private const val KEY_GITHUB_WORKSPACE_CREATED = "github_cloud_workspace_created"
   }
 }

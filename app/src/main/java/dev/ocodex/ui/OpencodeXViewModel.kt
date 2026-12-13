@@ -25,6 +25,8 @@ import dev.ocodex.engine.ByoakHarnessLogger
 import dev.ocodex.engine.ByoakHarnessProfile
 import dev.ocodex.engine.ChatExportEngine
 import dev.ocodex.engine.ChatExportFormat
+import dev.ocodex.engine.CloudWorkspaceParser
+import dev.ocodex.engine.CloudWorkspaceStatus
 import dev.ocodex.engine.EdgeTtsEngine
 import dev.ocodex.engine.EdgeVoiceInfo
 import dev.ocodex.engine.OfflineNeuralTtsManager
@@ -272,6 +274,10 @@ data class ChatUiState(
     // v5.0.0: Agent Swarm multi-bot engine, learned Playbook & Avoid rules.
     val swarm: SwarmSnapshot = SwarmSnapshot(),
     val swarmLoading: Boolean = false,
+    // v5.1.0: OpencodeX Cloud Workspace (encrypted GitHub PAT + local scoped proxy).
+    val cloudWorkspace: CloudWorkspaceStatus = CloudWorkspaceStatus(),
+    val cloudBusy: Boolean = false,
+    val cloudActionMessage: String = "",
 ) {
   val activeSession: OpenCodeSession?
     get() = sessions.firstOrNull { it.id == activeSessionId }
@@ -414,6 +420,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private var autoRetryJob: Job? = null
   private var lastConnectedEndpoint: String? = null
   private var lastAutoConnectKey: String? = null
+  private var cloudRehydratedForBridgeKey: String? = null
   private var lastAutoConnectAttemptMs: Long = 0L
   private var autoConnectFailStreak: Int = 0
   private var activeWakeChainDepth: Int = 0
@@ -480,6 +487,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         if (snap.state is EngineState.Running) {
           startControlEventStream()
           refreshSwarmState(silent = true)
+          val bridgeKey = "${snap.state.url}:${snap.state.startedAtMs}"
+          if (bridgeKey != cloudRehydratedForBridgeKey) {
+            cloudRehydratedForBridgeKey = bridgeKey
+            rehydrateCloudWorkspaceIfSaved()
+          }
           if (snap.bridgeOnly) {
             // v4.4.0: harness-only runtime — the bridge is live but no OpenCode
             // server sits behind it, so there is nothing to SSE-connect to and
@@ -499,6 +511,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           }
         } else if (!remoteConfigured) {
           lastAutoConnectKey = null
+          cloudRehydratedForBridgeKey = null
           disconnectSse()
           stopControlEventStream()
           _uiState.update { it.copy(isServerConnected = false, isSseLive = false) }
@@ -4573,6 +4586,356 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       }
     }
     return learnedAny
+  }
+
+  // ---- v5.1.0: OpencodeX Cloud Workspace ----
+
+  private suspend fun ensureBridgeReadyForCloud(): Boolean {
+    if (!_uiState.value.isUsingLocalBridge) {
+      showToast("Cloud Workspace requires the local on-device bridge", isError = true)
+      return false
+    }
+    if (OpenCodeEngineManager.isEngineAlive()) return true
+    val booted = withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
+    if (!booted) {
+      showToast("Could not start local bridge for Cloud Workspace", isError = true)
+    }
+    return booted
+  }
+
+  private fun rehydrateCloudWorkspaceIfSaved() {
+    val cfg = _uiState.value.providerConfig
+    if (cfg.githubPat.isBlank() || cfg.githubMainUrl.isBlank()) {
+      viewModelScope.launch {
+        runCatching { bridgeClient.getCloudStatus() }
+            .onSuccess { st -> _uiState.update { it.copy(cloudWorkspace = st) } }
+      }
+      return
+    }
+    viewModelScope.launch {
+      runCatching {
+        val connected =
+            bridgeClient.connectCloudGitHub(
+                pat = cfg.githubPat,
+                mainUrl = cfg.githubMainUrl,
+                visibility = cfg.githubCloudVisibility,
+                autoClean = cfg.githubCloudAutoClean,
+            )
+        _uiState.update { it.copy(cloudWorkspace = connected) }
+        if (cfg.githubWorkspaceCreated) {
+          val active =
+              bridgeClient.createCloudWorkspace(
+                  visibility = cfg.githubCloudVisibility,
+                  autoClean = cfg.githubCloudAutoClean,
+              )
+          _uiState.update { it.copy(cloudWorkspace = active) }
+        }
+      }.onFailure { err ->
+        _uiState.update {
+          it.copy(
+              cloudWorkspace =
+                  it.cloudWorkspace.copy(
+                      lastError = err.message ?: "Could not reconnect Cloud Workspace",
+                  )
+          )
+        }
+      }
+    }
+  }
+
+  fun connectGitHubCloud(pat: String, mainUrl: String) {
+    val cleanPat = pat.trim()
+    val norm = CloudWorkspaceParser.normalizeGitHubOwnerUrl(mainUrl)
+    if (cleanPat.isEmpty()) {
+      showToast("Paste your GitHub Personal Access Token (PAT) first", isError = true)
+      return
+    }
+    if (norm == null) {
+      showToast("Enter a valid GitHub link like https://github.com/username", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update { it.copy(cloudBusy = true, cloudActionMessage = "Verifying GitHub token & encrypting…") }
+      if (!ensureBridgeReadyForCloud()) {
+        _uiState.update { it.copy(cloudBusy = false, cloudActionMessage = "") }
+        return@launch
+      }
+      val cfg = _uiState.value.providerConfig
+      runCatching {
+        bridgeClient.connectCloudGitHub(
+            pat = cleanPat,
+            mainUrl = norm.accountUrl,
+            visibility = cfg.githubCloudVisibility,
+            autoClean = cfg.githubCloudAutoClean,
+        )
+      }
+          .onSuccess { st ->
+            configStore.saveGitHubCloudSession(
+                pat = cleanPat,
+                mainUrl = st.accountUrl.ifBlank { norm.accountUrl },
+                login = st.githubLogin.ifBlank { norm.owner },
+                visibility = cfg.githubCloudVisibility,
+                autoClean = cfg.githubCloudAutoClean,
+            )
+            val updatedCfg =
+                _uiState.value.providerConfig.copy(
+                    githubPat = cleanPat,
+                    githubMainUrl = st.accountUrl.ifBlank { norm.accountUrl },
+                    githubLogin = st.githubLogin.ifBlank { norm.owner },
+                )
+            _uiState.update {
+              it.copy(
+                  providerConfig = updatedCfg,
+                  cloudWorkspace = st,
+                  cloudBusy = false,
+                  cloudActionMessage = "Connected as @${st.githubLogin} (PAT encrypted in Keystore)",
+              )
+            }
+            showToast("GitHub connected as @${st.githubLogin}")
+          }
+          .onFailure { err ->
+            val msg = err.message ?: "GitHub login failed"
+            _uiState.update {
+              it.copy(
+                  cloudBusy = false,
+                  cloudActionMessage = "",
+                  cloudWorkspace = it.cloudWorkspace.copy(lastError = msg),
+              )
+            }
+            showToast(msg, isError = true)
+          }
+    }
+  }
+
+  fun createCloudWorkspace() {
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+            cloudBusy = true,
+            cloudActionMessage = "Checking existing Cloud Workspace or creating new one…",
+        )
+      }
+      if (!ensureBridgeReadyForCloud()) {
+        _uiState.update { it.copy(cloudBusy = false, cloudActionMessage = "") }
+        return@launch
+      }
+      val cfg = _uiState.value.providerConfig
+      runCatching {
+        // Ensure bridge has the decrypted PAT loaded if it restarted recently.
+        if (!_uiState.value.cloudWorkspace.connected && cfg.githubPat.isNotBlank() && cfg.githubMainUrl.isNotBlank()) {
+          bridgeClient.connectCloudGitHub(
+              pat = cfg.githubPat,
+              mainUrl = cfg.githubMainUrl,
+              visibility = cfg.githubCloudVisibility,
+              autoClean = cfg.githubCloudAutoClean,
+          )
+        }
+        bridgeClient.createCloudWorkspace(
+            visibility = cfg.githubCloudVisibility,
+            autoClean = cfg.githubCloudAutoClean,
+        )
+      }
+          .onSuccess { st ->
+            configStore.setGitHubWorkspaceCreated(true)
+            val updatedCfg = _uiState.value.providerConfig.copy(githubWorkspaceCreated = true)
+            _uiState.update {
+              it.copy(
+                  providerConfig = updatedCfg,
+                  cloudWorkspace = st,
+                  cloudBusy = false,
+                  cloudActionMessage = "Cloud Workspace active · Local proxy on 127.0.0.1:${st.proxyPort}",
+              )
+            }
+            showToast("Cloud Workspace created & connected")
+          }
+          .onFailure { err ->
+            val msg = err.message ?: "Failed to create Cloud Workspace"
+            _uiState.update {
+              it.copy(
+                  cloudBusy = false,
+                  cloudActionMessage = "",
+                  cloudWorkspace = it.cloudWorkspace.copy(lastError = msg),
+              )
+            }
+            showToast(msg, isError = true)
+          }
+    }
+  }
+
+  fun refreshCloudWorkspace(fetchRuns: Boolean = true) {
+    viewModelScope.launch {
+      if (!_uiState.value.isUsingLocalBridge || !OpenCodeEngineManager.isEngineAlive()) return@launch
+      _uiState.update { it.copy(cloudBusy = true, cloudActionMessage = "Refreshing Cloud Workspace…") }
+      runCatching {
+        if (fetchRuns && _uiState.value.cloudWorkspace.workspaceCreated) {
+          bridgeClient.listCloudRuns(limit = 8).second
+        } else {
+          bridgeClient.getCloudStatus()
+        }
+      }
+          .onSuccess { st ->
+            _uiState.update {
+              it.copy(cloudWorkspace = st, cloudBusy = false, cloudActionMessage = "")
+            }
+          }
+          .onFailure { err ->
+            _uiState.update {
+              it.copy(
+                  cloudBusy = false,
+                  cloudActionMessage = "",
+                  cloudWorkspace = it.cloudWorkspace.copy(lastError = err.message ?: "Refresh failed"),
+              )
+            }
+          }
+    }
+  }
+
+  fun pushToCloudWorkspace(commitMessage: String = "") {
+    viewModelScope.launch {
+      _uiState.update { it.copy(cloudBusy = true, cloudActionMessage = "Scanning secrets & pushing to Cloud Workspace…") }
+      if (!ensureBridgeReadyForCloud()) {
+        _uiState.update { it.copy(cloudBusy = false, cloudActionMessage = "") }
+        return@launch
+      }
+      val activeDir = _uiState.value.activeWorkspacePath
+      runCatching { bridgeClient.pushCloudWorkspace(dir = activeDir, message = commitMessage) }
+          .onSuccess { (res, st) ->
+            _uiState.update {
+              it.copy(cloudWorkspace = st, cloudBusy = false, cloudActionMessage = res.message)
+            }
+            showToast(res.message.ifBlank { "Pushed ${res.filesUploaded} files to Cloud Workspace" })
+          }
+          .onFailure { err ->
+            val msg = err.message ?: "Push failed"
+            _uiState.update {
+              it.copy(
+                  cloudBusy = false,
+                  cloudActionMessage = "",
+                  cloudWorkspace = it.cloudWorkspace.copy(lastError = msg),
+              )
+            }
+            showToast(msg, isError = true)
+          }
+    }
+  }
+
+  fun pullFromCloudWorkspace(autoClean: Boolean = _uiState.value.providerConfig.githubCloudAutoClean) {
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+            cloudBusy = true,
+            cloudActionMessage =
+                if (autoClean) "Downloading source + build artifacts & cleaning cloud repo…"
+                else "Downloading source + compiled build artifacts…",
+        )
+      }
+      if (!ensureBridgeReadyForCloud()) {
+        _uiState.update { it.copy(cloudBusy = false, cloudActionMessage = "") }
+        return@launch
+      }
+      runCatching { bridgeClient.pullCloudWorkspace(runId = 0L, autoClean = autoClean) }
+          .onSuccess { (res, st) ->
+            _uiState.update {
+              it.copy(cloudWorkspace = st, cloudBusy = false, cloudActionMessage = res.message)
+            }
+            showToast(res.message.ifBlank { "Downloaded source & artifacts to local workspace" })
+          }
+          .onFailure { err ->
+            val msg = err.message ?: "Pull failed"
+            _uiState.update {
+              it.copy(
+                  cloudBusy = false,
+                  cloudActionMessage = "",
+                  cloudWorkspace = it.cloudWorkspace.copy(lastError = msg),
+              )
+            }
+            showToast(msg, isError = true)
+          }
+    }
+  }
+
+  fun cleanCloudWorkspace(pullFirst: Boolean = false) {
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+            cloudBusy = true,
+            cloudActionMessage =
+                if (pullFirst) "Pulling locally then purging cloud repo contents…"
+                else "Purging cloud repo files, git history & workflow runs…",
+        )
+      }
+      if (!ensureBridgeReadyForCloud()) {
+        _uiState.update { it.copy(cloudBusy = false, cloudActionMessage = "") }
+        return@launch
+      }
+      runCatching { bridgeClient.cleanCloudWorkspace(pullFirst = pullFirst) }
+          .onSuccess { (res, st) ->
+            _uiState.update {
+              it.copy(cloudWorkspace = st, cloudBusy = false, cloudActionMessage = res.message)
+            }
+            showToast(res.message.ifBlank { "Cloud repo contents purged; workspace stays connected" })
+          }
+          .onFailure { err ->
+            val msg = err.message ?: "Clean failed"
+            _uiState.update {
+              it.copy(
+                  cloudBusy = false,
+                  cloudActionMessage = "",
+                  cloudWorkspace = it.cloudWorkspace.copy(lastError = msg),
+              )
+            }
+            showToast(msg, isError = true)
+          }
+    }
+  }
+
+  fun setCloudVisibility(visibility: String) {
+    val norm = if (visibility.equals("private", ignoreCase = true)) "private" else "public"
+    configStore.setGitHubCloudVisibility(norm)
+    _uiState.update {
+      it.copy(
+          providerConfig = it.providerConfig.copy(githubCloudVisibility = norm),
+          cloudWorkspace = it.cloudWorkspace.copy(visibility = norm),
+      )
+    }
+  }
+
+  fun setCloudAutoClean(enabled: Boolean) {
+    configStore.setGitHubCloudAutoClean(enabled)
+    _uiState.update {
+      it.copy(
+          providerConfig = it.providerConfig.copy(githubCloudAutoClean = enabled),
+          cloudWorkspace = it.cloudWorkspace.copy(autoClean = enabled),
+      )
+    }
+  }
+
+  fun logoutGitHubCloud() {
+    viewModelScope.launch {
+      _uiState.update { it.copy(cloudBusy = true, cloudActionMessage = "Logging out & stopping local proxy…") }
+      configStore.clearGitHubCloudSession()
+      val st =
+          if (_uiState.value.isUsingLocalBridge && OpenCodeEngineManager.isEngineAlive()) {
+            runCatching { bridgeClient.disconnectCloudGitHub() }.getOrDefault(CloudWorkspaceStatus())
+          } else {
+            CloudWorkspaceStatus()
+          }
+      _uiState.update {
+        it.copy(
+            providerConfig =
+                it.providerConfig.copy(
+                    githubPat = "",
+                    githubMainUrl = "",
+                    githubLogin = "",
+                    githubWorkspaceCreated = false,
+                ),
+            cloudWorkspace = st,
+            cloudBusy = false,
+            cloudActionMessage = "",
+        )
+      }
+      showToast("Logged out of GitHub Cloud (your remote repo was kept intact)")
+    }
   }
 
   override fun onCleared() {

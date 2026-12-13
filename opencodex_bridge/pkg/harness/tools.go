@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"opencodex-bridge/pkg/cloudws"
 	"opencodex-bridge/pkg/swarm"
 	"opencodex-bridge/pkg/workspace"
 )
@@ -272,6 +273,61 @@ func toolDefinitions() []toolSpec {
 				"required": []string{"query"},
 			},
 		},
+		{
+			Name:        "cloud_status",
+			Description: "Inspect the connected OpencodeX Cloud Workspace (local scoped proxy status, masked workspace ID, recent GitHub Actions build runs). Never exposes raw credentials or repo names.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"refresh_runs": map[string]any{"type": "boolean", "description": "If true, fetch the latest GitHub Actions build runs from the cloud workspace"},
+				},
+			},
+		},
+		{
+			Name:        "cloud_push",
+			Description: "Push local workspace source code (including .github/workflows/*.yml) to the connected Cloud Workspace via the local scoped proxy to compile heavy apps on GitHub Actions. Automatically blocks secret files (.env, keystores, PATs).",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"dir":     map[string]any{"type": "string", "description": "Optional workspace-relative subdirectory to push (defaults to workspace root)"},
+					"message": map[string]any{"type": "string", "description": "Commit message for this cloud build upload"},
+				},
+			},
+		},
+		{
+			Name:        "cloud_dispatch",
+			Description: "Trigger a GitHub Actions workflow inside the Cloud Workspace (for compiling APKs, heavy binaries, or test suites in the cloud).",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workflow": map[string]any{"type": "string", "description": "Workflow filename (e.g. build.yml). Leave empty to auto-pick the first workflow."},
+					"ref":      map[string]any{"type": "string", "description": "Branch ref (default main)"},
+				},
+			},
+		},
+		{
+			Name:        "cloud_pull",
+			Description: "Download source code and compiled GitHub Actions build artifacts (APKs/zips/binaries) from the Cloud Workspace into the phone's local workspace (cloud_source/ & cloud_builds/). Set auto_clean=true to purge cloud repo contents & history right after downloading while keeping the workspace connected.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"run_id":     map[string]any{"type": "integer", "description": "Optional workflow run ID (0 = latest completed run)"},
+					"source_dir": map[string]any{"type": "string", "description": "Optional local directory for pulled source (default workspace/cloud_source)"},
+					"auto_clean": map[string]any{"type": "boolean", "description": "If true, wipe cloud repo contents & workflow runs immediately after pulling locally"},
+				},
+			},
+		},
+		{
+			Name:        "cloud_clean",
+			Description: "Purge ALL files, git history (orphan root commit), and completed workflow runs inside the Cloud Workspace repo while keeping the Cloud Workspace connected for future builds. Pass pull_first=true to download source + artifacts locally before wiping.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"pull_first": map[string]any{"type": "boolean", "description": "Download source and latest build artifacts to local workspace before wiping the cloud repo"},
+					"source_dir": map[string]any{"type": "string", "description": "Optional local directory when pull_first=true"},
+				},
+			},
+		},
 	}
 }
 
@@ -353,6 +409,16 @@ func (s *Service) runToolWithControl(ctx context.Context, wsRoot string, name st
 		return s.toolSwarmLearn(input), nil
 	case "swarm_search":
 		return s.toolSwarmSearch(input), nil
+	case "cloud_status":
+		return s.toolCloudStatus(ctx, input), nil
+	case "cloud_push":
+		return s.toolCloudPush(ctx, wsRoot, input), nil
+	case "cloud_dispatch":
+		return s.toolCloudDispatch(ctx, input), nil
+	case "cloud_pull":
+		return s.toolCloudPull(ctx, wsRoot, input), nil
+	case "cloud_clean":
+		return s.toolCloudClean(ctx, wsRoot, input), nil
 	default:
 		return fmt.Sprintf("Error: unknown tool %q", name), nil
 	}
@@ -668,6 +734,123 @@ func (s *Service) toolSwarmSearch(in toolInput) string {
 		b.WriteString("(no matching Swarm memory entries)\n")
 	}
 	return b.String()
+}
+
+func (s *Service) toolCloudStatus(ctx context.Context, in toolInput) string {
+	if s.Cloud == nil {
+		return "Error: Cloud Workspace is unavailable in this bridge instance"
+	}
+	if in.boolVal("refresh_runs") {
+		_, _ = s.Cloud.ListRuns(ctx, 8)
+	}
+	st := s.Cloud.Status()
+	var b strings.Builder
+	fmt.Fprintf(&b, "Cloud Workspace: connected=%v created=%v id=%s visibility=%s autoClean=%v proxyRunning=%v",
+		st.Connected, st.WorkspaceCreated, st.WorkspaceID, st.Visibility, st.AutoClean, st.ProxyRunning)
+	if st.ProxyRunning && st.ProxyPort > 0 {
+		fmt.Fprintf(&b, " proxy=127.0.0.1:%d scopedKey=%s perms=%v", st.ProxyPort, st.ScopedKeyMasked, st.Permissions)
+	}
+	b.WriteString("\n")
+	if st.LastBuildStatus != "" {
+		fmt.Fprintf(&b, "Last build status: %s\n", st.LastBuildStatus)
+	}
+	if st.LastError != "" {
+		fmt.Fprintf(&b, "Last error: %s\n", st.LastError)
+	}
+	if len(st.RecentRuns) > 0 {
+		b.WriteString("Recent GitHub Actions runs:\n")
+		for _, r := range st.RecentRuns {
+			fmt.Fprintf(&b, "- run_id=%d name=%q status=%s conclusion=%s event=%s updated=%s\n",
+				r.ID, r.Name, r.Status, r.Conclusion, r.Event, r.UpdatedAt)
+		}
+	}
+	return b.String()
+}
+
+func (s *Service) toolCloudPush(ctx context.Context, wsRoot string, in toolInput) string {
+	if s.Cloud == nil {
+		return "Error: Cloud Workspace is unavailable"
+	}
+	dir := strings.TrimSpace(in.str("dir"))
+	if dir == "" {
+		dir = wsRoot
+	} else if !filepath.IsAbs(dir) {
+		dir = filepath.Join(wsRoot, dir)
+	}
+	res, err := s.Cloud.PushWorkspace(ctx, cloudws.PushRequest{
+		Dir:     dir,
+		Message: strings.TrimSpace(in.str("message")),
+	})
+	if err != nil {
+		return "Error: " + err.Error()
+	}
+	out := res.Message
+	if len(res.SecretsBlocked) > 0 {
+		out += "\nSecrets blocked by Secret Guard: " + strings.Join(res.SecretsBlocked, ", ")
+	}
+	return out
+}
+
+func (s *Service) toolCloudDispatch(ctx context.Context, in toolInput) string {
+	if s.Cloud == nil {
+		return "Error: Cloud Workspace is unavailable"
+	}
+	msg, err := s.Cloud.DispatchWorkflow(ctx, cloudws.DispatchRequest{
+		Workflow: strings.TrimSpace(in.str("workflow")),
+		Ref:      strings.TrimSpace(in.str("ref")),
+	})
+	if err != nil {
+		return "Error: " + err.Error()
+	}
+	return msg
+}
+
+func (s *Service) toolCloudPull(ctx context.Context, wsRoot string, in toolInput) string {
+	if s.Cloud == nil {
+		return "Error: Cloud Workspace is unavailable"
+	}
+	srcDir := strings.TrimSpace(in.str("source_dir"))
+	if srcDir != "" && !filepath.IsAbs(srcDir) {
+		srcDir = filepath.Join(wsRoot, srcDir)
+	}
+	res, err := s.Cloud.PullAndDownloadBuild(ctx, cloudws.PullRequest{
+		RunID:     int64(in.intVal("run_id")),
+		SourceDir: srcDir,
+		AutoClean: in.boolVal("auto_clean"),
+	})
+	if err != nil {
+		return "Error: " + err.Error()
+	}
+	var b strings.Builder
+	b.WriteString(res.Message)
+	if res.SourceDir != "" {
+		fmt.Fprintf(&b, "\nSource dir: %s (%d files)", res.SourceDir, res.SourceFilesPulled)
+	}
+	if res.BuildDir != "" {
+		fmt.Fprintf(&b, "\nBuild dir: %s", res.BuildDir)
+	}
+	if len(res.ArtifactFiles) > 0 {
+		fmt.Fprintf(&b, "\nArtifacts (%d):\n- %s", len(res.ArtifactFiles), strings.Join(res.ArtifactFiles, "\n- "))
+	}
+	return b.String()
+}
+
+func (s *Service) toolCloudClean(ctx context.Context, wsRoot string, in toolInput) string {
+	if s.Cloud == nil {
+		return "Error: Cloud Workspace is unavailable"
+	}
+	srcDir := strings.TrimSpace(in.str("source_dir"))
+	if srcDir != "" && !filepath.IsAbs(srcDir) {
+		srcDir = filepath.Join(wsRoot, srcDir)
+	}
+	res, err := s.Cloud.CleanWorkspaceRepo(ctx, cloudws.CleanRequest{
+		PullFirst: in.boolVal("pull_first"),
+		SourceDir: srcDir,
+	})
+	if err != nil {
+		return "Error: " + err.Error()
+	}
+	return res.Message
 }
 
 // jsonish is the model-supplied tool input before normalization.

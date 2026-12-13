@@ -616,13 +616,13 @@ object RuntimeEnvironment {
     val shouldWriteAgents =
         !agentsMd.isFile ||
             existingAgents.length <= 2 ||
-            (existingAgents.startsWith("# OpencodeX Android Environment") && !existingAgents.contains("swarm-search"))
+            (existingAgents.startsWith("# OpencodeX Android Environment") && !existingAgents.contains("cloud-status"))
     if (shouldWriteAgents) {
       agentsMd.writeText(
           """
           # OpencodeX Android Environment
 
-          You are running inside **OpencodeX** on Android. You have a built-in CLI tool `ocodex-ctl` on `PATH` for controlling app lifecycle, Agent Clock Bot alarms, detached background jobs, and the **Agent Swarm Engine** (local multi-bot workers that execute & auto-retry tasks at $0 AI cost):
+          You are running inside **OpencodeX** on Android. You have a built-in CLI tool `ocodex-ctl` on `PATH` for controlling app lifecycle, Agent Clock Bot alarms, detached background jobs, the **Agent Swarm Engine** (local multi-bot workers at $0 AI cost), and **OpencodeX Cloud Workspace** (offload heavy builds to GitHub Actions via a local scoped proxy):
 
           - **Close or minimize app** (gated by user setting with a 5s cancel countdown):
             `ocodex-ctl close --reason "Task complete" --mode full` (or `--mode minimize`)
@@ -646,6 +646,12 @@ object RuntimeEnvironment {
               `ocodex-ctl swarm-learn --type do --title "Run Android tests" --trigger "test,gradle,unit" --cmd "./gradlew :app:testDebugUnitTest --no-daemon"`
               `ocodex-ctl swarm-learn --type dont --cmd "gradle clean" --reason "Slows builds unnecessarily"`
               `ocodex-ctl swarm-learn --type recipe --recipe-kind shell_recipe --title "Build release" --cmd "./gradlew assembleRelease" --verify "ls app/build/outputs/apk/release" --why "Verifies signed APK artifact exists"`
+          - **OpencodeX Cloud Workspace** (compile heavy apps on GitHub Actions using the local scoped proxy — real PAT and repo name stay hidden; Secret Guard blocks `.env`/keystores automatically):
+            - Check connection & local proxy status: `ocodex-ctl cloud-status`
+            - Upload local project + `.github/workflows/*.yml` to the Cloud Workspace: `ocodex-ctl cloud-push --msg "Build app"`
+            - Trigger a cloud build workflow & check status: `ocodex-ctl cloud-dispatch --workflow build.yml` and `ocodex-ctl cloud-runs`
+            - Download BOTH source code (`workspace/cloud_source/`) and compiled build artifacts (`workspace/cloud_builds/run_<id>/`) to the phone, then purge the cloud repo contents & history while keeping the workspace connected:
+              `ocodex-ctl cloud-pull --auto-clean` (or clean manually via `ocodex-ctl cloud-clean --pull-first`)
           """
               .trimIndent() + "\n",
           StandardCharsets.UTF_8,

@@ -20,6 +20,7 @@ import (
 
         _ "opencodex-bridge/pkg/androidcerts"
         _ "opencodex-bridge/pkg/androiddns"
+        "opencodex-bridge/pkg/cloudws"
         "opencodex-bridge/pkg/harness"
         "opencodex-bridge/pkg/opencode"
         "opencodex-bridge/pkg/relocate"
@@ -32,7 +33,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "5.0.3"
+var bridgeVersion = "5.1.0"
 
 func main() {
         if len(os.Args) > 1 {
@@ -89,7 +90,8 @@ func runServer(args []string) int {
         swarmEng := swarm.NewEngine(wsSvc, controlHub)
         controlHub.OnJobFinished = swarmEng.OnBackgroundJobFinished
         swarmEng.Start()
-        harnessSvc := &harness.Service{Workspace: wsSvc, Control: controlHub, Swarm: swarmEng}
+        cloudMgr := cloudws.NewManager(wsSvc)
+        harnessSvc := &harness.Service{Workspace: wsSvc, Control: controlHub, Swarm: swarmEng, Cloud: cloudMgr}
 
         // Scoped control token passed to child tools (`ocodex-ctl`) so OpenCode
         // can request app-close, Agent Clock, and background jobs WITHOUT ever
@@ -253,6 +255,18 @@ func runServer(args []string) int {
         mux.HandleFunc("/api/bridge/swarm/notes/clear", requireAuth(swarmEng.HandleClearNotes))
         mux.HandleFunc("/api/bridge/swarm/config", requireAuth(swarmEng.HandleConfig))
 
+        // v5.1.0: OpencodeX Cloud Workspace (encrypted GitHub login, hidden random workspace repo,
+        // local loopback scoped proxy with hardcoded contents + actions permissions, auto pull & clean)
+        mux.HandleFunc("/api/bridge/cloud/status", requireAuthOrControl(cloudMgr.HandleStatus))
+        mux.HandleFunc("/api/bridge/cloud/connect", requireAuth(cloudMgr.HandleConnect))
+        mux.HandleFunc("/api/bridge/cloud/create", requireAuth(cloudMgr.HandleCreate))
+        mux.HandleFunc("/api/bridge/cloud/push", requireAuthOrControl(cloudMgr.HandlePush))
+        mux.HandleFunc("/api/bridge/cloud/dispatch", requireAuthOrControl(cloudMgr.HandleDispatch))
+        mux.HandleFunc("/api/bridge/cloud/runs", requireAuthOrControl(cloudMgr.HandleRuns))
+        mux.HandleFunc("/api/bridge/cloud/pull", requireAuthOrControl(cloudMgr.HandlePull))
+        mux.HandleFunc("/api/bridge/cloud/clean", requireAuthOrControl(cloudMgr.HandleClean))
+        mux.HandleFunc("/api/bridge/cloud/disconnect", requireAuth(cloudMgr.HandleDisconnect))
+
         // Git tool endpoints
         mux.HandleFunc("/api/bridge/git/status", requireAuth(wsSvc.HandleGitStatus))
         mux.HandleFunc("/api/bridge/git/clone", requireAuth(wsSvc.HandleGitClone))
@@ -322,6 +336,7 @@ func runServer(args []string) int {
         go func() {
                 <-sigCh
                 fmt.Println("opencodex-bridge: shutting down")
+                cloudMgr.Stop()
                 swarmEng.Stop()
                 controlHub.StopAll()
                 mgr.Stop()

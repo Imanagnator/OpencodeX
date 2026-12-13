@@ -29,6 +29,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Gavel
@@ -87,6 +89,7 @@ import dev.ocodex.ui.theme.LightAccent
 import dev.ocodex.ui.theme.LightBg
 import dev.ocodex.ui.theme.LocalOpencodePalette
 import dev.ocodex.ui.theme.MonoPillStyle
+import dev.ocodex.ui.theme.PlusJakartaFamily
 import dev.ocodex.ui.theme.StudioAccent
 import dev.ocodex.ui.theme.StudioBg
 
@@ -224,6 +227,69 @@ fun AppSettingsPane(
       onClick = { onSetAgentMode(AgentMode.BYOAK_HARNESS) },
       onConfigure = { onOpenCategory(SettingsCategory.BYOAK_HARNESS) },
   )
+  Spacer(Modifier.height(7.dp))
+  val cloudActive = state.cloudWorkspace.workspaceCreated
+  val cloudLoggedIn = state.cloudWorkspace.connected || cfg.githubLogin.isNotBlank()
+  Row(
+      modifier =
+          Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(13.dp))
+              .background(palette.surface)
+              .border(
+                  width = 1.dp,
+                  color = if (cloudActive) palette.green.copy(alpha = 0.55f) else palette.border,
+                  shape = RoundedCornerShape(13.dp),
+              )
+              .clickable { onOpenCategory(SettingsCategory.GITHUB) }
+              .padding(horizontal = 12.dp, vertical = 10.dp)
+              .testTag("app_settings_github_cloud_card"),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    Box(
+        modifier =
+            Modifier.size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (cloudActive) palette.green.copy(alpha = 0.16f) else palette.surface2),
+        contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+          imageVector = if (cloudActive) Icons.Outlined.CloudDone else Icons.Outlined.CloudQueue,
+          contentDescription = null,
+          tint = if (cloudActive) palette.green else palette.accent,
+          modifier = Modifier.size(18.dp),
+      )
+    }
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+          text = "GitHub Cloud Workspace",
+          style =
+              TextStyle(
+                  fontFamily = PlusJakartaFamily,
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 13.5.sp,
+              ),
+          color = palette.text,
+      )
+      Text(
+          text =
+              when {
+                cloudActive -> "Active (${state.cloudWorkspace.workspaceId}) · Local proxy 127.0.0.1:${state.cloudWorkspace.proxyPort}"
+                cloudLoggedIn -> "Connected as @${state.cloudWorkspace.githubLogin.ifBlank { cfg.githubLogin }} · Tap to create workspace"
+                else -> "Encrypted PAT · Hidden build repo · Local scoped proxy"
+              },
+          style = MonoPillStyle,
+          color = if (cloudActive) palette.green else palette.muted,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+      )
+    }
+    Text(
+        text = "Open",
+        style = MonoPillStyle,
+        color = palette.accent,
+    )
+  }
 
   // ── AI Autonomy & Agent Clock ──
   SettingsSection("AI autonomy & Agent Clock")

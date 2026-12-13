@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [5.1.0] - 2026-12-13
+
+OpencodeX Cloud Workspace: Encrypted GitHub Login, Local Scoped Loopback Proxy, Hidden Random Build Repository, Remote Compilation, Source + Artifact Download & Auto-Clean Repo Purge.
+
+### Added
+- **GitHub Cloud Settings Tab (Right Below BYOAK Harness):**
+  - Added a dedicated `GitHub Cloud` tab directly below `BYOAK Harness` in Settings (and a quick-access card right below BYOAK Harness in App Settings).
+  - Supports pasting a GitHub Personal Access Token (PAT) and any GitHub main link (`https://github.com/xxxxx`, `github.com/xxxxx`, or `https://github.com/xxxxx/abcd` — repo subpath is stripped automatically to detect the main account).
+  - Encrypts the GitHub PAT at rest using Android Keystore **AES-256-GCM** (`KeyVault`) and automatically rehydrates the local scoped proxy when the bridge boots.
+- **Local Scoped Loopback Proxy & Hidden Random Workspace Repo (`pkg/cloudws`):**
+  - Tapping **Create Cloud Workspace** first searches the user's GitHub account for an existing OpencodeX Cloud Workspace repo (reconnecting automatically after logout & re-login), or creates a new randomly named repository (`ocx-cw-<12-hex>`, Public default for unlimited free CI with Private option) if none exists or the user deleted it.
+  - Raw repository name stays hidden in the UI and AI status responses (displaying `"Cloud Workspace Created"` + a masked 7-digit Workspace ID `CW-xxxxxxx`).
+  - Launches a dedicated device-only loopback proxy on `127.0.0.1:<random high port>` converting the real PAT into a custom local API key (`ocx_cw_...`) with **hardcoded `contents` + `actions/workflows` permissions locked strictly to that single workspace repo**; real PATs are never passed into workspace files, AI prompts, or logs and are actively scrubbed from responses.
+- **Secret Guard, Build Download & Clean-While-Connected Workflow:**
+  - **Push Local → Cloud** scans files before upload and blocks sensitive paths (`.env`, `.jks`/`.keystore`, `.pem`/`.key`, `google-services.json`, `secrets.properties`, `id_rsa`) as well as raw GitHub PATs or private key headers.
+  - **Pull Source & Build** safely downloads and extracts both repository source (`workspace/cloud_source/`) and compiled GitHub Actions artifacts (`workspace/cloud_builds/run_<id>/`) with zip-slip path-traversal protection and cross-host `Authorization` header stripping.
+  - **Clean Cloud Repo Contents** purges all files, Git history (via an orphan root commit), and completed workflow runs inside the remote repo while keeping the Cloud Workspace connected for future builds.
+  - Exposed full Cloud Workspace tools to both OpenCode (`ocodex-ctl cloud-status|cloud-push|cloud-dispatch|cloud-runs|cloud-pull|cloud-clean` + updated `AGENTS.md`) and BYOAK Harness (`cloud_status`, `cloud_push`, `cloud_dispatch`, `cloud_pull`, `cloud_clean`).
+
 ## [5.0.3] - 2026-12-13
 
 Agent Swarm Recipe `--verify` Enforcement, Explicit Recipe Triggers & Trigger-Pollution Guard + Instant Microsoft Edge Neural TTS Streaming Fix + Native Downloadable Offline Natural Neural Voices (Sherpa-ONNX + Piper VITS).
