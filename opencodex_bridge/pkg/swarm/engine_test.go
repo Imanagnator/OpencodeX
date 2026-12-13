@@ -436,3 +436,213 @@ func TestSwarmSearchMemoryAndWhyNote(t *testing.T) {
 	}
 }
 
+func TestSwarmRecipeVerifyEnforcedFailAndPass(t *testing.T) {
+	eng, _, wsDir := newTestSwarm(t)
+
+	// 1. Recipe whose command exits 0, but --verify checks an absent file -> MUST dead_end!
+	if err := eng.Learn(LearnRequest{
+		Kind:          "recipe",
+		RecipeKind:    "shell_recipe",
+		Title:         "Zebra verify failure recipe",
+		Triggers:      []string{"zebracheckfail"},
+		Command:       "echo RAN-CMD",
+		VerifyCommand: "test -f /definitely/absent/zebra_v503",
+		Source:        "manual",
+	}); err != nil {
+		t.Fatalf("Learn recipe failed: %v", err)
+	}
+
+	failTask, err := eng.DispatchTask(DispatchTaskRequest{
+		Title:      "Verify must fail",
+		Goal:       "zebracheckfail",
+		Dir:        wsDir,
+		MaxRetries: 2,
+	})
+	if err != nil {
+		t.Fatalf("DispatchTask failed: %v", err)
+	}
+	dead := waitForTaskStatus(t, eng, failTask.ID, "dead_end", 5*time.Second)
+	sawVerifyFail := false
+	for _, a := range dead.Attempts {
+		if a.Strategy == "verify" && a.ExitCode != 0 {
+			sawVerifyFail = true
+		}
+	}
+	if !sawVerifyFail {
+		t.Fatalf("expected failed verify attempt to be recorded before dead_end, got %+v", dead.Attempts)
+	}
+
+	// 2. Recipe whose command creates the expected artifact -> verify passes -> completed!
+	if err := eng.Learn(LearnRequest{
+		Kind:          "recipe",
+		RecipeKind:    "shell_recipe",
+		Title:         "Artifact create and verify",
+		Triggers:      []string{"zebracheckpass"},
+		Command:       "touch verified_ok.flag",
+		VerifyCommand: "test -f verified_ok.flag",
+		Source:        "manual",
+	}); err != nil {
+		t.Fatalf("Learn passing recipe failed: %v", err)
+	}
+
+	passTask, err := eng.DispatchTask(DispatchTaskRequest{
+		Title:      "Verify must pass",
+		Goal:       "zebracheckpass",
+		Dir:        wsDir,
+		MaxRetries: 2,
+	})
+	if err != nil {
+		t.Fatalf("DispatchTask pass failed: %v", err)
+	}
+	done := waitForTaskStatus(t, eng, passTask.ID, "completed", 5*time.Second)
+	sawVerifyPass := false
+	for _, a := range done.Attempts {
+		if a.Strategy == "verify" && a.ExitCode == 0 {
+			sawVerifyPass = true
+		}
+	}
+	if !sawVerifyPass {
+		t.Fatalf("expected passing verify attempt to be recorded on completed task, got %+v", done.Attempts)
+	}
+}
+
+func TestSwarmRecipeExplicitTriggerPreservedAndMatches(t *testing.T) {
+	eng, _, wsDir := newTestSwarm(t)
+
+	if err := eng.Learn(LearnRequest{
+		Kind:          "recipe",
+		RecipeKind:    "shell_recipe",
+		Title:         "Custom Build Step",
+		Triggers:      []string{"zzzuniquetrigger"},
+		Command:       "touch unique_trigger_ran.txt",
+		VerifyCommand: "test -f unique_trigger_ran.txt",
+		Source:        "manual",
+	}); err != nil {
+		t.Fatalf("Learn recipe failed: %v", err)
+	}
+
+	snap := eng.Snapshot()
+	if len(snap.Recipes) == 0 {
+		t.Fatalf("expected recipe to be saved")
+	}
+	foundTrigger := false
+	for _, trig := range snap.Recipes[0].Triggers {
+		if trig == "zzzuniquetrigger" {
+			foundTrigger = true
+		}
+	}
+	if !foundTrigger {
+		t.Fatalf("expected explicit trigger zzzuniquetrigger to be preserved, got %+v", snap.Recipes[0].Triggers)
+	}
+
+	task, err := eng.DispatchTask(DispatchTaskRequest{
+		Title:      "Trigger match test",
+		Goal:       "zzzuniquetrigger",
+		Dir:        wsDir,
+		MaxRetries: 2,
+	})
+	if err != nil {
+		t.Fatalf("DispatchTask failed: %v", err)
+	}
+	done := waitForTaskStatus(t, eng, task.ID, "completed", 5*time.Second)
+	if done.WinningCommand != "touch unique_trigger_ran.txt" {
+		t.Fatalf("expected recipe command to run via explicit trigger, got %q", done.WinningCommand)
+	}
+}
+
+func TestSwarmNoTriggerPollutionAndLegacyCleanup(t *testing.T) {
+	eng, _, wsDir := newTestSwarm(t)
+
+	// 1. Teach a specific Playbook pattern and confirm unrelated "neg verify fail" does NOT match it.
+	if err := eng.Learn(LearnRequest{
+		Kind:     "do",
+		Title:    "Go unit tests",
+		Triggers: []string{"golang", "tests"},
+		Command:  "touch ran_go_tests.flag",
+		Source:   "manual",
+	}); err != nil {
+		t.Fatalf("Learn do failed: %v", err)
+	}
+
+	noMatch := MatchPlaybook("neg verify fail", eng.Snapshot().Playbook, nil, 4)
+	if len(noMatch) != 0 {
+		t.Fatalf("expected unrelated 'neg verify fail' not to match Go tests Playbook, got %+v", noMatch)
+	}
+
+	// 2. Running the same command with an unrelated task title must NOT pollute its triggers.
+	task, err := eng.DispatchTask(DispatchTaskRequest{
+		Title:    "Completely Unrelated Banner",
+		Goal:     "banana umbrella volcano",
+		Dir:      wsDir,
+		Commands: []string{"touch ran_go_tests.flag"},
+	})
+	if err != nil {
+		t.Fatalf("DispatchTask failed: %v", err)
+	}
+	_ = waitForTaskStatus(t, eng, task.ID, "completed", 5*time.Second)
+
+	for _, p := range eng.Snapshot().Playbook {
+		for _, trig := range p.Triggers {
+			if trig == "banana" || trig == "volcano" {
+				t.Fatalf("passive reuse polluted Playbook triggers with %q: %+v", trig, p.Triggers)
+			}
+		}
+	}
+
+	// 3. Trivial echo command must NEVER be auto-learned into Playbook.
+	echoTask, err := eng.DispatchTask(DispatchTaskRequest{
+		Title:    "Echo noise",
+		Goal:     "print hello banner",
+		Dir:      wsDir,
+		Commands: []string{"echo SWARM-FIX-OK"},
+	})
+	if err != nil {
+		t.Fatalf("DispatchTask echo failed: %v", err)
+	}
+	_ = waitForTaskStatus(t, eng, echoTask.ID, "completed", 5*time.Second)
+	for _, p := range eng.Snapshot().Playbook {
+		if strings.Contains(strings.Join(p.Commands, " "), "SWARM-FIX-OK") {
+			t.Fatalf("trivial echo command should not be auto-learned into Playbook: %+v", p)
+		}
+	}
+
+	// 4. Legacy pre-v5.0.2 state with generic exit_7 fix & non-manual echo must be sanitized on load.
+	eng.mu.Lock()
+	eng.playbook = append(eng.playbook,
+		PlaybookPattern{
+			ID:                  "legacy_echo",
+			Title:               "Legacy echo",
+			Commands:            []string{"echo LEGACY-FIX"},
+			FixesErrorSignature: "exit_7",
+			Source:              "swarm_learned",
+			SuccessCount:        3,
+		},
+		PlaybookPattern{
+			ID:                  "legacy_manual_generic",
+			Title:               "Legacy manual generic",
+			Commands:            []string{"./gradlew test"},
+			FixesErrorSignature: "exit_1",
+			Source:              "manual",
+			SuccessCount:        2,
+		},
+	)
+	eng.saveStateLocked()
+	eng.mu.Unlock()
+
+	eng.mu.Lock()
+	dirty := eng.sanitizeLegacyStateLocked()
+	eng.mu.Unlock()
+	if !dirty {
+		t.Fatalf("expected sanitizeLegacyStateLocked to clean legacy entries")
+	}
+	for _, p := range eng.Snapshot().Playbook {
+		if p.ID == "legacy_echo" {
+			t.Fatalf("expected non-manual legacy echo pattern to be pruned")
+		}
+		if p.ID == "legacy_manual_generic" && p.FixesErrorSignature != "" {
+			t.Fatalf("expected generic exit_1 FixesErrorSignature to be stripped, got %q", p.FixesErrorSignature)
+		}
+	}
+}
+
+

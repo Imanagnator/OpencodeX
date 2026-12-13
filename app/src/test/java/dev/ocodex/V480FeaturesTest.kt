@@ -270,4 +270,28 @@ class V480FeaturesTest {
     val reply = restored["prof_1"]!![1] as OpenCodeMessage.AssistantMessage
     assertEquals("Scheduled Deep Sleep alarm.", (reply.parts.first() as OpenCodeAssistantPart.TextPart).text)
   }
+
+  @Test
+  fun offlineNeuralTtsCatalogAndSpeedScaleAreValid() {
+    val catalog = dev.ocodex.engine.OfflineNeuralTtsManager.CATALOG
+    assertTrue("Expected at least 10 curated offline voices", catalog.size >= 10)
+    val uniqueIds = catalog.map { it.id }.toSet()
+    assertEquals(catalog.size, uniqueIds.size)
+    catalog.forEach { v ->
+      assertTrue(v.voiceKey.startsWith("offline:"))
+      assertTrue(dev.ocodex.engine.OfflineNeuralTtsManager.isOfflineVoiceKey(v.voiceKey))
+      assertEquals(v.id, dev.ocodex.engine.OfflineNeuralTtsManager.stripPrefix(v.voiceKey))
+      assertTrue(v.downloadUrl.startsWith("https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"))
+      assertTrue(v.archiveName.endsWith(".tar.bz2"))
+      assertTrue(v.onnxFileName.endsWith(".onnx"))
+    }
+    assertTrue(dev.ocodex.engine.OfflineNeuralTtsManager.ENGINE_RELEASE_URL.endsWith("android-aarch64-termux-shared.tar.bz2"))
+    // Faster speech (+40%) must produce a smaller length_scale (< 1.0); slower (-20%) must produce > 1.0
+    val normal = dev.ocodex.engine.OfflineNeuralTtsManager.computeLengthScale(0)
+    val faster = dev.ocodex.engine.OfflineNeuralTtsManager.computeLengthScale(40)
+    val slower = dev.ocodex.engine.OfflineNeuralTtsManager.computeLengthScale(-20)
+    assertEquals(1.0f, normal, 0.01f)
+    assertTrue(faster < normal)
+    assertTrue(slower > normal)
+  }
 }

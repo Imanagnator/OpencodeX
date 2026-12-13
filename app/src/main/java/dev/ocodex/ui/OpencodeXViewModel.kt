@@ -27,6 +27,9 @@ import dev.ocodex.engine.ChatExportEngine
 import dev.ocodex.engine.ChatExportFormat
 import dev.ocodex.engine.EdgeTtsEngine
 import dev.ocodex.engine.EdgeVoiceInfo
+import dev.ocodex.engine.OfflineNeuralTtsManager
+import dev.ocodex.engine.OfflineNeuralVoice
+import dev.ocodex.engine.OfflineTtsCatalogState
 import dev.ocodex.engine.PreparedExportFile
 import dev.ocodex.engine.EngineLogEntry
 import dev.ocodex.engine.EngineSnapshot
@@ -257,7 +260,7 @@ data class ChatUiState(
     val backgroundJobs: List<BackgroundJobInfo> = emptyList(),
     val clockPermissions: AgentClockPermissions = AgentClockPermissions(),
     val pendingAppClose: PendingAppCloseState? = null,
-    // v4.8.0: Microsoft Edge Neural TTS playback & 300+ voices catalog.
+    // v4.8.0+: Microsoft Edge Online Neural TTS + v5.0.3 Native Downloadable Offline Neural TTS.
     val ttsSpeakingMessageId: String? = null,
     val ttsLoadingMessageId: String? = null,
     val ttsUsingOfflineFallback: Boolean = false,
@@ -265,6 +268,7 @@ data class ChatUiState(
     val ttsLastError: String? = null,
     val ttsVoices: List<EdgeVoiceInfo> = EdgeTtsEngine.CURATED_FALLBACK_VOICES,
     val ttsVoicesLoading: Boolean = false,
+    val offlineTts: OfflineTtsCatalogState = OfflineTtsCatalogState(),
     // v5.0.0: Agent Swarm multi-bot engine, learned Playbook & Avoid rules.
     val swarm: SwarmSnapshot = SwarmSnapshot(),
     val swarmLoading: Boolean = false,
@@ -550,6 +554,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch {
       edgeTtsEngine.voicesLoading.collectLatest { loading ->
         _uiState.update { it.copy(ttsVoicesLoading = loading) }
+      }
+    }
+    viewModelScope.launch {
+      edgeTtsEngine.offlineManager.state.collectLatest { offline ->
+        _uiState.update { it.copy(offlineTts = offline) }
       }
     }
 
@@ -3588,7 +3597,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     edgeTtsEngine.stop()
     configStore.setTtsVoiceShortName(clean)
     _uiState.update { it.copy(providerConfig = it.providerConfig.copy(ttsVoiceShortName = clean)) }
-    val label = _uiState.value.ttsVoices.firstOrNull { it.shortName == clean }?.displayName ?: clean
+    val label =
+        if (OfflineNeuralTtsManager.isOfflineVoiceKey(clean)) {
+          edgeTtsEngine.offlineManager.findVoice(clean)?.displayName ?: clean
+        } else {
+          _uiState.value.ttsVoices.firstOrNull { it.shortName == clean }?.displayName ?: clean
+        }
     showToast("Voice set to $label")
   }
 
@@ -3606,6 +3620,51 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         voiceShortName = voice.shortName,
         ratePercent = rate,
     )
+  }
+
+  fun previewOfflineTtsVoice(voice: OfflineNeuralVoice) {
+    val rate = _uiState.value.providerConfig.ttsRatePercent
+    edgeTtsEngine.speak(
+        messageId = "preview_${voice.voiceKey}",
+        rawText = "Hello! I am ${voice.displayName.substringBefore(' ')}, running natively offline on your phone.",
+        voiceShortName = voice.voiceKey,
+        ratePercent = rate,
+    )
+  }
+
+  fun downloadOfflineTtsVoice(voiceId: String) {
+    viewModelScope.launch {
+      val result = edgeTtsEngine.offlineManager.downloadAndInstallVoice(voiceId)
+      result
+          .onSuccess { voice ->
+            configStore.setTtsVoiceShortName(voice.voiceKey)
+            _uiState.update {
+              it.copy(providerConfig = it.providerConfig.copy(ttsVoiceShortName = voice.voiceKey))
+            }
+            showToast("Offline voice ${voice.displayName} installed & selected")
+          }
+          .onFailure { err ->
+            showToast("Voice download failed: ${err.message?.take(100) ?: "unknown error"}", isError = true)
+          }
+    }
+  }
+
+  fun deleteOfflineTtsVoice(voiceId: String) {
+    viewModelScope.launch {
+      edgeTtsEngine.stop()
+      val deletedKey = "${OfflineNeuralVoice.OFFLINE_VOICE_PREFIX}${OfflineNeuralTtsManager.stripPrefix(voiceId)}"
+      val ok = edgeTtsEngine.offlineManager.deleteVoice(voiceId)
+      if (ok && _uiState.value.providerConfig.ttsVoiceShortName == deletedKey) {
+        val fallback = edgeTtsEngine.offlineManager.firstInstalledVoiceKey() ?: EdgeTtsEngine.DEFAULT_VOICE
+        configStore.setTtsVoiceShortName(fallback)
+        _uiState.update { it.copy(providerConfig = it.providerConfig.copy(ttsVoiceShortName = fallback)) }
+      }
+      if (ok) showToast("Offline voice removed")
+    }
+  }
+
+  fun refreshOfflineTtsState() {
+    edgeTtsEngine.offlineManager.refreshState()
   }
 
   fun refreshAgentClockPermissions() {

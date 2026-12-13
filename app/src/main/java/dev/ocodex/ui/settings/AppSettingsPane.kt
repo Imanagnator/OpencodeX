@@ -29,6 +29,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -69,6 +72,9 @@ import dev.ocodex.engine.AgentClockScheduler
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.EdgeVoiceInfo
+import dev.ocodex.engine.OfflineNeuralTtsManager
+import dev.ocodex.engine.OfflineNeuralVoice
+import dev.ocodex.engine.OfflineTtsCatalogState
 import dev.ocodex.ui.ChatUiState
 import dev.ocodex.ui.chat.AgentIconBadge
 import dev.ocodex.ui.chat.SettingsSection
@@ -104,6 +110,10 @@ fun AppSettingsPane(
     onSetTtsVoice: (String) -> Unit,
     onSetTtsRatePercent: (Int) -> Unit,
     onPreviewTtsVoice: (EdgeVoiceInfo) -> Unit,
+    onPreviewOfflineTtsVoice: (OfflineNeuralVoice) -> Unit,
+    onDownloadOfflineTtsVoice: (String) -> Unit,
+    onDeleteOfflineTtsVoice: (String) -> Unit,
+    onRefreshOfflineTts: () -> Unit,
     onStopTts: () -> Unit,
     onRefreshClockPermissions: () -> Unit,
     onOpenAgentClockPanel: () -> Unit,
@@ -119,7 +129,12 @@ fun AppSettingsPane(
   val cfg = state.providerConfig
   val perms = state.clockPermissions
   var showVoicePicker by rememberSaveable { mutableStateOf(false) }
+  var voicePickerInitialTab by rememberSaveable { mutableStateOf(0) }
   var showLicenseDialog by rememberSaveable { mutableStateOf(false) }
+
+  LaunchedEffect(Unit) {
+    onRefreshOfflineTts()
+  }
 
   // ── Appearance / Theme ──
   SettingsSection("Theme & appearance")
@@ -256,13 +271,30 @@ fun AppSettingsPane(
     )
   }
 
-  // ── Voice & Read Aloud (Microsoft Neural TTS) ──
-  SettingsSection("Voice & Read Aloud (Microsoft Neural TTS)")
-  val activeVoice =
-      remember(state.ttsVoices, cfg.ttsVoiceShortName) {
-        state.ttsVoices.firstOrNull { it.shortName == cfg.ttsVoiceShortName }
-            ?: EdgeVoiceInfo(cfg.ttsVoiceShortName, cfg.ttsVoiceShortName, "en-US", "")
+  // ── Voice & Read Aloud (Online Microsoft + Downloadable Native Offline Neural) ──
+  SettingsSection("Voice & Read Aloud (Neural TTS)")
+  val activeOfflineVoice =
+      remember(cfg.ttsVoiceShortName) {
+        if (OfflineNeuralTtsManager.isOfflineVoiceKey(cfg.ttsVoiceShortName)) {
+          val cleanId = OfflineNeuralTtsManager.stripPrefix(cfg.ttsVoiceShortName)
+          OfflineNeuralTtsManager.CATALOG.firstOrNull { it.id == cleanId }
+        } else null
       }
+  val activeVoice =
+      remember(state.ttsVoices, cfg.ttsVoiceShortName, activeOfflineVoice) {
+        if (activeOfflineVoice != null) {
+          EdgeVoiceInfo(
+              shortName = activeOfflineVoice.voiceKey,
+              friendlyName = activeOfflineVoice.displayName,
+              locale = activeOfflineVoice.locale,
+              gender = activeOfflineVoice.gender,
+          )
+        } else {
+          state.ttsVoices.firstOrNull { it.shortName == cfg.ttsVoiceShortName }
+              ?: EdgeVoiceInfo(cfg.ttsVoiceShortName, cfg.ttsVoiceShortName, "en-US", "")
+        }
+      }
+  val offlineState = state.offlineTts
   Column(
       modifier =
           Modifier.fillMaxWidth()
@@ -279,7 +311,7 @@ fun AppSettingsPane(
       Icon(
           Icons.AutoMirrored.Outlined.VolumeUp,
           contentDescription = null,
-          tint = palette.accent,
+          tint = if (activeOfflineVoice != null) palette.green else palette.accent,
           modifier = Modifier.size(18.dp),
       )
       Spacer(Modifier.width(8.dp))
@@ -295,18 +327,21 @@ fun AppSettingsPane(
         Text(
             text =
                 when {
+                  isLoadingActive && activeOfflineVoice != null -> "Synthesizing native offline neural audio…"
                   isLoadingActive -> "Connecting to Microsoft Neural TTS…"
-                  isTestingActive && state.ttsUsingOfflineFallback -> "Fallback · Android device voice"
-                  isTestingActive -> "Playing via ${state.ttsEngineLabel.ifBlank { "Microsoft Edge Neural" }}"
+                  isTestingActive && state.ttsUsingOfflineFallback -> "Fallback · ${state.ttsEngineLabel.ifBlank { "Device voice" }}"
+                  isTestingActive -> "Playing via ${state.ttsEngineLabel.ifBlank { "Neural TTS" }}"
+                  activeOfflineVoice != null ->
+                      "${activeOfflineVoice.languageLabel} · 100% Native Offline Neural"
                   state.ttsEngineLabel.isNotBlank() && !state.ttsUsingOfflineFallback ->
                       "${activeVoice.languageLabel} · Ready (${state.ttsEngineLabel})"
-                  else -> "${activeVoice.languageLabel} · ${state.ttsVoices.size} free Microsoft neural voices"
+                  else -> "${activeVoice.languageLabel} · ${state.ttsVoices.size} online + ${OfflineNeuralTtsManager.CATALOG.size} offline neural voices"
                 },
             style = MonoPillStyle,
             color =
                 when {
                   state.ttsUsingOfflineFallback && state.ttsLastError != null -> palette.amber
-                  isTestingActive && !state.ttsUsingOfflineFallback -> palette.green
+                  activeOfflineVoice != null || (isTestingActive && !state.ttsUsingOfflineFallback) -> palette.green
                   else -> palette.muted
                 },
             maxLines = 1,
@@ -315,7 +350,13 @@ fun AppSettingsPane(
       }
       TextButton(
           onClick = {
-            if (isTestingActive || isLoadingActive) onStopTts() else onPreviewTtsVoice(activeVoice)
+            if (isTestingActive || isLoadingActive) {
+              onStopTts()
+            } else if (activeOfflineVoice != null) {
+              onPreviewOfflineTtsVoice(activeOfflineVoice)
+            } else {
+              onPreviewTtsVoice(activeVoice)
+            }
           },
           modifier = Modifier.testTag("test_active_tts_voice"),
       ) {
@@ -328,7 +369,9 @@ fun AppSettingsPane(
       }
       TextButton(
           onClick = {
+            voicePickerInitialTab = if (activeOfflineVoice != null) 1 else 0
             onLoadTtsVoices(false)
+            onRefreshOfflineTts()
             showVoicePicker = true
           },
           modifier = Modifier.testTag("open_tts_voice_picker"),
@@ -336,6 +379,82 @@ fun AppSettingsPane(
         Text("Choose", style = MonoPillStyle, color = palette.accent, fontWeight = FontWeight.SemiBold)
       }
     }
+
+    // Native Offline Neural Voice quick download bar
+    Row(
+        modifier =
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(palette.bg)
+                .border(
+                    1.dp,
+                    if (offlineState.installedVoiceIds.isNotEmpty()) palette.green.copy(alpha = 0.45f)
+                    else palette.border,
+                    RoundedCornerShape(9.dp),
+                )
+                .clickable {
+                  voicePickerInitialTab = 1
+                  onRefreshOfflineTts()
+                  showVoicePicker = true
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .testTag("open_offline_neural_voices"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Icon(
+          Icons.Outlined.Download,
+          contentDescription = null,
+          tint = if (offlineState.installedVoiceIds.isNotEmpty()) palette.green else palette.accent,
+          modifier = Modifier.size(16.dp),
+      )
+      Spacer(Modifier.width(8.dp))
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+            text = "Offline Natural Neural Voices (Sherpa-ONNX)",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text =
+                when {
+                  offlineState.downloadingId != null ->
+                      offlineState.statusMessage.ifBlank { "Downloading neural voice…" }
+                  offlineState.installedVoiceIds.isNotEmpty() ->
+                      String.format(
+                          java.util.Locale.US,
+                          "%d downloaded (%.1f MB) · works 100%% without internet",
+                          offlineState.installedVoiceIds.size,
+                          offlineState.totalDiskMb,
+                      )
+                  else -> "Download natural neural voices (~20 MB each) to speak 100% natively offline"
+                },
+            style = MonoPillStyle,
+            color = if (offlineState.installedVoiceIds.isNotEmpty()) palette.green else palette.muted,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Spacer(Modifier.width(6.dp))
+      Text(
+          text = if (offlineState.installedVoiceIds.isNotEmpty()) "Manage →" else "Download →",
+          style = MonoPillStyle,
+          color = palette.accent,
+          fontWeight = FontWeight.SemiBold,
+      )
+    }
+
+    if (offlineState.downloadingId != null) {
+      LinearProgressIndicator(
+          progress = { offlineState.downloadProgress.coerceIn(0f, 1f) },
+          modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+          color = palette.accent,
+          trackColor = palette.bg,
+      )
+    }
+
     if (!state.ttsLastError.isNullOrBlank()) {
       Text(
           text = "Neural TTS fallback reason: ${state.ttsLastError}",
@@ -380,7 +499,9 @@ fun AppSettingsPane(
 
   if (showVoicePicker) {
     EdgeVoicePickerDialog(
+        initialTab = voicePickerInitialTab,
         voices = state.ttsVoices,
+        offlineState = state.offlineTts,
         selectedShortName = cfg.ttsVoiceShortName,
         loading = state.ttsVoicesLoading,
         speakingId = state.ttsSpeakingMessageId,
@@ -388,12 +509,22 @@ fun AppSettingsPane(
         usingOfflineFallback = state.ttsUsingOfflineFallback,
         engineLabel = state.ttsEngineLabel,
         lastError = state.ttsLastError,
-        onRefresh = { onLoadTtsVoices(true) },
+        onRefresh = {
+          onLoadTtsVoices(true)
+          onRefreshOfflineTts()
+        },
         onSelect = { voice ->
           onSetTtsVoice(voice.shortName)
           showVoicePicker = false
         },
+        onSelectOffline = { offlineVoice ->
+          onSetTtsVoice(offlineVoice.voiceKey)
+          showVoicePicker = false
+        },
         onPreview = onPreviewTtsVoice,
+        onPreviewOffline = onPreviewOfflineTtsVoice,
+        onDownloadOffline = onDownloadOfflineTtsVoice,
+        onDeleteOffline = onDeleteOfflineTtsVoice,
         onStopPreview = onStopTts,
         onDismiss = {
           onStopTts()
@@ -787,7 +918,9 @@ private fun themeSwatches(mode: AppThemeMode): Pair<Color, Color> =
 
 @Composable
 private fun EdgeVoicePickerDialog(
+    initialTab: Int,
     voices: List<EdgeVoiceInfo>,
+    offlineState: OfflineTtsCatalogState,
     selectedShortName: String,
     loading: Boolean,
     speakingId: String?,
@@ -797,18 +930,23 @@ private fun EdgeVoicePickerDialog(
     lastError: String?,
     onRefresh: () -> Unit,
     onSelect: (EdgeVoiceInfo) -> Unit,
+    onSelectOffline: (OfflineNeuralVoice) -> Unit,
     onPreview: (EdgeVoiceInfo) -> Unit,
+    onPreviewOffline: (OfflineNeuralVoice) -> Unit,
+    onDownloadOffline: (String) -> Unit,
+    onDeleteOffline: (String) -> Unit,
     onStopPreview: () -> Unit,
     onDismiss: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
+  var activeTab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
   var query by rememberSaveable { mutableStateOf("") }
 
   LaunchedEffect(Unit) {
     if (voices.size < 50) onRefresh()
   }
 
-  val filtered =
+  val filteredOnline =
       remember(voices, query) {
         val q = query.trim().lowercase()
         if (q.isEmpty()) voices
@@ -823,6 +961,20 @@ private fun EdgeVoicePickerDialog(
         }
       }
 
+  val filteredOffline =
+      remember(query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) OfflineNeuralTtsManager.CATALOG
+        else {
+          OfflineNeuralTtsManager.CATALOG.filter { v ->
+            v.displayName.lowercase().contains(q) ||
+                v.languageLabel.lowercase().contains(q) ||
+                v.locale.lowercase().contains(q) ||
+                v.gender.lowercase().contains(q)
+          }
+        }
+      }
+
   Dialog(
       onDismissRequest = onDismiss,
       properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -830,7 +982,7 @@ private fun EdgeVoicePickerDialog(
     Column(
         modifier =
             Modifier.fillMaxWidth(0.94f)
-                .fillMaxHeight(0.84f)
+                .fillMaxHeight(0.86f)
                 .clip(RoundedCornerShape(16.dp))
                 .background(palette.surface)
                 .border(1.dp, palette.border, RoundedCornerShape(16.dp))
@@ -842,15 +994,19 @@ private fun EdgeVoicePickerDialog(
       ) {
         Column(modifier = Modifier.weight(1f)) {
           Text(
-              text = "Microsoft Neural Voices",
+              text = if (activeTab == 0) "Microsoft Online Neural" else "Offline Native Neural",
               style = MaterialTheme.typography.titleMedium,
               fontWeight = FontWeight.Bold,
               color = palette.text,
           )
           Text(
               text =
-                  if (loading) "Loading 300+ free voices…"
-                  else "${filtered.size} of ${voices.size} voices · tap speaker to preview",
+                  if (activeTab == 0) {
+                    if (loading) "Loading 300+ free voices…"
+                    else "${filteredOnline.size} of ${voices.size} voices · tap speaker to preview"
+                  } else {
+                    "${offlineState.installedVoiceIds.size} of ${OfflineNeuralTtsManager.CATALOG.size} downloaded · Sherpa-ONNX Piper VITS"
+                  },
               style = MonoPillStyle,
               color = palette.muted,
           )
@@ -865,7 +1021,7 @@ private fun EdgeVoicePickerDialog(
           if (loading) {
             CircularProgressIndicator(strokeWidth = 2.dp, color = palette.accent, modifier = Modifier.size(16.dp))
           } else {
-            Icon(Icons.Outlined.Refresh, contentDescription = "Refresh voice list", tint = palette.textDim, modifier = Modifier.size(18.dp))
+            Icon(Icons.Outlined.Refresh, contentDescription = "Refresh voices", tint = palette.textDim, modifier = Modifier.size(18.dp))
           }
         }
         Spacer(Modifier.width(4.dp))
@@ -877,6 +1033,50 @@ private fun EdgeVoicePickerDialog(
             contentAlignment = Alignment.Center,
         ) {
           Icon(Icons.Outlined.Close, contentDescription = "Close voice picker", tint = palette.textDim, modifier = Modifier.size(18.dp))
+        }
+      }
+
+      Spacer(Modifier.height(8.dp))
+
+      // 2-Tab Selector: Online Microsoft (300+) | Offline Native (Download)
+      Row(
+          modifier =
+              Modifier.fillMaxWidth()
+                  .clip(RoundedCornerShape(10.dp))
+                  .background(palette.bg)
+                  .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                  .padding(3.dp),
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        listOf(
+            0 to "Online (${voices.size})",
+            1 to "Offline Native (${offlineState.installedVoiceIds.size}/${OfflineNeuralTtsManager.CATALOG.size})",
+        ).forEach { (idx, title) ->
+          val selected = activeTab == idx
+          Box(
+              modifier =
+                  Modifier.weight(1f)
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(if (selected) palette.accentSoft else Color.Transparent)
+                      .border(
+                          1.dp,
+                          if (selected) palette.accent else Color.Transparent,
+                          RoundedCornerShape(8.dp),
+                      )
+                      .clickable { activeTab = idx }
+                      .padding(vertical = 7.dp)
+                      .testTag("tts_picker_tab_$idx"),
+              contentAlignment = Alignment.Center,
+          ) {
+            Text(
+                text = title,
+                style = MonoPillStyle,
+                color = if (selected) palette.accent else palette.textDim,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+          }
         }
       }
 
@@ -899,7 +1099,7 @@ private fun EdgeVoicePickerDialog(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
           Text(
-              text = "Engine: ${engineLabel.ifBlank { "Microsoft Edge Neural" }}",
+              text = "Engine: ${engineLabel.ifBlank { "Neural TTS" }}",
               style = MonoPillStyle,
               color = statusColor,
               fontWeight = FontWeight.SemiBold,
@@ -911,6 +1111,69 @@ private fun EdgeVoicePickerDialog(
                 text = "Fallback detail: $lastError",
                 style = MonoPillStyle,
                 color = palette.muted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+        Spacer(Modifier.height(8.dp))
+      }
+
+      if (activeTab == 1) {
+        // Offline Engine status & download progress banner
+        Column(
+            modifier =
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(palette.surface2)
+                    .border(
+                        1.dp,
+                        if (!offlineState.hasLibCppShared || !offlineState.arm64Supported) palette.amber.copy(alpha = 0.6f)
+                        else if (offlineState.engineInstalled) palette.green.copy(alpha = 0.5f)
+                        else palette.border,
+                        RoundedCornerShape(9.dp),
+                    )
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          val bannerTitle =
+              when {
+                !offlineState.arm64Supported -> "ARM64 device required for native offline neural TTS"
+                !offlineState.hasLibCppShared -> "Base runtime needed: run Runtime Setup once to enable offline synthesis"
+                offlineState.downloadingId != null ->
+                    offlineState.statusMessage.ifBlank { "Downloading neural voice pack…" }
+                offlineState.engineInstalled ->
+                    String.format(
+                        java.util.Locale.US,
+                        "Sherpa-ONNX Engine Ready · %.1f MB used · 100%% offline",
+                        offlineState.totalDiskMb,
+                    )
+                else ->
+                    "First voice download also installs the Sherpa-ONNX neural engine (~${OfflineNeuralTtsManager.ENGINE_SIZE_MB} MB once)."
+              }
+          Text(
+              text = bannerTitle,
+              style = MonoPillStyle,
+              color =
+                  when {
+                    !offlineState.arm64Supported || !offlineState.hasLibCppShared -> palette.amber
+                    offlineState.engineInstalled -> palette.green
+                    else -> palette.textDim
+                  },
+          )
+          if (offlineState.downloadingId != null) {
+            LinearProgressIndicator(
+                progress = { offlineState.downloadProgress.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                color = palette.accent,
+                trackColor = palette.bg,
+            )
+          }
+          if (!offlineState.lastError.isNullOrBlank()) {
+            Text(
+                text = offlineState.lastError,
+                style = MonoPillStyle,
+                color = palette.red,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -934,7 +1197,9 @@ private fun EdgeVoicePickerDialog(
         Box(modifier = Modifier.weight(1f)) {
           if (query.isEmpty()) {
             Text(
-                text = "Search English, Bengali, Hindi, Japanese, Female, Male…",
+                text =
+                    if (activeTab == 0) "Search English, Bengali, Hindi, Japanese, Female, Male…"
+                    else "Search English, Hindi, Spanish, French, German, Arabic…",
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.faint,
                 maxLines = 1,
@@ -962,63 +1227,203 @@ private fun EdgeVoicePickerDialog(
 
       Spacer(Modifier.height(10.dp))
 
-      LazyColumn(
-          modifier = Modifier.weight(1f).fillMaxWidth(),
-          verticalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        items(filtered, key = { it.shortName }) { voice ->
-          val active = voice.shortName == selectedShortName
-          val previewKey = "preview_${voice.shortName}"
-          val isPlaying = speakingId == previewKey
-          val isLoadingVoice = loadingId == previewKey
+      if (activeTab == 0) {
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          items(filteredOnline, key = { it.shortName }) { voice ->
+            val active = voice.shortName == selectedShortName
+            val previewKey = "preview_${voice.shortName}"
+            val isPlaying = speakingId == previewKey
+            val isLoadingVoice = loadingId == previewKey
 
-          Row(
-              modifier =
-                  Modifier.fillMaxWidth()
-                      .clip(RoundedCornerShape(10.dp))
-                      .background(if (active) palette.accentSoft else palette.surface2)
-                      .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(10.dp))
-                      .clickable { onSelect(voice) }
-                      .padding(horizontal = 10.dp, vertical = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-              Text(
-                  text = voice.displayName,
-                  style = MaterialTheme.typography.bodyMedium,
-                  fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                  color = palette.text,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-              )
-              Text(
-                  text = "${voice.languageLabel}${if (voice.gender.isNotBlank()) " · ${voice.gender}" else ""}",
-                  style = MonoPillStyle,
-                  color = palette.muted,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-              )
-            }
-            Box(
+            Row(
                 modifier =
-                    Modifier.size(34.dp)
-                        .clip(CircleShape)
-                        .background(if (isPlaying || isLoadingVoice) palette.accentSoft else palette.bg)
-                        .border(1.dp, palette.border, CircleShape)
-                        .clickable {
-                          if (isPlaying || isLoadingVoice) onStopPreview() else onPreview(voice)
-                        },
-                contentAlignment = Alignment.Center,
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (active) palette.accentSoft else palette.surface2)
+                        .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(10.dp))
+                        .clickable { onSelect(voice) }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-              when {
-                isLoadingVoice -> CircularProgressIndicator(strokeWidth = 1.8.dp, color = palette.accent, modifier = Modifier.size(14.dp))
-                isPlaying -> Icon(Icons.Outlined.StopCircle, contentDescription = "Stop preview", tint = palette.accent, modifier = Modifier.size(16.dp))
-                else -> Icon(Icons.AutoMirrored.Outlined.VolumeUp, contentDescription = "Preview voice", tint = palette.textDim, modifier = Modifier.size(16.dp))
+              Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    text = voice.displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${voice.languageLabel}${if (voice.gender.isNotBlank()) " · ${voice.gender}" else ""}",
+                    style = MonoPillStyle,
+                    color = palette.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+              }
+              Box(
+                  modifier =
+                      Modifier.size(34.dp)
+                          .clip(CircleShape)
+                          .background(if (isPlaying || isLoadingVoice) palette.accentSoft else palette.bg)
+                          .border(1.dp, palette.border, CircleShape)
+                          .clickable {
+                            if (isPlaying || isLoadingVoice) onStopPreview() else onPreview(voice)
+                          },
+                  contentAlignment = Alignment.Center,
+              ) {
+                when {
+                  isLoadingVoice -> CircularProgressIndicator(strokeWidth = 1.8.dp, color = palette.accent, modifier = Modifier.size(14.dp))
+                  isPlaying -> Icon(Icons.Outlined.StopCircle, contentDescription = "Stop preview", tint = palette.accent, modifier = Modifier.size(16.dp))
+                  else -> Icon(Icons.AutoMirrored.Outlined.VolumeUp, contentDescription = "Preview voice", tint = palette.textDim, modifier = Modifier.size(16.dp))
+                }
+              }
+              if (active) {
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.Filled.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(16.dp))
               }
             }
-            if (active) {
-              Spacer(Modifier.width(6.dp))
-              Icon(Icons.Filled.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(16.dp))
+          }
+        }
+      } else {
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          items(filteredOffline, key = { it.id }) { voice ->
+            val installed = offlineState.installedVoiceIds.contains(voice.id)
+            val isDownloadingThis = offlineState.downloadingId == voice.id
+            val busyOther = offlineState.downloadingId != null && !isDownloadingThis
+            val active = voice.voiceKey == selectedShortName
+            val previewKey = "preview_${voice.voiceKey}"
+            val isPlaying = speakingId == previewKey
+            val isLoadingVoice = loadingId == previewKey
+
+            Row(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (active) palette.accentSoft else palette.surface2)
+                        .border(
+                            1.dp,
+                            when {
+                              active -> palette.accent
+                              installed -> palette.green.copy(alpha = 0.45f)
+                              else -> palette.border
+                            },
+                            RoundedCornerShape(10.dp),
+                        )
+                        .clickable(enabled = installed) { onSelectOffline(voice) }
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("offline_voice_row_${voice.id}"),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    text = voice.displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (active || installed) FontWeight.SemiBold else FontWeight.Medium,
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text =
+                        if (installed) "${voice.languageLabel} · ${voice.gender} · Ready offline"
+                        else "${voice.languageLabel} · ${voice.gender} · ~${voice.sizeMb} MB",
+                    style = MonoPillStyle,
+                    color = if (installed) palette.green else palette.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+              }
+
+              if (installed) {
+                Box(
+                    modifier =
+                        Modifier.size(34.dp)
+                            .clip(CircleShape)
+                            .background(if (isPlaying || isLoadingVoice) palette.accentSoft else palette.bg)
+                            .border(1.dp, palette.border, CircleShape)
+                            .clickable {
+                              if (isPlaying || isLoadingVoice) onStopPreview() else onPreviewOffline(voice)
+                            }
+                            .testTag("offline_voice_preview_${voice.id}"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                  when {
+                    isLoadingVoice -> CircularProgressIndicator(strokeWidth = 1.8.dp, color = palette.accent, modifier = Modifier.size(14.dp))
+                    isPlaying -> Icon(Icons.Outlined.StopCircle, contentDescription = "Stop preview", tint = palette.accent, modifier = Modifier.size(16.dp))
+                    else -> Icon(Icons.AutoMirrored.Outlined.VolumeUp, contentDescription = "Preview offline voice", tint = palette.textDim, modifier = Modifier.size(16.dp))
+                  }
+                }
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier =
+                        Modifier.size(34.dp)
+                            .clip(CircleShape)
+                            .background(palette.bg)
+                            .border(1.dp, palette.border, CircleShape)
+                            .clickable { onDeleteOffline(voice.id) }
+                            .testTag("offline_voice_delete_${voice.id}"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                      Icons.Outlined.DeleteOutline,
+                      contentDescription = "Delete offline voice",
+                      tint = palette.red,
+                      modifier = Modifier.size(16.dp),
+                  )
+                }
+                if (active) {
+                  Spacer(Modifier.width(6.dp))
+                  Icon(Icons.Filled.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(16.dp))
+                }
+              } else {
+                Box(
+                    modifier =
+                        Modifier.clip(RoundedCornerShape(8.dp))
+                            .background(if (isDownloadingThis) palette.accentSoft else palette.bg)
+                            .border(1.dp, if (isDownloadingThis) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                            .clickable(enabled = !busyOther && !isDownloadingThis && offlineState.arm64Supported) {
+                              onDownloadOffline(voice.id)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("offline_voice_download_${voice.id}"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                  if (isDownloadingThis) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                      CircularProgressIndicator(strokeWidth = 1.8.dp, color = palette.accent, modifier = Modifier.size(13.dp))
+                      Text(
+                          text = "${(offlineState.downloadProgress * 100).toInt()}%",
+                          style = MonoPillStyle,
+                          color = palette.accent,
+                          fontWeight = FontWeight.SemiBold,
+                      )
+                    }
+                  } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                      Icon(
+                          Icons.Outlined.Download,
+                          contentDescription = "Download offline voice",
+                          tint = if (busyOther || !offlineState.arm64Supported) palette.faint else palette.accent,
+                          modifier = Modifier.size(14.dp),
+                      )
+                      Text(
+                          text = "Download",
+                          style = MonoPillStyle,
+                          color = if (busyOther || !offlineState.arm64Supported) palette.faint else palette.accent,
+                          fontWeight = FontWeight.SemiBold,
+                      )
+                    }
+                  }
+                }
+              }
             }
           }
         }

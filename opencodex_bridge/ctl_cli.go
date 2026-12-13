@@ -147,6 +147,7 @@ func runCtlCLI(args []string) int {
 		goal := fs.String("goal", "", "plain-English task goal (auto-matches learned Playbook)")
 		cmdStr := fs.String("cmd", "", "optional primary shell command")
 		altStr := fs.String("alt", "", "optional fallback commands separated by ;;")
+		verifyCmd := fs.String("verify", "", "optional verification command that must exit 0 after the task command succeeds")
 		dir := fs.String("dir", "", "optional workspace directory")
 		retries := fs.Int("retries", 5, "max retry attempts (1..10)")
 		wakeComplete := fs.Bool("wake-on-complete", false, "also wake AI when bots succeed (off by default to save AI cost)")
@@ -175,6 +176,7 @@ func runCtlCLI(args []string) int {
 			"goal":           *goal,
 			"dir":            *dir,
 			"commands":       cmds,
+			"verifyCommand":  strings.TrimSpace(*verifyCmd),
 			"maxRetries":     *retries,
 			"wakeOnComplete": *wakeComplete,
 			"sessionTarget":  *sessionTarget,
@@ -234,7 +236,7 @@ func runCtlCLI(args []string) int {
 		}
 		source := "ai_recorded"
 		normKind := strings.ToLower(strings.TrimSpace(*kind))
-		if normKind == "dont" || normKind == "don't" || normKind == "avoid" {
+		if normKind == "dont" || normKind == "don't" || normKind == "avoid" || len(triggers) > 0 {
 			source = "manual"
 		}
 		return postCtlJSON(baseURL+"/api/bridge/swarm/learn", token, map[string]any{
@@ -339,7 +341,7 @@ Usage:
   ocodex-ctl job-start    --cmd "make test" [--wake-prompt "Inspect test output"] [--label "Tests"] [--session same_session|new_session] [--session-title "Test Run"]
   ocodex-ctl job-list
   ocodex-ctl job-kill     --id <job_id>
-  ocodex-ctl swarm-add    --title "Run tests" --goal "run project tests" [--cmd "pytest -q"] [--alt "python -m pytest"] [--retries 5] [--wake-on-complete]
+  ocodex-ctl swarm-add    --title "Run tests" --goal "run project tests" [--cmd "pytest -q"] [--alt "python -m pytest"] [--verify "test -f report.xml"] [--retries 5] [--wake-on-complete]
   ocodex-ctl swarm-status [--summary]
   ocodex-ctl swarm-search --query "gradle test" [--limit 6]
   ocodex-ctl swarm-learn  --type do|dont|recipe|note --title "..." [--trigger "test,build"] [--cmd "..."] [--file "..."] [--old "..."] [--new "..."] [--verify "..."] [--why "..."] [--fixes-error "missing_dependency"] [--reason "..."]`)

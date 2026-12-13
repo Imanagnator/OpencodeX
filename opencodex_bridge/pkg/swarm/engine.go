@@ -413,6 +413,7 @@ func (e *Engine) DispatchTask(req DispatchTaskRequest) (*SwarmTask, error) {
 		Goal:              ScrubSecrets(goal),
 		Dir:               dir,
 		Commands:          cleanCmds,
+		VerifyCommand:     ScrubSecrets(NormalizeCommand(req.VerifyCommand)),
 		AutoMatchPlaybook: autoMatch,
 		Status:            "queued",
 		MaxRetries:        maxRetries,
@@ -593,6 +594,7 @@ func (e *Engine) executeTask(botID, taskID string) {
 	taskTitle := task.Title
 	taskGoal := task.Goal
 	taskDir := task.Dir
+	taskVerifyCmd := NormalizeCommand(task.VerifyCommand)
 	explicitCmds := append([]string(nil), task.Commands...)
 	autoMatch := task.AutoMatchPlaybook
 	maxRetries := task.MaxRetries
@@ -635,10 +637,41 @@ func (e *Engine) executeTask(botID, taskID string) {
 		if i > 0 {
 			label = fmt.Sprintf("Fallback pattern #%d", i)
 		}
-		queue = append(queue, candidateStep{Command: norm, Strategy: "explicit", Note: label})
+		queue = append(queue, candidateStep{
+			Command:       norm,
+			VerifyCommand: taskVerifyCmd,
+			Strategy:      "explicit",
+			Note:          label,
+		})
 	}
 
 	if autoMatch {
+		// Match structured shell/verify recipes first when a recipe explicitly matches
+		// (so recipe VerifyCommand is always preserved and enforced).
+		for _, r := range MatchTechRecipes(taskGoal, "", recipeSnap, 2) {
+			candidateCmd := NormalizeCommand(r.Command)
+			verifyCmd := NormalizeCommand(r.VerifyCommand)
+			if candidateCmd == "" {
+				candidateCmd = verifyCmd
+				verifyCmd = ""
+			}
+			if verifyCmd == "" {
+				verifyCmd = taskVerifyCmd
+			}
+			if verifyCmd == candidateCmd {
+				verifyCmd = ""
+			}
+			if candidateCmd == "" || queuedNorm[candidateCmd] || IsAvoided(candidateCmd, avoidSnap) != nil {
+				continue
+			}
+			queuedNorm[candidateCmd] = true
+			queue = append(queue, candidateStep{
+				Command:       candidateCmd,
+				VerifyCommand: verifyCmd,
+				Strategy:      "playbook",
+				Note:          fmt.Sprintf("Matched Technical Recipe %q", r.Title),
+			})
+		}
 		matches := MatchPlaybook(taskGoal, playbookSnap, avoidSnap, 4)
 		for _, m := range matches {
 			cmd := NormalizeCommand(strings.Join(m.Commands, " && "))
@@ -647,25 +680,10 @@ func (e *Engine) executeTask(botID, taskID string) {
 			}
 			queuedNorm[cmd] = true
 			queue = append(queue, candidateStep{
-				Command:  cmd,
-				Strategy: "playbook",
-				Note:     fmt.Sprintf("Matched Playbook %q (won %dx)", m.Title, m.SuccessCount),
-			})
-		}
-		// Also match structured shell/verify recipes when goal matches via synonyms!
-		for _, r := range MatchTechRecipes(taskGoal, "", recipeSnap, 2) {
-			candidateCmd := NormalizeCommand(r.Command)
-			if candidateCmd == "" {
-				candidateCmd = NormalizeCommand(r.VerifyCommand)
-			}
-			if candidateCmd == "" || queuedNorm[candidateCmd] || IsAvoided(candidateCmd, avoidSnap) != nil {
-				continue
-			}
-			queuedNorm[candidateCmd] = true
-			queue = append(queue, candidateStep{
-				Command:  candidateCmd,
-				Strategy: "playbook",
-				Note:     fmt.Sprintf("Matched Technical Recipe %q", r.Title),
+				Command:       cmd,
+				VerifyCommand: taskVerifyCmd,
+				Strategy:      "playbook",
+				Note:          fmt.Sprintf("Matched Playbook %q (won %dx)", m.Title, m.SuccessCount),
 			})
 		}
 	}
@@ -707,6 +725,99 @@ func (e *Engine) executeTask(botID, taskID string) {
 		}
 
 		if exitCode == 0 {
+			verifyCmd := NormalizeCommand(step.VerifyCommand)
+			if verifyCmd != "" && verifyCmd != norm {
+				if avoided := IsAvoided(verifyCmd, avoidSnap); avoided != nil {
+					primaryAttemptFailed = true
+					if firstErrorSig == "" {
+						firstErrorSig = "verify_failed"
+					}
+					vNote := fmt.Sprintf("Verification command `%s` is blocked by DO-NOT-DO rule (%s)", ScrubSecrets(verifyCmd), avoided.Reason)
+					e.appendAttemptAndNote(taskID, AttemptLog{
+						Attempt:        attemptNum,
+						BotID:          botID,
+						Command:        ScrubSecrets(verifyCmd),
+						Strategy:       "verify",
+						ExitCode:       -1,
+						ErrorSignature: "verify_failed",
+						Note:           vNote,
+						TimestampMs:    time.Now().UnixMilli(),
+					}, "failure", fmt.Sprintf("Verification blocked · %s", taskTitle), vNote)
+					continue
+				}
+
+				e.setWorkerState(botID, workerStatus, taskID, taskTitle, "verify: "+ScrubSecrets(verifyCmd), 0, 0)
+				vExit, vDur, vOut := e.runShellStep(ctx, taskDir, verifyCmd)
+				if ctx.Err() == context.Canceled {
+					e.setWorkerState(botID, "idle", "", "", "", 0, 0)
+					return
+				}
+				if vExit != 0 {
+					primaryAttemptFailed = true
+					vErrSig := "verify_failed"
+					if firstErrorSig == "" {
+						firstErrorSig = vErrSig
+					}
+					cmdNote := fmt.Sprintf("%s ran attempt #%d (%s) exit 0 in %dms, proceeding to verification", botID, attemptNum, step.Strategy, durMs)
+					e.appendAttemptAndNote(taskID, AttemptLog{
+						Attempt:     attemptNum,
+						BotID:       botID,
+						Command:     ScrubSecrets(norm),
+						Strategy:    step.Strategy,
+						ExitCode:    0,
+						DurationMs:  durMs,
+						OutputTail:  ScrubSecrets(outTail),
+						Note:        cmdNote,
+						TimestampMs: time.Now().UnixMilli(),
+					}, "failure", fmt.Sprintf("Command exited 0, checking verify · %s", taskTitle), cmdNote)
+
+					failVerifyNote := fmt.Sprintf("%s verification FAILED (exit %d) for `%s` — rejecting completion", botID, vExit, ScrubSecrets(verifyCmd))
+					e.appendAttemptAndNote(taskID, AttemptLog{
+						Attempt:        attemptNum,
+						BotID:          botID,
+						Command:        ScrubSecrets(verifyCmd),
+						Strategy:       "verify",
+						ExitCode:       vExit,
+						DurationMs:     vDur,
+						ErrorSignature: vErrSig,
+						OutputTail:     ScrubSecrets(vOut),
+						Note:           failVerifyNote,
+						TimestampMs:    time.Now().UnixMilli(),
+					}, "failure", fmt.Sprintf("Verification failed · %s", taskTitle), failVerifyNote)
+					continue
+				}
+
+				// Both primary command and verification command succeeded!
+				cmdNote := fmt.Sprintf("%s succeeded on attempt #%d (%s) in %dms", botID, attemptNum, step.Strategy, durMs)
+				e.appendAttemptAndNote(taskID, AttemptLog{
+					Attempt:     attemptNum,
+					BotID:       botID,
+					Command:     ScrubSecrets(norm),
+					Strategy:    step.Strategy,
+					ExitCode:    0,
+					DurationMs:  durMs,
+					OutputTail:  ScrubSecrets(outTail),
+					Note:        cmdNote,
+					TimestampMs: time.Now().UnixMilli(),
+				}, "success", "Task succeeded · "+taskTitle, cmdNote)
+
+				passVerifyNote := fmt.Sprintf("%s verification PASSED (exit 0) in %dms: `%s`", botID, vDur, ScrubSecrets(verifyCmd))
+				e.appendAttemptAndNote(taskID, AttemptLog{
+					Attempt:     attemptNum,
+					BotID:       botID,
+					Command:     ScrubSecrets(verifyCmd),
+					Strategy:    "verify",
+					ExitCode:    0,
+					DurationMs:  vDur,
+					OutputTail:  ScrubSecrets(vOut),
+					Note:        passVerifyNote,
+					TimestampMs: time.Now().UnixMilli(),
+				}, "success", "Verification passed · "+taskTitle, passVerifyNote)
+
+				e.finishSuccess(botID, taskID, norm, step.Strategy, firstErrorSig, attemptNum, primaryAttemptFailed, durMs+vDur, autoLearn)
+				return
+			}
+
 			note := fmt.Sprintf("%s succeeded on attempt #%d (%s) in %dms", botID, attemptNum, step.Strategy, durMs)
 			e.appendAttemptAndNote(taskID, AttemptLog{
 				Attempt:     attemptNum,
@@ -848,9 +959,9 @@ func (e *Engine) finishSuccess(botID, taskID, winningCmd, winningStrategy, recov
 	e.metrics.TotalTasksCompleted++
 	e.metrics.EstimatedAiCallsSaved += attempts
 
-	if autoLearn && !IsUnsafeToAutoLearn(winningCmd) {
+	if autoLearn && !IsUnsafeToAutoLearn(winningCmd) && !IsTrivialNoOpCommand(winningCmd) {
 		bindErrSig := recoveredFromErrSig
-		if IsGenericErrorSignature(bindErrSig) || IsTrivialNoOpCommand(winningCmd) {
+		if IsGenericErrorSignature(bindErrSig) {
 			bindErrSig = ""
 		}
 		e.upsertPlaybookLocked(
@@ -1025,11 +1136,15 @@ func (e *Engine) ObserveAIExecution(goal, command, output string, isError bool, 
 		return
 	}
 
+	if IsTrivialNoOpCommand(scrubbedCmd) {
+		e.mu.Unlock()
+		return
+	}
 	fixesErr := ""
 	if e.lastAIFailure != nil && now-e.lastAIFailure.timestamp < 5*60*1000 && e.lastAIFailure.command != scrubbedCmd {
 		candidateErr := e.lastAIFailure.errSig
 		e.lastAIFailure = nil
-		if !IsGenericErrorSignature(candidateErr) && !IsTrivialNoOpCommand(scrubbedCmd) {
+		if !IsGenericErrorSignature(candidateErr) {
 			fixesErr = candidateErr
 		}
 	}
@@ -1054,6 +1169,19 @@ func (e *Engine) ObserveAIExecution(goal, command, output string, isError bool, 
 // conversational prose) into persistent Swarm memory.
 func (e *Engine) ObserveTechRecipe(
 	recipeKind, title, goal, errSig, filePath, oldSnippet, newSnippet, command, verifyCmd, whyNote, source string,
+) bool {
+	return e.ObserveTechRecipeWithTriggers(
+		recipeKind, title, goal, nil, errSig, filePath, oldSnippet, newSnippet, command, verifyCmd, whyNote, source,
+	)
+}
+
+// ObserveTechRecipeWithTriggers is like ObserveTechRecipe but preserves caller-
+// supplied explicit trigger keywords verbatim instead of overwriting them with
+// auto-extracted title/command words.
+func (e *Engine) ObserveTechRecipeWithTriggers(
+	recipeKind, title, goal string,
+	explicitTriggers []string,
+	errSig, filePath, oldSnippet, newSnippet, command, verifyCmd, whyNote, source string,
 ) bool {
 	kind := strings.ToLower(strings.TrimSpace(recipeKind))
 	if kind == "" {
@@ -1122,9 +1250,16 @@ func (e *Engine) ObserveTechRecipe(
 		}
 	}
 	cleanTitle = truncateTitle(cleanTitle)
-	triggers := ExtractKeywords(goal + " " + cleanTitle + " " + cleanPath + " " + cleanCmd + " " + cleanVerify + " " + cleanWhy)
-	if len(triggers) > 12 {
-		triggers = triggers[:12]
+
+	var triggers []string
+	if len(explicitTriggers) > 0 {
+		triggers = mergeUniqueStrings(nil, explicitTriggers, 12)
+	}
+	if len(triggers) == 0 {
+		triggers = ExtractKeywords(goal + " " + cleanTitle + " " + cleanPath + " " + cleanCmd + " " + cleanVerify + " " + cleanWhy)
+		if len(triggers) > 12 {
+			triggers = triggers[:12]
+		}
 	}
 
 	e.upsertTechRecipeLocked(TechRecipe{
@@ -1170,10 +1305,11 @@ func (e *Engine) Learn(req LearnRequest) error {
 		e.ObserveAIExecution(req.Goal, req.Command, req.Output, req.IsError, req.DurationMs)
 		return nil
 	case "recipe", "code_recipe":
-		if !e.ObserveTechRecipe(
+		if !e.ObserveTechRecipeWithTriggers(
 			req.RecipeKind,
 			req.Title,
 			req.Goal,
+			req.Triggers,
 			firstNonEmpty(req.ErrorSignature, req.FixesErrorSignature),
 			req.FilePath,
 			req.OldSnippet,
@@ -1397,7 +1533,9 @@ func (e *Engine) upsertTechRecipeLocked(in TechRecipe) {
 			if in.ErrorSignature != "" && r.ErrorSignature == "" {
 				r.ErrorSignature = in.ErrorSignature
 			}
-			r.Triggers = mergeUniqueStrings(r.Triggers, in.Triggers, 12)
+			if in.Source == "manual" && len(in.Triggers) > 0 {
+				r.Triggers = mergeUniqueStrings(r.Triggers, in.Triggers, 12)
+			}
 			return
 		}
 	}
@@ -1438,10 +1576,14 @@ func (e *Engine) upsertPlaybookLocked(title string, triggers, commands []string,
 			if fixesErr != "" && p.FixesErrorSignature == "" {
 				p.FixesErrorSignature = fixesErr
 			}
-			if notes != "" {
+			if notes != "" && source == "manual" {
 				p.Notes = capString(ScrubSecrets(notes), 200)
 			}
-			p.Triggers = mergeUniqueStrings(p.Triggers, triggers, 16)
+			// Only explicit manual edits may widen an existing pattern's triggers;
+			// passive reuses never pollute triggers with unrelated task words.
+			if source == "manual" && len(triggers) > 0 {
+				p.Triggers = mergeUniqueStrings(p.Triggers, triggers, 16)
+			}
 			return
 		}
 	}
@@ -1564,6 +1706,34 @@ func (e *Engine) loadStateLocked() {
 		e.tasks[t.ID] = t
 		e.taskOrder = append(e.taskOrder, t.ID)
 	}
+	if e.sanitizeLegacyStateLocked() {
+		e.saveStateLocked()
+	}
+}
+
+// sanitizeLegacyStateLocked cleans up noisy pre-v5.0.2 Playbook entries loaded
+// from existing on-device swarm_state_v1.json files (strips generic exit_N
+// error bindings and drops non-manual trivial no-op echo patterns).
+func (e *Engine) sanitizeLegacyStateLocked() bool {
+	dirty := false
+	cleaned := make([]PlaybookPattern, 0, len(e.playbook))
+	for _, p := range e.playbook {
+		joined := strings.Join(p.Commands, " && ")
+		if p.Source != "manual" && IsTrivialNoOpCommand(joined) {
+			dirty = true
+			continue
+		}
+		if p.FixesErrorSignature != "" && (IsGenericErrorSignature(p.FixesErrorSignature) || IsTrivialNoOpCommand(joined)) {
+			p.FixesErrorSignature = ""
+			dirty = true
+		}
+		cleaned = append(cleaned, p)
+	}
+	if dirty {
+		e.playbook = cleaned
+		e.metrics.TotalPatternsLearned = len(e.playbook)
+	}
+	return dirty
 }
 
 func (e *Engine) buildPersistedStateLocked() persistedState {

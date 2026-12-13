@@ -11,6 +11,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [5.0.3] - 2026-12-13
+
+Agent Swarm Recipe `--verify` Enforcement, Explicit Recipe Triggers & Trigger-Pollution Guard + Instant Microsoft Edge Neural TTS Streaming Fix + Native Downloadable Offline Natural Neural Voices (Sherpa-ONNX + Piper VITS).
+
+### Fixed
+- **Enforced `--verify` on Agent Swarm Tasks & Matched Technical Recipes:**
+  - When a task or matched `TechRecipe` specifies `VerifyCommand`, worker bots now actually execute `VerifyCommand` inside the task workspace right after the primary command exits `0`, record a dedicated `"verify"` `AttemptLog`, and reject completion (falling back to alternatives or escalating to `dead_end`) whenever verification exits non-zero.
+  - Added `--verify` to `ocodex-ctl swarm-add` and `verify_command` to the BYOAK `swarm_dispatch` tool.
+- **Preserved Explicit Recipe `--trigger` Keywords:**
+  - `Learn(kind="recipe")` now routes through `ObserveTechRecipeWithTriggers`, preserving caller-supplied explicit triggers verbatim instead of overwriting them with auto-extracted title/command words.
+- **Stopped Trigger Pollution, Tightened Goal Matching & Sanitized Legacy State:**
+  - Passive Playbook/Recipe reuses (`swarm_learned`, `ai_recorded`) no longer merge unrelated goal words into existing patterns' `Triggers`; only explicit `manual` edits widen triggers.
+  - Trivial no-op commands (`echo`, `printf`, `true`, `:`, `pwd` without redirection) are no longer auto-learned into the DO Playbook.
+  - Raised `MatchPlaybook` and `MatchTechRecipes` thresholds to `0.34` and added specificity filtering so single generic action verbs (like `"verify"`) cannot spuriously match unrelated multi-word goals (like `"neg verify fail"`).
+  - Added automatic `sanitizeLegacyStateLocked()` migration on bridge startup to strip stale pre-v5.0.2 generic `exit_N` error bindings and non-manual trivial `echo` Playbook entries from existing on-device `swarm_state_v1.json` files.
+- **Fixed Microsoft Edge Neural TTS Loading Hangs:**
+  - Reordered Edge Neural TTS transports to try **Direct TLS RFC-6455 first** (8s connect / 12s read, zero `permessage-deflate` overhead) with OkHttp HTTP/1.1 fallback (10s), eliminating 42-second combined stalls.
+  - Replaced premature `FileInputStream.use` + `prepareAsync()` with safe synchronous `MediaPlayer.prepare()` on `Dispatchers.IO` (8s timeout), fixing silent `onPrepared` hangs on MIUI/ColorOS/Samsung ROMs.
+  - Upgraded playback to **chunk-by-chunk streaming with background prefetch**, so long responses begin speaking on chunk 1 immediately instead of waiting for every chunk to finish downloading.
+  - Added a 5-second init watchdog on Android `TextToSpeech` fallback so the loading spinner can never stay stuck.
+
+### Added
+- **Downloadable Native Offline Natural Neural Voices (Sherpa-ONNX v1.13.8 + Piper VITS `int8`):**
+  - Added `OfflineNeuralTtsManager` with 13 verified natural neural voice packs (English US/UK, Hindi, Spanish, French, German, Portuguese, Arabic — ~20 MB each) downloaded on demand alongside the official Sherpa-ONNX ARM64 engine (~16 MB once), adding zero bloat to the APK.
+  - Added a zip-slip-safe Go stdlib `extract-tbz2` subcommand (`libbridge.so extract-tbz2 --src ... --dst ...`) so `.tar.bz2` neural runtime and voice packs extract natively without external tools.
+  - Added a 2-tab **Online (300+) | Offline Native (Download)** Voice Picker and quick download manager directly inside **App Settings → Voice & Read Aloud**, with live download progress, preview, use, and delete controls, plus automatic preference for any downloaded offline neural voice before falling back to robotic Android device TTS.
+
 ## [5.0.2] - 2026-12-13
 
 Agent Swarm Correctness & Best-Hybrid Upgrade (Immediate DO-NOT-DO Enforcement, Honest `recovered` Status, Local `$0`-Cost Memory Search, 1-Line Recipe `whyNote`, Compact `--summary`) + Dual-Transport Microsoft Edge Neural TTS Fix & Live Diagnostics.

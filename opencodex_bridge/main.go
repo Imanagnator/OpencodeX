@@ -32,7 +32,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "5.0.2"
+var bridgeVersion = "5.0.3"
 
 func main() {
         if len(os.Args) > 1 {
@@ -41,6 +41,8 @@ func main() {
                         os.Exit(relocate.MainDebs(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
                 case "patch-prefix":
                         os.Exit(relocate.MainPatchPrefix(os.Args[2:], os.Stdout, os.Stderr))
+                case "extract-tbz2":
+                        os.Exit(runExtractTbz2(os.Args[2:]))
                 case "version", "--version":
                         fmt.Printf("opencodex-bridge %s (%s)\n", bridgeVersion, relocate.Capability)
                         return

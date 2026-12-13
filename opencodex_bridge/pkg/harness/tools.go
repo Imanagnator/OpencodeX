@@ -219,6 +219,7 @@ func toolDefinitions() []toolSpec {
 					"title":            map[string]any{"type": "string", "description": "Short human-readable task title"},
 					"goal":             map[string]any{"type": "string", "description": "Plain-English task goal (auto-matched against learned Playbook)"},
 					"commands":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional ordered list of primary + fallback shell commands"},
+					"verify_command":   map[string]any{"type": "string", "description": "Optional verification command that MUST exit 0 after the task command succeeds"},
 					"max_retries":      map[string]any{"type": "integer", "description": "Max attempts before dead-end escalation (default 5, max 10)"},
 					"wake_on_dead_end": map[string]any{"type": "boolean", "description": "Wake AI with full bot notes if task hits dead end (default true)"},
 					"wake_on_complete": map[string]any{"type": "boolean", "description": "Also wake AI on success (default false to minimize AI cost)"},
@@ -527,6 +528,7 @@ func (s *Service) toolSwarmDispatch(wsRoot string, in toolInput) string {
 		Goal:           strings.TrimSpace(in.str("goal")),
 		Dir:            wsRoot,
 		Commands:       in.strSlice("commands"),
+		VerifyCommand:  strings.TrimSpace(in.str("verify_command")),
 		MaxRetries:     in.intVal("max_retries"),
 		WakeOnDeadEnd:  &wakeDead,
 		WakeOnComplete: in.boolVal("wake_on_complete"),
@@ -576,16 +578,17 @@ func (s *Service) toolSwarmLearn(in toolInput) string {
 		return "Error: Agent Swarm Engine is unavailable"
 	}
 	kind := strings.TrimSpace(in.str("kind"))
+	triggers := in.strSlice("triggers")
 	source := "ai_recorded"
 	lowKind := strings.ToLower(kind)
-	if lowKind == "dont" || lowKind == "don't" || lowKind == "avoid" {
+	if lowKind == "dont" || lowKind == "don't" || lowKind == "avoid" || len(triggers) > 0 {
 		source = "manual"
 	}
 	err := s.Swarm.Learn(swarm.LearnRequest{
 		Kind:                kind,
 		RecipeKind:          strings.TrimSpace(in.str("recipe_kind")),
 		Title:               strings.TrimSpace(in.str("title")),
-		Triggers:            in.strSlice("triggers"),
+		Triggers:            triggers,
 		Command:             strings.TrimSpace(in.str("command")),
 		FilePath:            strings.TrimSpace(in.str("file_path")),
 		OldSnippet:          in.str("old_snippet"),

@@ -10,7 +10,6 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
-import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -32,12 +31,16 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -89,15 +92,18 @@ data class TtsPlaybackState(
 )
 
 /**
- * Microsoft Edge Neural TTS engine (300+ free realistic neural voices via
- * Microsoft Edge Read Aloud WebSocket service using Sec-MS-GEC v2 DRM tokens),
- * with IPv4-preferred DNS, dual transport (OkHttp HTTP/1.1 WebSocket + clean
- * raw-TLS RFC-6455 fallback without permessage-deflate), automatic clock-skew
- * recovery, and honest fallback to Android system TextToSpeech only when both
- * neural transports fail.
+ * Unified Neural TTS engine supporting:
+ * 1. Native Offline Natural Neural Voices (downloadable Sherpa-ONNX + Piper VITS
+ *    int8 models synthesized 100% locally on-device with zero network usage),
+ * 2. Microsoft Edge Read Aloud Online Neural Voices (300+ free voices via
+ *    Direct TLS RFC-6455 first + OkHttp HTTP/1.1 fallback, IPv4-first DNS,
+ *    automatic clock-skew recovery, and chunk-by-chunk streaming playback), and
+ * 3. Honest fallback to Android system TextToSpeech only when neural engines
+ *    are unavailable.
  */
 class EdgeTtsEngine(
     context: Context,
+    val offlineManager: OfflineNeuralTtsManager = OfflineNeuralTtsManager(context),
     private val onNotice: (message: String, isError: Boolean) -> Unit = { _, _ -> },
 ) {
   private val appContext = context.applicationContext
@@ -116,9 +122,9 @@ class EdgeTtsEngine(
   private val httpClient: OkHttpClient =
       OkHttpClient.Builder()
           .dns(ipv4FirstDns)
-          .connectTimeout(12, TimeUnit.SECONDS)
-          .readTimeout(25, TimeUnit.SECONDS)
-          .writeTimeout(15, TimeUnit.SECONDS)
+          .connectTimeout(8, TimeUnit.SECONDS)
+          .readTimeout(15, TimeUnit.SECONDS)
+          .writeTimeout(10, TimeUnit.SECONDS)
           .build()
 
   // Dedicated HTTP/1.1 client for Edge TTS WebSocket without unsolicited ping frames.
@@ -184,42 +190,221 @@ class EdgeTtsEngine(
     val voice = voiceShortName.trim().ifBlank { DEFAULT_VOICE }
     val clampedRate = ratePercent.coerceIn(-40, 60)
 
+    val isOfflineSelected = OfflineNeuralTtsManager.isOfflineVoiceKey(voice)
+    val offlineVoiceInfo = if (isOfflineSelected) offlineManager.findVoice(voice) else null
+    val initialLabel =
+        if (isOfflineSelected) {
+          "Synthesizing Offline Neural (${offlineVoiceInfo?.displayName ?: "Piper"})…"
+        } else {
+          "Connecting to Microsoft Neural TTS…"
+        }
+
     _state.value =
         TtsPlaybackState(
             speakingMessageId = null,
             loadingMessageId = messageId,
             usingOfflineFallback = false,
-            lastEngineLabel = "Connecting to Microsoft Neural TTS…",
+            lastEngineLabel = initialLabel,
             lastError = null,
         )
     activeJob =
         scope.launch {
-          val synthResult =
-              withContext(Dispatchers.IO) {
-                runCatching { synthesizeAllChunks(clean, voice, clampedRate) }
-              }
-          if (seq != playbackSeq.get()) return@launch
-          synthResult
-              .onSuccess { (mp3Bytes, engineLabel) ->
-                if (mp3Bytes.isEmpty()) {
-                  fallbackToSystemTts(seq, messageId, clean, voice, clampedRate, "Empty neural audio stream")
-                } else {
-                  playMp3Bytes(seq, messageId, clean, voice, clampedRate, mp3Bytes, engineLabel)
-                }
-              }
-              .onFailure { err ->
-                Log.w(TAG, "Microsoft Edge Neural TTS failed, falling back to device TTS", err)
-                val reason = err.message?.take(180)?.ifBlank { err.javaClass.simpleName } ?: "network error"
-                fallbackToSystemTts(
-                    seq = seq,
-                    messageId = messageId,
-                    text = clean,
-                    voiceShortName = voice,
-                    ratePercent = clampedRate,
-                    reason = reason,
-                )
-              }
+          val chunks = splitIntoSpeechChunks(clean, MAX_CHUNK_CHARS)
+          if (isOfflineSelected) {
+            runOfflineNeuralPlayback(
+                seq = seq,
+                messageId = messageId,
+                fullText = clean,
+                chunks = chunks,
+                voiceKey = voice,
+                ratePercent = clampedRate,
+                isFallbackFromOnline = false,
+                onlineFailureReason = null,
+            )
+          } else {
+            runOnlineNeuralPlayback(
+                seq = seq,
+                messageId = messageId,
+                fullText = clean,
+                chunks = chunks,
+                voiceShortName = voice,
+                ratePercent = clampedRate,
+            )
+          }
         }
+  }
+
+  private suspend fun runOfflineNeuralPlayback(
+      seq: Long,
+      messageId: String,
+      fullText: String,
+      chunks: List<String>,
+      voiceKey: String,
+      ratePercent: Int,
+      isFallbackFromOnline: Boolean,
+      onlineFailureReason: String?,
+  ) {
+    val voiceInfo = offlineManager.findVoice(voiceKey)
+    val label =
+        if (isFallbackFromOnline) {
+          "Offline Neural Fallback (${voiceInfo?.displayName ?: "Piper"})"
+        } else {
+          "Offline Neural (${voiceInfo?.displayName ?: "Piper"})"
+        }
+    try {
+      var nextPrefetch: Deferred<File>? = null
+      for (i in chunks.indices) {
+        if (seq != playbackSeq.get()) return
+        val wavFile =
+            if (nextPrefetch != null) {
+              val ready = nextPrefetch.await()
+              nextPrefetch = null
+              ready
+            } else {
+              offlineManager.synthesizeToWav(chunks[i], voiceKey, ratePercent)
+            }
+        if (seq != playbackSeq.get()) {
+          withContext(Dispatchers.IO) { runCatching { wavFile.delete() } }
+          return
+        }
+        if (i + 1 < chunks.size) {
+          val nextChunk = chunks[i + 1]
+          nextPrefetch = scope.async(Dispatchers.IO) {
+            offlineManager.synthesizeToWav(nextChunk, voiceKey, ratePercent)
+          }
+        }
+        try {
+          playAudioFileBlocking(
+              seq = seq,
+              messageId = messageId,
+              audioFile = wavFile,
+              engineLabel = label,
+              usingOfflineFallback = isFallbackFromOnline,
+              lastError = onlineFailureReason,
+          )
+        } finally {
+          withContext(Dispatchers.IO) { runCatching { wavFile.delete() } }
+        }
+      }
+      if (seq == playbackSeq.get()) {
+        _state.update {
+          if (it.speakingMessageId == messageId || it.loadingMessageId == messageId) {
+            it.copy(speakingMessageId = null, loadingMessageId = null)
+          } else it
+        }
+      }
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (err: Throwable) {
+      if (seq != playbackSeq.get()) return
+      Log.w(TAG, "Offline neural voice failed (${err.message}); falling back to Android device TTS", err)
+      val reason = err.message?.take(180)?.ifBlank { err.javaClass.simpleName } ?: "offline neural error"
+      fallbackToSystemTts(
+          seq = seq,
+          messageId = messageId,
+          text = fullText,
+          voiceShortName = voiceInfo?.locale ?: DEFAULT_VOICE,
+          ratePercent = ratePercent,
+          reason = reason,
+      )
+    }
+  }
+
+  private suspend fun runOnlineNeuralPlayback(
+      seq: Long,
+      messageId: String,
+      fullText: String,
+      chunks: List<String>,
+      voiceShortName: String,
+      ratePercent: Int,
+  ) {
+    try {
+      var nextPrefetch: Deferred<Pair<ByteArray, String>>? = null
+      for (i in chunks.indices) {
+        if (seq != playbackSeq.get()) return
+        val (mp3Bytes, engineLabel) =
+            if (nextPrefetch != null) {
+              val ready = nextPrefetch.await()
+              nextPrefetch = null
+              ready
+            } else {
+              withContext(Dispatchers.IO) {
+                synthesizeChunkWithFallbackTransport(chunks[i], voiceShortName, ratePercent)
+              }
+            }
+        if (seq != playbackSeq.get()) return
+        if (mp3Bytes.isEmpty()) {
+          throw IOException("Empty neural audio stream")
+        }
+        val tmpFile =
+            withContext(Dispatchers.IO) {
+              appContext.cacheDir
+                  .listFiles { f -> f.name.startsWith("opencodex_tts_") && f.name.endsWith(".mp3") }
+                  ?.filter { System.currentTimeMillis() - it.lastModified() > 60_000L }
+                  ?.forEach { old -> runCatching { old.delete() } }
+              val file = File(appContext.cacheDir, "opencodex_tts_${System.currentTimeMillis()}_$i.mp3")
+              file.writeBytes(mp3Bytes)
+              file
+            }
+        if (i + 1 < chunks.size) {
+          val nextChunk = chunks[i + 1]
+          nextPrefetch = scope.async(Dispatchers.IO) {
+            synthesizeChunkWithFallbackTransport(nextChunk, voiceShortName, ratePercent)
+          }
+        }
+        try {
+          playAudioFileBlocking(
+              seq = seq,
+              messageId = messageId,
+              audioFile = tmpFile,
+              engineLabel = engineLabel,
+              usingOfflineFallback = false,
+              lastError = null,
+          )
+        } finally {
+          withContext(Dispatchers.IO) { runCatching { tmpFile.delete() } }
+        }
+      }
+      if (seq == playbackSeq.get()) {
+        _state.update {
+          if (it.speakingMessageId == messageId || it.loadingMessageId == messageId) {
+            it.copy(speakingMessageId = null, loadingMessageId = null)
+          } else it
+        }
+      }
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (err: Throwable) {
+      if (seq != playbackSeq.get()) return
+      Log.w(TAG, "Microsoft Edge Neural TTS failed", err)
+      val reason = err.message?.take(180)?.ifBlank { err.javaClass.simpleName } ?: "network error"
+
+      // Prefer any downloaded Native Offline Natural Neural voice before Android robotic TTS!
+      val downloadedOfflineKey = offlineManager.firstInstalledVoiceKey()
+      if (downloadedOfflineKey != null) {
+        val vName = offlineManager.findVoice(downloadedOfflineKey)?.displayName ?: "Offline Neural"
+        onNotice("Online TTS unavailable ($reason) — using downloaded $vName neural voice", false)
+        runOfflineNeuralPlayback(
+            seq = seq,
+            messageId = messageId,
+            fullText = fullText,
+            chunks = chunks,
+            voiceKey = downloadedOfflineKey,
+            ratePercent = ratePercent,
+            isFallbackFromOnline = true,
+            onlineFailureReason = reason,
+        )
+      } else {
+        fallbackToSystemTts(
+            seq = seq,
+            messageId = messageId,
+            text = fullText,
+            voiceShortName = voiceShortName,
+            ratePercent = ratePercent,
+            reason = reason,
+        )
+      }
+    }
   }
 
   fun stop(clearDiagnostics: Boolean = false) {
@@ -230,6 +415,7 @@ class EdgeTtsEngine(
     activeWebSocket = null
     runCatching { activeRawSocket?.close() }
     activeRawSocket = null
+    offlineManager.stopActiveSynthesis()
     releaseMediaPlayer()
     runCatching { systemTts?.stop() }
     _state.update { prev ->
@@ -312,27 +498,11 @@ class EdgeTtsEngine(
     return emptyList()
   }
 
-  private suspend fun synthesizeAllChunks(
-      text: String,
-      voiceShortName: String,
-      ratePercent: Int,
-  ): Pair<ByteArray, String> {
-    val chunks = splitIntoSpeechChunks(text, MAX_CHUNK_CHARS)
-    val merged = ByteArrayOutputStream()
-    var usedLabel = "Microsoft Edge Neural"
-    for (chunk in chunks) {
-      val (part, label) = synthesizeChunkWithFallbackTransport(chunk, voiceShortName, ratePercent)
-      merged.write(part)
-      usedLabel = label
-    }
-    return merged.toByteArray() to usedLabel
-  }
-
   /**
-   * Tries OkHttp HTTP/1.1 WebSocket first (with 403 clock-skew sync), then
-   * automatically falls back to a clean direct-TLS RFC-6455 WebSocket (zero
-   * `permessage-deflate` extension, IPv4-first socket) before ever falling back
-   * to Android local TTS.
+   * Tries clean Direct TLS RFC-6455 WebSocket FIRST (zero `permessage-deflate`,
+   * IPv4-first socket, fast 8s connect / 12s read timeout — verified sub-second
+   * against Microsoft Edge Read Aloud), then automatically falls back to OkHttp
+   * HTTP/1.1 WebSocket (10s timeout) if Direct TLS is blocked by a proxy.
    */
   private suspend fun synthesizeChunkWithFallbackTransport(
       chunk: String,
@@ -341,24 +511,24 @@ class EdgeTtsEngine(
   ): Pair<ByteArray, String> {
     var firstError: Throwable? = null
     try {
-      val audio = synthesizeViaOkHttpWithRetry(chunk, voiceShortName, ratePercent)
+      val audio = synthesizeViaRawTlsWithRetry(chunk, voiceShortName, ratePercent)
       if (audio.isNotEmpty()) return audio to "Microsoft Edge Neural"
-      firstError = IOException("OkHttp returned empty audio")
+      firstError = IOException("Direct TLS returned empty audio")
     } catch (e: Throwable) {
       firstError = e
-      Log.w(TAG, "Primary OkHttp Edge TTS transport failed (${e.message}); trying Direct TLS WebSocket")
+      Log.w(TAG, "Direct TLS Edge TTS failed (${e.message}); trying OkHttp HTTP/1.1 WebSocket")
     }
 
     return try {
-      val audio = synthesizeViaRawTlsWithRetry(chunk, voiceShortName, ratePercent)
+      val audio = synthesizeViaOkHttpWithRetry(chunk, voiceShortName, ratePercent)
       if (audio.isEmpty()) {
-        throw IOException("Direct TLS returned empty audio")
+        throw IOException("OkHttp returned empty audio")
       }
-      audio to "Microsoft Edge Neural (Direct TLS)"
+      audio to "Microsoft Edge Neural (HTTP/1.1)"
     } catch (e2: Throwable) {
-      val msg1 = firstError.message ?: firstError.javaClass.simpleName
+      val msg1 = firstError?.message ?: firstError?.javaClass?.simpleName ?: "unknown"
       val msg2 = e2.message ?: e2.javaClass.simpleName
-      throw IOException("OkHttp: $msg1 | DirectTLS: $msg2", e2)
+      throw IOException("DirectTLS: $msg1 | OkHttp: $msg2", e2)
     }
   }
 
@@ -475,7 +645,7 @@ class EdgeTtsEngine(
     activeWebSocket = ws
 
     return try {
-      withTimeout(22_000L) { deferred.await() }
+      withTimeout(10_000L) { deferred.await() }
     } finally {
       if (activeWebSocket === ws) activeWebSocket = null
       runCatching { ws.close(1000, "finished") }
@@ -524,13 +694,13 @@ class EdgeTtsEngine(
     val addresses = ipv4FirstDns.lookup(EDGE_HOST)
     val targetAddr = addresses.firstOrNull() ?: InetAddress.getByName(EDGE_HOST)
     val tcpSocket = Socket()
-    tcpSocket.soTimeout = 20_000
-    tcpSocket.connect(InetSocketAddress(targetAddr, 443), 12_000)
+    tcpSocket.soTimeout = 12_000
+    tcpSocket.connect(InetSocketAddress(targetAddr, 443), 8_000)
     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
     val socket = factory.createSocket(tcpSocket, EDGE_HOST, 443, true) as SSLSocket
     activeRawSocket = socket
     try {
-      socket.soTimeout = 20_000
+      socket.soTimeout = 12_000
       socket.startHandshake()
       if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(EDGE_HOST, socket.session)) {
         throw SSLPeerUnverifiedException("TLS hostname mismatch for $EDGE_HOST")
@@ -725,103 +895,75 @@ class EdgeTtsEngine(
     out.write(frame.toByteArray())
   }
 
-  private suspend fun playMp3Bytes(
+  /**
+   * Prepares an audio file (.mp3 or .wav) safely on Dispatchers.IO via
+   * synchronous `MediaPlayer.prepare()` (never closing a FileDescriptor before
+   * async prepare finishes, which can silently stall on MIUI/ColorOS/Samsung
+   * ROMs), then plays it to completion on the main thread.
+   */
+  private suspend fun playAudioFileBlocking(
       seq: Long,
       messageId: String,
-      cleanText: String,
-      voiceShortName: String,
-      ratePercent: Int,
-      mp3Bytes: ByteArray,
+      audioFile: File,
       engineLabel: String,
+      usingOfflineFallback: Boolean,
+      lastError: String?,
   ) {
-    val tmpFile =
+    if (seq != playbackSeq.get()) return
+    releaseMediaPlayer()
+
+    val completion = CompletableDeferred<Unit>()
+    val preparedPlayer =
         withContext(Dispatchers.IO) {
-          appContext.cacheDir
-              .listFiles { f -> f.name.startsWith("opencodex_tts_") && f.name.endsWith(".mp3") }
-              ?.forEach { old -> runCatching { old.delete() } }
-          val file = File(appContext.cacheDir, "opencodex_tts_${System.currentTimeMillis()}.mp3")
-          file.writeBytes(mp3Bytes)
-          file
+          withTimeout(8_000L) {
+            val mp = MediaPlayer()
+            try {
+              mp.setAudioAttributes(
+                  AudioAttributes.Builder()
+                      .setUsage(AudioAttributes.USAGE_MEDIA)
+                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                      .build(),
+              )
+              mp.setDataSource(audioFile.absolutePath)
+              mp.setOnCompletionListener {
+                completion.complete(Unit)
+              }
+              mp.setOnErrorListener { _, what, extra ->
+                completion.completeExceptionally(IOException("MediaPlayer error ($what/$extra)"))
+                true
+              }
+              mp.prepare()
+              mp
+            } catch (t: Throwable) {
+              runCatching { mp.reset(); mp.release() }
+              throw t
+            }
+          }
         }
 
     if (seq != playbackSeq.get()) {
-      withContext(Dispatchers.IO) { runCatching { tmpFile.delete() } }
+      runCatching { preparedPlayer.reset(); preparedPlayer.release() }
       return
     }
 
-    releaseMediaPlayer()
-    try {
-      val player =
-          MediaPlayer().apply {
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
-            // Use FileDescriptor for reliable playback across MIUI / ColorOS / Samsung ROMs
-            FileInputStream(tmpFile).use { fis -> setDataSource(fis.fd) }
-            setOnPreparedListener { mp ->
-              if (seq != playbackSeq.get()) {
-                runCatching {
-                  mp.reset()
-                  mp.release()
-                }
-                scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
-                return@setOnPreparedListener
-              }
-              _state.value =
-                  TtsPlaybackState(
-                      speakingMessageId = messageId,
-                      loadingMessageId = null,
-                      usingOfflineFallback = false,
-                      lastEngineLabel = engineLabel,
-                      lastError = null,
-                  )
-              mp.start()
-            }
-            setOnCompletionListener {
-              releaseMediaPlayer()
-              scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
-              if (seq == playbackSeq.get()) {
-                _state.update {
-                  if (it.speakingMessageId == messageId) {
-                    it.copy(speakingMessageId = null, loadingMessageId = null)
-                  } else it
-                }
-              }
-            }
-            setOnErrorListener { _, what, extra ->
-              Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
-              releaseMediaPlayer()
-              scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
-              if (seq == playbackSeq.get()) {
-                fallbackToSystemTts(
-                    seq = seq,
-                    messageId = messageId,
-                    text = cleanText,
-                    voiceShortName = voiceShortName,
-                    ratePercent = ratePercent,
-                    reason = "MediaPlayer error ($what/$extra)",
-                )
-              }
-              true
-            }
-            prepareAsync()
-          }
-      mediaPlayer = player
-    } catch (e: Exception) {
-      Log.e(TAG, "Failed to start MediaPlayer", e)
-      scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
-      if (seq == playbackSeq.get()) {
-        fallbackToSystemTts(
-            seq = seq,
-            messageId = messageId,
-            text = cleanText,
-            voiceShortName = voiceShortName,
-            ratePercent = ratePercent,
-            reason = "Audio playback error: ${e.message ?: e.javaClass.simpleName}",
+    mediaPlayer = preparedPlayer
+    _state.value =
+        TtsPlaybackState(
+            speakingMessageId = messageId,
+            loadingMessageId = null,
+            usingOfflineFallback = usingOfflineFallback,
+            lastEngineLabel = engineLabel,
+            lastError = lastError,
         )
+
+    try {
+      preparedPlayer.start()
+      completion.await()
+    } finally {
+      if (mediaPlayer === preparedPlayer) {
+        releaseMediaPlayer()
+      } else {
+        runCatching { preparedPlayer.reset(); preparedPlayer.release() }
       }
     }
   }
@@ -929,8 +1071,10 @@ class EdgeTtsEngine(
       return
     }
     var created: TextToSpeech? = null
+    val initCompleted = AtomicBoolean(false)
     created =
         TextToSpeech(appContext) { status ->
+          initCompleted.set(true)
           if (status == TextToSpeech.SUCCESS) {
             systemTtsReady = true
             if (seq == playbackSeq.get()) {
@@ -947,14 +1091,32 @@ class EdgeTtsEngine(
           }
         }
     systemTts = created
+    // Safety watchdog: never leave loadingMessageId spinning if OEM TTS init stalls.
+    scope.launch {
+      delay(5_000L)
+      if (!initCompleted.get() && seq == playbackSeq.get() && _state.value.loadingMessageId == messageId) {
+        _state.value =
+            TtsPlaybackState(
+                usingOfflineFallback = true,
+                lastEngineLabel = "TTS Init Timeout",
+                lastError = "$reason · Android TextToSpeech did not initialize within 5s",
+            )
+        onNotice("Voice playback timed out — download an Offline Neural Voice in Settings", true)
+      }
+    }
   }
 
   private fun currentAdjustedEpochSeconds(): Double =
       System.currentTimeMillis() / 1000.0 + clockSkewSeconds
 
   private fun syncClockSkewViaHead(): Boolean = runCatching {
-    val req = Request.Builder().url("https://$EDGE_HOST/").head().build()
-    httpClient.newCall(req).execute().use { resp ->
+    val headReq = Request.Builder().url("https://$EDGE_HOST/").head().build()
+    httpClient.newCall(headReq).execute().use { resp ->
+      val dateHdr = resp.header("Date")
+      if (!dateHdr.isNullOrBlank() && adjustClockSkewFromDateHeader(dateHdr)) return true
+    }
+    val getReq = Request.Builder().url("https://$EDGE_HOST/").get().build()
+    httpClient.newCall(getReq).execute().use { resp ->
       val dateHdr = resp.header("Date")
       !dateHdr.isNullOrBlank() && adjustClockSkewFromDateHeader(dateHdr)
     }

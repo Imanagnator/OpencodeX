@@ -51,6 +51,7 @@ import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.EdgeVoiceInfo
+import dev.ocodex.engine.OfflineNeuralVoice
 import dev.ocodex.ui.ChatUiState
 import dev.ocodex.ui.chat.AgentIconBadge
 import dev.ocodex.ui.chat.ConfirmDialog
@@ -138,6 +139,10 @@ fun SettingsScreen(
     onSetTtsVoice: (String) -> Unit,
     onSetTtsRatePercent: (Int) -> Unit,
     onPreviewTtsVoice: (EdgeVoiceInfo) -> Unit,
+    onPreviewOfflineTtsVoice: (OfflineNeuralVoice) -> Unit,
+    onDownloadOfflineTtsVoice: (String) -> Unit,
+    onDeleteOfflineTtsVoice: (String) -> Unit,
+    onRefreshOfflineTts: () -> Unit,
     onStopTts: () -> Unit,
     onRefreshClockPermissions: () -> Unit,
     onOpenAgentClockPanel: () -> Unit,
@@ -230,6 +235,10 @@ fun SettingsScreen(
                     onSetTtsVoice = onSetTtsVoice,
                     onSetTtsRatePercent = onSetTtsRatePercent,
                     onPreviewTtsVoice = onPreviewTtsVoice,
+                    onPreviewOfflineTtsVoice = onPreviewOfflineTtsVoice,
+                    onDownloadOfflineTtsVoice = onDownloadOfflineTtsVoice,
+                    onDeleteOfflineTtsVoice = onDeleteOfflineTtsVoice,
+                    onRefreshOfflineTts = onRefreshOfflineTts,
                     onStopTts = onStopTts,
                     onRefreshClockPermissions = onRefreshClockPermissions,
                     onOpenAgentClockPanel = {

@@ -22,7 +22,7 @@ type AttemptLog struct {
 	Attempt        int    `json:"attempt"`
 	BotID          string `json:"botId"`
 	Command        string `json:"command"`
-	Strategy       string `json:"strategy"` // explicit | playbook | error_fix | auto_adjust | bg_recovery
+	Strategy       string `json:"strategy"` // explicit | playbook | error_fix | auto_adjust | bg_recovery | verify
 	ExitCode       int    `json:"exitCode"`
 	DurationMs     int64  `json:"durationMs"`
 	ErrorSignature string `json:"errorSignature,omitempty"`
@@ -40,6 +40,7 @@ type SwarmTask struct {
 	Goal              string       `json:"goal"`
 	Dir               string       `json:"dir"`
 	Commands          []string     `json:"commands"`
+	VerifyCommand     string       `json:"verifyCommand,omitempty"`
 	AutoMatchPlaybook bool         `json:"autoMatchPlaybook"`
 	Status            string       `json:"status"` // queued | running | completed | recovered | dead_end | cancelled
 	AssignedBotID     string       `json:"assignedBotId,omitempty"`
@@ -161,6 +162,7 @@ type DispatchTaskRequest struct {
 	Goal              string   `json:"goal"`
 	Dir               string   `json:"dir,omitempty"`
 	Commands          []string `json:"commands,omitempty"`
+	VerifyCommand     string   `json:"verifyCommand,omitempty"`
 	AutoMatchPlaybook *bool    `json:"autoMatchPlaybook,omitempty"`
 	MaxRetries        int      `json:"maxRetries,omitempty"`
 	WakeOnDeadEnd     *bool    `json:"wakeOnDeadEnd,omitempty"`

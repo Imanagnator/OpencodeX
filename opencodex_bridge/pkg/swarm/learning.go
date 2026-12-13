@@ -550,6 +550,46 @@ func semanticSimilarity(goalIdx, candIdx tokenIndex) float64 {
 	return 0.65*goalCov + 0.35*candCov
 }
 
+// matchSpecificity counts how many distinct goal tokens matched the candidate
+// and whether at least one matched token is a non-generic specific token (i.e.
+// an exact/stem match on a word that is NOT solely a generic action verb like
+// "test"/"verify"/"build"/"run"). This prevents unrelated multi-word goals such
+// as "neg verify fail" from matching a "go test" Playbook on one generic verb.
+func matchSpecificity(goalIdx, candIdx tokenIndex) (matchedGoalTokens int, hasSpecificMatch bool) {
+	for _, tok := range goalIdx.tokens {
+		sc := tokenMatchScore(tok, candIdx)
+		if sc <= 0 {
+			continue
+		}
+		matchedGoalTokens++
+		isGenericVerb := len(tokenToCanonical[tok]) > 0 || len(tokenToCanonical[stemWord(tok)]) > 0
+		if !isGenericVerb && sc >= 0.90 {
+			hasSpecificMatch = true
+		}
+	}
+	return matchedGoalTokens, hasSpecificMatch
+}
+
+func hasExplicitTriggerMatch(goal string, goalIdx tokenIndex, triggers []string) bool {
+	lowGoal := strings.ToLower(strings.TrimSpace(goal))
+	if lowGoal == "" || len(triggers) == 0 {
+		return false
+	}
+	for _, raw := range triggers {
+		trig := strings.ToLower(strings.TrimSpace(raw))
+		if len(trig) < 2 {
+			continue
+		}
+		if _, ok := goalIdx.exact[trig]; ok {
+			return true
+		}
+		if strings.Contains(trig, " ") && strings.Contains(lowGoal, trig) {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchPlaybook ranks learned Playbook patterns against a plain-English goal
 // using synonym/action-verb expansion + reliability weighting, filtering out AvoidRules.
 func MatchPlaybook(goal string, playbook []PlaybookPattern, avoidRules []AvoidRule, limit int) []PlaybookPattern {
@@ -570,6 +610,9 @@ func MatchPlaybook(goal string, playbook []PlaybookPattern, avoidRules []AvoidRu
 		}
 		rawCand := make([]string, 0, len(p.Triggers)+8)
 		for _, trig := range p.Triggers {
+			if t := strings.ToLower(strings.TrimSpace(trig)); t != "" {
+				rawCand = append(rawCand, t)
+			}
 			rawCand = append(rawCand, ExtractKeywords(trig)...)
 		}
 		rawCand = append(rawCand, ExtractKeywords(p.Title)...)
@@ -582,9 +625,19 @@ func MatchPlaybook(goal string, playbook []PlaybookPattern, avoidRules []AvoidRu
 		if sim <= 0 {
 			continue
 		}
+		matchedCount, hasSpecific := matchSpecificity(goalIdx, candIdx)
+		explicitHit := hasExplicitTriggerMatch(goal, goalIdx, p.Triggers)
+		// Reject noisy 1-verb coincidental hits on multi-word goals (e.g.
+		// "neg verify fail" matching a "go test" Playbook only via "verify"~"test").
+		if len(goalIdx.tokens) >= 2 && matchedCount == 1 && !hasSpecific && !explicitHit {
+			continue
+		}
 		reliability := float64(p.SuccessCount+1) / float64(p.SuccessCount+p.FailCount+2)
 		score := sim * (0.5 + 0.5*reliability)
-		if score >= 0.22 {
+		if explicitHit && score < 0.55 {
+			score = 0.55
+		}
+		if score >= 0.34 {
 			scored = append(scored, scoredPattern{pattern: p, score: score})
 		}
 	}
@@ -613,7 +666,7 @@ type scoredRecipe struct {
 
 // MatchTechRecipes finds the most relevant structured Technical Memory recipes
 // for a goal or error signature (used to enrich Dead-End Field Reports and to
-// suggest verification checks at $0 token cost).
+// execute verified recipes at $0 token cost).
 func MatchTechRecipes(goal, errSig string, recipes []TechRecipe, limit int) []TechRecipe {
 	if len(recipes) == 0 {
 		return nil
@@ -622,15 +675,34 @@ func MatchTechRecipes(goal, errSig string, recipes []TechRecipe, limit int) []Te
 	scored := make([]scoredRecipe, 0, len(recipes))
 	for _, r := range recipes {
 		var score float64
+		errMatched := false
 		if errSig != "" && strings.EqualFold(strings.TrimSpace(r.ErrorSignature), strings.TrimSpace(errSig)) {
 			score += 0.9
+			errMatched = true
 		}
 		if len(goalIdx.tokens) > 0 {
-			candTokens := append([]string{}, r.Triggers...)
+			candTokens := make([]string, 0, len(r.Triggers)+12)
+			for _, trig := range r.Triggers {
+				if t := strings.ToLower(strings.TrimSpace(trig)); t != "" {
+					candTokens = append(candTokens, t)
+				}
+				candTokens = append(candTokens, ExtractKeywords(trig)...)
+			}
 			candTokens = append(candTokens, ExtractKeywords(r.Title+" "+r.FilePath+" "+r.Command+" "+r.VerifyCommand+" "+r.WhyNote)...)
-			score += semanticSimilarity(goalIdx, buildTokenIndex(candTokens))
+			candIdx := buildTokenIndex(candTokens)
+			sim := semanticSimilarity(goalIdx, candIdx)
+			explicitHit := hasExplicitTriggerMatch(goal, goalIdx, r.Triggers)
+			matchedCount, hasSpecific := matchSpecificity(goalIdx, candIdx)
+			if explicitHit {
+				if sim < 0.85 {
+					sim = 0.85
+				}
+				score += sim
+			} else if errMatched || !(len(goalIdx.tokens) >= 2 && matchedCount == 1 && !hasSpecific) {
+				score += sim
+			}
 		}
-		if score >= 0.25 {
+		if score >= 0.34 {
 			scored = append(scored, scoredRecipe{recipe: r, score: score})
 		}
 	}
@@ -903,7 +975,8 @@ func SuggestAdjustments(
 }
 
 type candidateStep struct {
-	Command  string
-	Strategy string
-	Note     string
+	Command       string
+	VerifyCommand string
+	Strategy      string
+	Note          string
 }
