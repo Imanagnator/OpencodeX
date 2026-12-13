@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.8.0] - 2026-12-12
+
+Copy Chat & Per-Message Actions, Microsoft Free Neural Voice TTS (300+ voices), Silent-by-Default Agent Clock Alarms, and Fixed Agent Clock Session Resume with Autonomous Same/New Session Targeting.
+
+### Added
+- **Copy Chat & Per-Message Action Bar:**
+  - Every assistant and user message now has compact Copy and Read Aloud / Stop controls directly underneath (plus Edit & Reuse on user messages and instant checkmark confirmation on copy).
+  - One-tap **Copy chat** pill right next to the session title copies the entire conversation in Markdown across all three agent modes (OpenCode, BYOAK Harness, and BYOAK Direct).
+- **Microsoft Edge Neural TTS (300+ Free Natural Voices):**
+  - Native `EdgeTtsEngine` using OkHttp WebSocket + Microsoft Edge Read Aloud neural voice synthesis (`Sec-MS-GEC` token generation, automatic HTTP 403 clock-skew recovery, Markdown-to-speech cleaning, sentence chunking, and `MediaPlayer` streaming playback).
+  - Dedicated **App Settings → Voice & Read Aloud** section with a searchable 300+ voice picker (search by language, country, voice name, or gender), live speaker preview for every voice, speech speed chips (`0.8x`, `1.0x`, `1.2x`, `1.4x`), and honest offline fallback to Android device TTS when disconnected.
+- **Silent Agent Clock Alarms by Default + Opt-In Sound Toggle:**
+  - Agent Clock alarms now fire silently by default (dedicated `opencodex_agent_clock_silent` channel with no sound or vibration) so autonomous AI automation doesn't wake the user.
+  - Added **App Settings → Agent Clock alarm sound** toggle (default OFF) backed by a separate `opencodex_agent_clock_audible` channel for users who want audible alarm ringing.
+- **Agent Clock Bot Session Automation (Same Session Default + Optional New Named Session):**
+  - Added `sessionTarget` (`same_session` default vs `new_session`) and optional `newSessionTitle` across `AgentClockStore`, the **Agent Clock** panel UI, Go bridge `ControlEvent`, `ocodex-ctl clock/job-start --session --session-title`, and BYOAK Harness `agent_clock_schedule` / `background_job` tools.
+  - Added `HarnessThreadStore` so BYOAK Harness conversations persist across Deep Sleep full app closures too.
+
+### Fixed
+- **Agent Clock Deep Sleep Session-Reset Bug:** Fixed the cold-start race condition where waking from Deep Sleep dispatched prompts before `reloadSessions()` finished populating sessions — causing OpenCode to open a brand-new session instead of resuming the AI's current session. Wake-ups now fetch fresh server sessions directly, guard `reloadSessions` during wake, restore and load the exact saved session synchronously (or create a custom-named new session when requested), and pass `explicitSessionId` directly to `sendPrompt`.
+- Fixed background OpenCode wake-ups in `OpenCodeForegroundService` to include the local bridge `/api/opencode/x/` prefix and honor `sessionTarget` / `newSessionTitle`.
+
 ## [4.7.0] - 2026-12-12
 
 Workspace Downloads, AI Agent App-Close Capacity, and the two-mode Agent Clock (Deep Sleep exact alarms + Light Sleep background job watcher) — all wired end-to-end across the Go bridge, Android AlarmManager/ForegroundService, BYOAK Harness tools, OpenCode CLI (`ocodex-ctl`), and Jetpack Compose UI.

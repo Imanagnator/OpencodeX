@@ -31,7 +31,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "4.7.0"
+var bridgeVersion = "4.8.0"
 
 func main() {
         if len(os.Args) > 1 {

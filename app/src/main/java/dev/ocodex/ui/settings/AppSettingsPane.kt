@@ -10,20 +10,30 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Alarm
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.StopCircle
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -31,18 +41,31 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentClockScheduler
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
+import dev.ocodex.engine.EdgeVoiceInfo
 import dev.ocodex.ui.ChatUiState
 import dev.ocodex.ui.chat.AgentIconBadge
 import dev.ocodex.ui.chat.SettingsSection
@@ -73,6 +96,12 @@ fun AppSettingsPane(
     onSetAgentClockMaxChain: (Int) -> Unit,
     onSetAgentClockAutoRunBackground: (Boolean) -> Unit,
     onSetAgentClockAllowFullScreen: (Boolean) -> Unit,
+    onSetAgentClockSoundEnabled: (Boolean) -> Unit,
+    onLoadTtsVoices: (Boolean) -> Unit,
+    onSetTtsVoice: (String) -> Unit,
+    onSetTtsRatePercent: (Int) -> Unit,
+    onPreviewTtsVoice: (EdgeVoiceInfo) -> Unit,
+    onStopTts: () -> Unit,
     onRefreshClockPermissions: () -> Unit,
     onOpenAgentClockPanel: () -> Unit,
     onOpenCategory: (SettingsCategory) -> Unit,
@@ -86,6 +115,7 @@ fun AppSettingsPane(
   val connColor = connInfo.state.colorFor(palette)
   val cfg = state.providerConfig
   val perms = state.clockPermissions
+  var showVoicePicker by rememberSaveable { mutableStateOf(false) }
 
   // ── Appearance / Theme ──
   SettingsSection("Theme & appearance")
@@ -212,6 +242,113 @@ fun AppSettingsPane(
         checked = cfg.agentClockAllowFullScreen,
         onCheckedChange = onSetAgentClockAllowFullScreen,
         testTag = "toggle_clock_fullscreen",
+    )
+    SettingToggleRow(
+        title = "Agent Clock alarm sound",
+        subtitle = "Off by default so AI automation wakes silently without waking you. Turn on to ring aloud.",
+        checked = cfg.agentClockSoundEnabled,
+        onCheckedChange = onSetAgentClockSoundEnabled,
+        testTag = "toggle_clock_sound",
+    )
+  }
+
+  // ── Voice & Read Aloud (Microsoft Neural TTS) ──
+  SettingsSection("Voice & Read Aloud (Microsoft Neural TTS)")
+  val activeVoice =
+      remember(state.ttsVoices, cfg.ttsVoiceShortName) {
+        state.ttsVoices.firstOrNull { it.shortName == cfg.ttsVoiceShortName }
+            ?: EdgeVoiceInfo(cfg.ttsVoiceShortName, cfg.ttsVoiceShortName, "en-US", "")
+      }
+  Column(
+      modifier =
+          Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(11.dp))
+              .background(palette.surface2)
+              .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+              .padding(horizontal = 11.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Icon(
+          Icons.AutoMirrored.Outlined.VolumeUp,
+          contentDescription = null,
+          tint = palette.accent,
+          modifier = Modifier.size(18.dp),
+      )
+      Spacer(Modifier.width(8.dp))
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+            text = activeVoice.displayName,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "${activeVoice.languageLabel} · ${state.ttsVoices.size} free Microsoft neural voices",
+            style = MonoPillStyle,
+            color = palette.muted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+      }
+      TextButton(
+          onClick = {
+            onLoadTtsVoices(false)
+            showVoicePicker = true
+          },
+          modifier = Modifier.testTag("open_tts_voice_picker"),
+      ) {
+        Text("Choose", style = MonoPillStyle, color = palette.accent, fontWeight = FontWeight.SemiBold)
+      }
+    }
+    Text(
+        text = "Speech speed",
+        style = MonoPillStyle,
+        color = palette.muted,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+      listOf(-20 to "0.8x", 0 to "1.0x", 20 to "1.2x", 40 to "1.4x").forEach { (ratePct, label) ->
+        val selected = cfg.ttsRatePercent == ratePct
+        Box(
+            modifier =
+                Modifier.clip(RoundedCornerShape(8.dp))
+                    .background(if (selected) palette.accentSoft else palette.bg)
+                    .border(1.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(8.dp))
+                    .clickable { onSetTtsRatePercent(ratePct) }
+                    .padding(horizontal = 11.dp, vertical = 6.dp)
+                    .testTag("tts_rate_$ratePct"),
+        ) {
+          Text(
+              text = label,
+              style = MonoPillStyle,
+              color = if (selected) palette.accent else palette.textDim,
+              fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+          )
+        }
+      }
+    }
+  }
+
+  if (showVoicePicker) {
+    EdgeVoicePickerDialog(
+        voices = state.ttsVoices,
+        selectedShortName = cfg.ttsVoiceShortName,
+        loading = state.ttsVoicesLoading,
+        speakingId = state.ttsSpeakingMessageId,
+        loadingId = state.ttsLoadingMessageId,
+        onRefresh = { onLoadTtsVoices(true) },
+        onSelect = { voice ->
+          onSetTtsVoice(voice.shortName)
+          showVoicePicker = false
+        },
+        onPreview = onPreviewTtsVoice,
+        onStopPreview = onStopTts,
+        onDismiss = {
+          onStopTts()
+          showVoicePicker = false
+        },
     )
   }
 
@@ -549,3 +686,205 @@ private fun themeSwatches(mode: AppThemeMode): Pair<Color, Color> =
       AppThemeMode.STUDIO -> StudioBg to StudioAccent
       AppThemeMode.SYSTEM -> Color(0xFF404040) to Color(0xFFE5E5E5)
     }
+
+@Composable
+private fun EdgeVoicePickerDialog(
+    voices: List<EdgeVoiceInfo>,
+    selectedShortName: String,
+    loading: Boolean,
+    speakingId: String?,
+    loadingId: String?,
+    onRefresh: () -> Unit,
+    onSelect: (EdgeVoiceInfo) -> Unit,
+    onPreview: (EdgeVoiceInfo) -> Unit,
+    onStopPreview: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  var query by rememberSaveable { mutableStateOf("") }
+
+  LaunchedEffect(Unit) {
+    if (voices.size < 50) onRefresh()
+  }
+
+  val filtered =
+      remember(voices, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) voices
+        else {
+          voices.filter { v ->
+            v.displayName.lowercase().contains(q) ||
+                v.shortName.lowercase().contains(q) ||
+                v.languageLabel.lowercase().contains(q) ||
+                v.locale.lowercase().contains(q) ||
+                v.gender.lowercase().contains(q)
+          }
+        }
+      }
+
+  Dialog(
+      onDismissRequest = onDismiss,
+      properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Column(
+        modifier =
+            Modifier.fillMaxWidth(0.94f)
+                .fillMaxHeight(0.84f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(16.dp))
+                .padding(14.dp),
+    ) {
+      Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+              text = "Microsoft Neural Voices",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = palette.text,
+          )
+          Text(
+              text =
+                  if (loading) "Loading 300+ free voices…"
+                  else "${filtered.size} of ${voices.size} voices · tap speaker to preview",
+              style = MonoPillStyle,
+              color = palette.muted,
+          )
+        }
+        Box(
+            modifier =
+                Modifier.size(34.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onRefresh),
+            contentAlignment = Alignment.Center,
+        ) {
+          if (loading) {
+            CircularProgressIndicator(strokeWidth = 2.dp, color = palette.accent, modifier = Modifier.size(16.dp))
+          } else {
+            Icon(Icons.Outlined.Refresh, contentDescription = "Refresh voice list", tint = palette.textDim, modifier = Modifier.size(18.dp))
+          }
+        }
+        Spacer(Modifier.width(4.dp))
+        Box(
+            modifier =
+                Modifier.size(34.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+          Icon(Icons.Outlined.Close, contentDescription = "Close voice picker", tint = palette.textDim, modifier = Modifier.size(18.dp))
+        }
+      }
+
+      Spacer(Modifier.height(10.dp))
+
+      // Search box
+      Row(
+          modifier =
+              Modifier.fillMaxWidth()
+                  .clip(RoundedCornerShape(10.dp))
+                  .background(palette.bg)
+                  .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                  .padding(horizontal = 10.dp, vertical = 9.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(Icons.Outlined.Search, contentDescription = null, tint = palette.muted, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Box(modifier = Modifier.weight(1f)) {
+          if (query.isEmpty()) {
+            Text(
+                text = "Search English, Bengali, Hindi, Japanese, Female, Male…",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.faint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+          }
+          BasicTextField(
+              value = query,
+              onValueChange = { query = it },
+              singleLine = true,
+              textStyle = TextStyle(color = palette.text, fontSize = 13.sp),
+              cursorBrush = SolidColor(palette.accent),
+              modifier = Modifier.fillMaxWidth().testTag("tts_voice_search_input"),
+          )
+        }
+        if (query.isNotEmpty()) {
+          Icon(
+              Icons.Outlined.Close,
+              contentDescription = "Clear search",
+              tint = palette.muted,
+              modifier = Modifier.size(16.dp).clickable { query = "" },
+          )
+        }
+      }
+
+      Spacer(Modifier.height(10.dp))
+
+      LazyColumn(
+          modifier = Modifier.weight(1f).fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        items(filtered, key = { it.shortName }) { voice ->
+          val active = voice.shortName == selectedShortName
+          val previewKey = "preview_${voice.shortName}"
+          val isPlaying = speakingId == previewKey
+          val isLoadingVoice = loadingId == previewKey
+
+          Row(
+              modifier =
+                  Modifier.fillMaxWidth()
+                      .clip(RoundedCornerShape(10.dp))
+                      .background(if (active) palette.accentSoft else palette.surface2)
+                      .border(1.dp, if (active) palette.accent else palette.border, RoundedCornerShape(10.dp))
+                      .clickable { onSelect(voice) }
+                      .padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text(
+                  text = voice.displayName,
+                  style = MaterialTheme.typography.bodyMedium,
+                  fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                  color = palette.text,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                  text = "${voice.languageLabel}${if (voice.gender.isNotBlank()) " · ${voice.gender}" else ""}",
+                  style = MonoPillStyle,
+                  color = palette.muted,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Box(
+                modifier =
+                    Modifier.size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (isPlaying || isLoadingVoice) palette.accentSoft else palette.bg)
+                        .border(1.dp, palette.border, CircleShape)
+                        .clickable {
+                          if (isPlaying || isLoadingVoice) onStopPreview() else onPreview(voice)
+                        },
+                contentAlignment = Alignment.Center,
+            ) {
+              when {
+                isLoadingVoice -> CircularProgressIndicator(strokeWidth = 1.8.dp, color = palette.accent, modifier = Modifier.size(14.dp))
+                isPlaying -> Icon(Icons.Outlined.StopCircle, contentDescription = "Stop preview", tint = palette.accent, modifier = Modifier.size(16.dp))
+                else -> Icon(Icons.AutoMirrored.Outlined.VolumeUp, contentDescription = "Preview voice", tint = palette.textDim, modifier = Modifier.size(16.dp))
+              }
+            }
+            if (active) {
+              Spacer(Modifier.width(6.dp))
+              Icon(Icons.Filled.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(16.dp))
+            }
+          }
+        }
+      }
+    }
+  }
+}

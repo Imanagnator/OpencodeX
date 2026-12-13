@@ -169,8 +169,10 @@ func toolDefinitions() []toolSpec {
 		{
 			Name: "agent_clock_schedule",
 			Description: "Schedule an Agent Clock alarm to wake you up later and automatically send yourself a saved prompt. " +
-				"Use sleep_mode=\"deep_sleep\" for cloud/Git/CI checks so OpencodeX can close completely and wake on time like an alarm clock. " +
-				"Use sleep_mode=\"light_sleep\" with watch_job_id when waiting on a local background job so the foreground service stays alive and wakes you the instant the job finishes (or when delay_minutes expires).",
+				"By default (session_target=\"same_session\"), it wakes and resumes THIS exact session so you continue completing your task. " +
+				"Pass session_target=\"new_session\" (with optional session_title) to spawn a separate named session for an independent scheduled task. " +
+				"Use sleep_mode=\"deep_sleep\" for cloud/Git/CI checks so OpencodeX can close completely and wake silently on time. " +
+				"Use sleep_mode=\"light_sleep\" with watch_job_id when waiting on a local background job.",
 			Schema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -178,6 +180,8 @@ func toolDefinitions() []toolSpec {
 					"prompt":           map[string]any{"type": "string", "description": "Exact prompt sent to you automatically when the Agent Clock wakes up"},
 					"label":            map[string]any{"type": "string", "description": "Short display label for the Agent Clock list"},
 					"sleep_mode":       map[string]any{"type": "string", "description": "deep_sleep (close app fully) | light_sleep (keep background job alive)"},
+					"session_target":   map[string]any{"type": "string", "description": "same_session (default: resume this session) | new_session (start a fresh separate session)"},
+					"session_title":    map[string]any{"type": "string", "description": "Optional custom session name when session_target is new_session"},
 					"watch_job_id":     map[string]any{"type": "string", "description": "Optional background job ID from background_job(action=start) to wake on completion"},
 					"close_after_wake": map[string]any{"type": "boolean", "description": "Optional hint to close/sleep again after wake-up completes"},
 				},
@@ -197,6 +201,8 @@ func toolDefinitions() []toolSpec {
 					"wake_prompt":          map[string]any{"type": "string", "description": "Optional prompt to auto-send when this background job finishes"},
 					"wake_label":           map[string]any{"type": "string", "description": "Short label shown in the Agent Clock & notification"},
 					"backup_delay_minutes": map[string]any{"type": "integer", "description": "Optional backup timer in minutes (default 15) if you also want a timed check"},
+					"session_target":       map[string]any{"type": "string", "description": "same_session (default) | new_session"},
+					"session_title":        map[string]any{"type": "string", "description": "Optional custom session title when session_target=new_session"},
 				},
 				"required": []string{"action"},
 			},
@@ -316,6 +322,16 @@ func (s *Service) toolAgentClockSchedule(in toolInput) (string, *workspace.Contr
 	if label == "" {
 		label = "Agent Clock"
 	}
+	sessionTarget := strings.ToLower(strings.TrimSpace(in.str("session_target")))
+	switch sessionTarget {
+	case "", "same", "same_session", "current", "continue":
+		sessionTarget = "same_session"
+	case "new", "new_session", "new-session", "separate", "fresh":
+		sessionTarget = "new_session"
+	default:
+		return "Error: session_target must be \"same_session\" or \"new_session\"", nil
+	}
+	sessionTitle := strings.TrimSpace(in.str("session_title"))
 	ev := workspace.ControlEvent{
 		Action:         "schedule_clock",
 		Mode:           mode,
@@ -324,11 +340,13 @@ func (s *Service) toolAgentClockSchedule(in toolInput) (string, *workspace.Contr
 		DelayMinutes:   delay,
 		JobID:          jobID,
 		CloseAfterWake: in.boolVal("close_after_wake"),
+		SessionTarget:  sessionTarget,
+		SessionTitle:   sessionTitle,
 	}
 	if s.Control != nil {
 		ev = s.Control.Publish(ev)
 	}
-	return fmt.Sprintf("Scheduled Agent Clock %q (mode=%s, delay=%dm, watch_job=%s). You may now summarize and finish your turn.", label, mode, delay, jobID), &ev
+	return fmt.Sprintf("Scheduled Agent Clock %q (mode=%s, delay=%dm, session=%s, title=%q, watch_job=%s). You may now summarize and finish your turn.", label, mode, delay, sessionTarget, sessionTitle, jobID), &ev
 }
 
 func (s *Service) toolBackgroundJob(wsRoot string, in toolInput) (string, *workspace.ControlEvent) {
@@ -360,14 +378,22 @@ func (s *Service) toolBackgroundJob(wsRoot string, in toolInput) (string, *works
 			if backup < 0 {
 				backup = 0
 			}
+			sessionTarget := strings.ToLower(strings.TrimSpace(in.str("session_target")))
+			if sessionTarget != "new_session" && sessionTarget != "new" && sessionTarget != "separate" {
+				sessionTarget = "same_session"
+			} else {
+				sessionTarget = "new_session"
+			}
 			ev := s.Control.Publish(workspace.ControlEvent{
-				Action:       "schedule_clock",
-				Mode:         "light_sleep",
-				Label:        wakeLabel,
-				Prompt:       wakePrompt,
-				DelayMinutes: backup,
-				JobID:        job.ID,
-				Command:      cmdStr,
+				Action:        "schedule_clock",
+				Mode:          "light_sleep",
+				Label:         wakeLabel,
+				Prompt:        wakePrompt,
+				DelayMinutes:  backup,
+				JobID:         job.ID,
+				Command:       cmdStr,
+				SessionTarget: sessionTarget,
+				SessionTitle:  strings.TrimSpace(in.str("session_title")),
 			})
 			ctl = &ev
 		}

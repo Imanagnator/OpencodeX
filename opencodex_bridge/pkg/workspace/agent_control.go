@@ -31,6 +31,8 @@ type ControlEvent struct {
 	OutputTail         string `json:"outputTail,omitempty"`
 	Command            string `json:"command,omitempty"`
 	CloseAfterWake     bool   `json:"closeAfterWake,omitempty"`
+	SessionTarget      string `json:"sessionTarget,omitempty"` // same_session (default) | new_session
+	SessionTitle       string `json:"sessionTitle,omitempty"`  // optional custom title when sessionTarget=new_session
 	CreatedAtMs        int64  `json:"createdAtMs"`
 }
 
@@ -415,6 +417,16 @@ func (h *ControlHub) HandleControlRequest(w http.ResponseWriter, r *http.Request
 				ev.Mode = "deep_sleep"
 			}
 		}
+		switch strings.ToLower(strings.TrimSpace(ev.SessionTarget)) {
+		case "", "same", "same_session", "current", "continue":
+			ev.SessionTarget = "same_session"
+		case "new", "new_session", "new-session", "separate", "fresh":
+			ev.SessionTarget = "new_session"
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sessionTarget must be same_session or new_session"})
+			return
+		}
+		ev.SessionTitle = strings.TrimSpace(ev.SessionTitle)
 	case "cancel_clock":
 		if strings.TrimSpace(ev.ClockID) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "clockId is required"})

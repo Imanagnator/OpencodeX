@@ -50,6 +50,8 @@ func runCtlCLI(args []string) int {
 		mode := fs.String("mode", "deep_sleep", "deep_sleep | light_sleep")
 		jobID := fs.String("job", "", "optional background job id to watch")
 		closeAfter := fs.Bool("close-after", false, "hint to close again after wake-up")
+		sessionTarget := fs.String("session", "same_session", "same_session (default) | new_session")
+		sessionTitle := fs.String("session-title", "", "optional custom title when --session new_session")
 		if err := fs.Parse(subArgs); err != nil {
 			return 2
 		}
@@ -65,6 +67,8 @@ func runCtlCLI(args []string) int {
 			"mode":           *mode,
 			"jobId":          *jobID,
 			"closeAfterWake": *closeAfter,
+			"sessionTarget":  *sessionTarget,
+			"sessionTitle":   *sessionTitle,
 		})
 	case "job-start":
 		fs := flag.NewFlagSet("job-start", flag.ContinueOnError)
@@ -73,6 +77,8 @@ func runCtlCLI(args []string) int {
 		wakePrompt := fs.String("wake-prompt", "", "prompt to auto-send when finished")
 		label := fs.String("label", "", "short label")
 		backupMin := fs.Int("backup-delay", 0, "optional backup timer in minutes")
+		sessionTarget := fs.String("session", "same_session", "same_session (default) | new_session")
+		sessionTitle := fs.String("session-title", "", "optional custom title when --session new_session")
 		if err := fs.Parse(subArgs); err != nil {
 			return 2
 		}
@@ -105,13 +111,15 @@ func runCtlCLI(args []string) int {
 					}
 				}
 				_ = postCtlJSON(baseURL+"/api/bridge/control/request", token, map[string]any{
-					"action":       "schedule_clock",
-					"mode":         "light_sleep",
-					"label":        lbl,
-					"prompt":       *wakePrompt,
-					"delayMinutes": *backupMin,
-					"jobId":        parsed.Job.ID,
-					"command":      *cmdStr,
+					"action":        "schedule_clock",
+					"mode":          "light_sleep",
+					"label":         lbl,
+					"prompt":        *wakePrompt,
+					"delayMinutes":  *backupMin,
+					"jobId":         parsed.Job.ID,
+					"command":       *cmdStr,
+					"sessionTarget": *sessionTarget,
+					"sessionTitle":  *sessionTitle,
 				})
 			}
 		}
@@ -142,8 +150,8 @@ func printCtlUsage() {
 	fmt.Println(`ocodex-ctl — OpencodeX app control, Agent Clock & background job CLI
 Usage:
   ocodex-ctl close     --reason "Task finished" [--mode full|minimize]
-  ocodex-ctl clock     --delay 10 --prompt "Check CI build" [--label "CI"] [--mode deep_sleep|light_sleep]
-  ocodex-ctl job-start --cmd "make test" [--wake-prompt "Inspect test output"] [--label "Tests"]
+  ocodex-ctl clock     --delay 10 --prompt "Check CI build" [--label "CI"] [--mode deep_sleep|light_sleep] [--session same_session|new_session] [--session-title "Nightly Audit"]
+  ocodex-ctl job-start --cmd "make test" [--wake-prompt "Inspect test output"] [--label "Tests"] [--session same_session|new_session] [--session-title "Test Run"]
   ocodex-ctl job-list
   ocodex-ctl job-kill  --id <job_id>`)
 }

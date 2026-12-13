@@ -12,6 +12,7 @@ import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentClockItem
 import dev.ocodex.engine.AgentClockPermissions
 import dev.ocodex.engine.AgentClockScheduler
+import dev.ocodex.engine.AgentClockSessionTarget
 import dev.ocodex.engine.AgentClockStatus
 import dev.ocodex.engine.AgentClockStore
 import dev.ocodex.engine.AgentClockWakeBus
@@ -22,9 +23,12 @@ import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.ByoakDirectConfig
 import dev.ocodex.engine.ByoakHarnessLogger
 import dev.ocodex.engine.ByoakHarnessProfile
+import dev.ocodex.engine.EdgeTtsEngine
+import dev.ocodex.engine.EdgeVoiceInfo
 import dev.ocodex.engine.EngineLogEntry
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
+import dev.ocodex.engine.HarnessThreadStore
 import dev.ocodex.engine.LogLevel
 import dev.ocodex.engine.OpenCodeEngineManager
 import dev.ocodex.engine.OpenCodeForegroundService
@@ -246,6 +250,11 @@ data class ChatUiState(
     val backgroundJobs: List<BackgroundJobInfo> = emptyList(),
     val clockPermissions: AgentClockPermissions = AgentClockPermissions(),
     val pendingAppClose: PendingAppCloseState? = null,
+    // v4.8.0: Microsoft Edge Neural TTS playback & 300+ voices catalog.
+    val ttsSpeakingMessageId: String? = null,
+    val ttsLoadingMessageId: String? = null,
+    val ttsVoices: List<EdgeVoiceInfo> = EdgeTtsEngine.CURATED_FALLBACK_VOICES,
+    val ttsVoicesLoading: Boolean = false,
 ) {
   val activeSession: OpenCodeSession?
     get() = sessions.firstOrNull { it.id == activeSessionId }
@@ -358,6 +367,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   val minimizeRequested: StateFlow<Boolean> = _minimizeRequested.asStateFlow()
 
   private val clockStore = AgentClockStore(appContext)
+  private val harnessThreadStore = HarnessThreadStore(appContext)
+  private val edgeTtsEngine = EdgeTtsEngine(appContext) { msg, isErr -> showToast(msg, isError = isErr) }
 
   private val apiClient =
       OpenCodeApiClient(
@@ -389,6 +400,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private var lastAutoConnectAttemptMs: Long = 0L
   private var autoConnectFailStreak: Int = 0
   private var activeWakeChainDepth: Int = 0
+  @Volatile private var activeClockWakeInProgress: Boolean = false
   private val seenControlEventIds = ConcurrentHashMap.newKeySet<String>()
   // v4.2.2 BYOAK direct chat: the in-flight client (cancel handle) — one at a time.
   private var byoakClient: ByoakDirectClient? = null
@@ -433,7 +445,15 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     val activeProfileId =
         if (savedProfiles.any { it.id == savedActiveId }) savedActiveId
         else savedProfiles.firstOrNull()?.id.orEmpty()
-    _uiState.update { it.copy(harnessProfiles = savedProfiles, activeHarnessProfileId = activeProfileId) }
+    val restoredThreads =
+        harnessThreadStore.load().filterKeys { id -> savedProfiles.any { it.id == id } }
+    _uiState.update {
+      it.copy(
+          harnessProfiles = savedProfiles,
+          activeHarnessProfileId = activeProfileId,
+          harnessThreads = restoredThreads,
+      )
+    }
 
     viewModelScope.launch {
       OpenCodeEngineManager.snapshot.collectLatest { snap ->
@@ -491,6 +511,27 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         if (pending != null) {
           executePendingAgentClockWake(pending)
         }
+      }
+    }
+
+    viewModelScope.launch {
+      edgeTtsEngine.state.collectLatest { tts ->
+        _uiState.update {
+          it.copy(
+              ttsSpeakingMessageId = tts.speakingMessageId,
+              ttsLoadingMessageId = tts.loadingMessageId,
+          )
+        }
+      }
+    }
+    viewModelScope.launch {
+      edgeTtsEngine.voices.collectLatest { list ->
+        _uiState.update { it.copy(ttsVoices = list) }
+      }
+    }
+    viewModelScope.launch {
+      edgeTtsEngine.voicesLoading.collectLatest { loading ->
+        _uiState.update { it.copy(ttsVoicesLoading = loading) }
       }
     }
 
@@ -889,22 +930,20 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun exportActiveSessionMarkdown(): String? {
-    // v4.2.2: export exactly what the user sees on screen — the OpenCode engine
-    // session in the default mode, the BYOAK direct thread in direct mode.
-    val byoak = _uiState.value.providerConfig.agentMode == AgentMode.BYOAK_DIRECT
-    val msgs =
-        if (byoak) {
-          _uiState.value.byoakMessages
-        } else {
-          _uiState.value.messages
-        }
+    val state = _uiState.value
+    val msgs = state.threadMessages
     if (msgs.isEmpty()) return null
     val title =
-        if (byoak) {
-          val cfg = _uiState.value.byoakConfig
-          "BYOAK direct chat${cfg?.let { " — ${it.displayName} · ${it.model}" } ?: ""}"
-        } else {
-          _uiState.value.activeSession?.title ?: "OpenCode session"
+        when (state.providerConfig.agentMode) {
+          AgentMode.BYOAK_HARNESS -> {
+            val prof = state.activeHarnessProfile
+            "BYOAK Harness${prof?.let { " — ${it.displayName} · ${it.model}" } ?: ""}"
+          }
+          AgentMode.BYOAK_DIRECT -> {
+            val cfg = state.byoakConfig
+            "BYOAK direct chat${cfg?.let { " — ${it.displayName} · ${it.model}" } ?: ""}"
+          }
+          AgentMode.OPENCODE -> state.activeSession?.title ?: "OpenCode session"
         }
     val body =
         msgs.joinToString("\n\n---\n\n") { m ->
@@ -915,12 +954,21 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
                   m.parts
                       .filterIsInstance<OpenCodeAssistantPart.TextPart>()
                       .joinToString("\n\n") { it.text }
-              "### OpenCode (${m.agentId})\n\n$txt"
+              "### ${m.agentId.ifBlank { "Assistant" }}\n\n$txt"
             }
             is OpenCodeMessage.LedgerNote -> "_${m.summary}_"
           }
         }
     return "# $title\n\n$body\n"
+  }
+
+  fun copyFullConversation() {
+    val md = exportActiveSessionMarkdown()
+    if (md != null) {
+      copyToClipboard("OpencodeX Chat", md, "Full chat copied")
+    } else {
+      showToast("No messages to copy yet", isError = true)
+    }
   }
 
   // ---- Server Connection & Sync ----
@@ -1017,6 +1065,12 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private suspend fun reloadSessions(selectFirstIfNone: Boolean = false) {
     val ws = _uiState.value.activeWorkspacePath
     val sessions = runCatching { apiClient.listSessions(ws) }.getOrDefault(emptyList())
+    // While an Agent Clock wake-up is explicitly resolving its target session,
+    // only refresh the sessions list — never overwrite activeSessionId out from under it.
+    if (activeClockWakeInProgress) {
+      _uiState.update { it.copy(sessions = sessions) }
+      return
+    }
     val currentActiveId = _uiState.value.activeSessionId
     val resolvedId =
         when {
@@ -1111,6 +1165,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
             drawerOpen = false,
         )
       }
+      harnessThreadStore.save(_uiState.value.harnessThreads)
       showToast("New chat started")
       return
     }
@@ -1183,7 +1238,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun sendPrompt(overrideText: String? = null) {
+  fun sendPrompt(overrideText: String? = null, explicitSessionId: String? = null) {
     val text = (overrideText ?: _uiState.value.composerText).trim()
     if (text.isEmpty()) return
     // v4.2.2: BYOAK direct mode routes the composer straight to the user's own
@@ -1229,7 +1284,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       // visible from catch{} in Kotlin).
       val sessionId =
           try {
-            ensureActiveSession()
+            explicitSessionId?.takeIf { it.isNotBlank() } ?: ensureActiveSession()
           } catch (e: Exception) {
             if (overrideText == null) {
               _uiState.update { it.copy(composerText = text) }
@@ -2038,6 +2093,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               showToast("Harness run failed: ${err.message ?: "unknown error"}", isError = true)
             }
           }
+      harnessThreadStore.save(_uiState.value.harnessThreads)
     }
   }
 
@@ -3326,6 +3382,58 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(providerConfig = it.providerConfig.copy(agentClockAllowFullScreen = allowFullScreen)) }
   }
 
+  fun setAgentClockSoundEnabled(soundEnabled: Boolean) {
+    configStore.setAgentClockSoundEnabled(soundEnabled)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(agentClockSoundEnabled = soundEnabled)) }
+    showToast(if (soundEnabled) "Agent Clock alarm sound ON" else "Agent Clock alarms set to silent")
+  }
+
+  // ── v4.8.0: Microsoft Edge Neural TTS ──
+
+  fun toggleSpeakMessage(messageId: String, text: String) {
+    val cfg = _uiState.value.providerConfig
+    edgeTtsEngine.toggleSpeak(
+        messageId = messageId,
+        rawText = text,
+        voiceShortName = cfg.ttsVoiceShortName,
+        ratePercent = cfg.ttsRatePercent,
+    )
+  }
+
+  fun stopSpeaking() {
+    edgeTtsEngine.stop()
+  }
+
+  fun loadTtsVoices(forceRefresh: Boolean = false) {
+    viewModelScope.launch {
+      edgeTtsEngine.fetchVoices(forceRefresh = forceRefresh)
+    }
+  }
+
+  fun setTtsVoice(voiceShortName: String) {
+    val clean = voiceShortName.trim().ifBlank { EdgeTtsEngine.DEFAULT_VOICE }
+    configStore.setTtsVoiceShortName(clean)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(ttsVoiceShortName = clean)) }
+    val label = _uiState.value.ttsVoices.firstOrNull { it.shortName == clean }?.displayName ?: clean
+    showToast("Voice set to $label")
+  }
+
+  fun setTtsRatePercent(ratePercent: Int) {
+    val clamped = ratePercent.coerceIn(-40, 60)
+    configStore.setTtsRatePercent(clamped)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(ttsRatePercent = clamped)) }
+  }
+
+  fun previewTtsVoice(voice: EdgeVoiceInfo) {
+    val rate = _uiState.value.providerConfig.ttsRatePercent
+    edgeTtsEngine.speak(
+        messageId = "preview_${voice.shortName}",
+        rawText = "Hello! I am ${voice.displayName.substringBefore(' ')}, ready to read your OpencodeX chats aloud.",
+        voiceShortName = voice.shortName,
+        ratePercent = rate,
+    )
+  }
+
   fun refreshAgentClockPermissions() {
     val perms = AgentClockScheduler.inspectPermissions(appContext)
     _uiState.update { it.copy(clockPermissions = perms) }
@@ -3408,6 +3516,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       prompt: String,
       delayMinutes: Int,
       sleepMode: AgentSleepMode,
+      sessionTarget: AgentClockSessionTarget = AgentClockSessionTarget.SAME_SESSION,
+      newSessionTitle: String = "",
       watchCommand: String = "",
       watchJobId: String = "",
       closeAfterWake: Boolean = false,
@@ -3482,6 +3592,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               sleepMode = sleepMode,
               targetAgentMode = cfg.agentMode,
               targetSessionId = _uiState.value.activeSessionId.orEmpty(),
+              sessionTarget = sessionTarget,
+              newSessionTitle = newSessionTitle.trim(),
               targetHarnessProfileId = _uiState.value.activeHarnessProfileId,
               workspacePath = ws,
               watchJobId = resolvedJobId,
@@ -3589,47 +3701,179 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
     activeWakeChainDepth = item.chainDepth
     val effectivePrompt = pending.promptOverride?.takeIf { it.isNotBlank() } ?: item.prompt
-    ByoakHarnessLogger.info("Agent Clock woke UI: \"${item.label}\" (chain=${item.chainDepth}, mode=${item.targetAgentMode.wireValue})")
+    ByoakHarnessLogger.info(
+        "Agent Clock woke UI: \"${item.label}\" (chain=${item.chainDepth}, mode=${item.targetAgentMode.wireValue}, sessionTarget=${item.sessionTarget.wireValue}, targetSessionId=${item.targetSessionId.ifBlank { "none" }})",
+    )
     showToast("Agent Clock woke: ${item.label}")
 
     viewModelScope.launch {
-      // Switch workspace & agent mode to match the clock target.
-      if (item.workspacePath.isNotBlank() && File(item.workspacePath).isDirectory) {
-        if (_uiState.value.activeWorkspacePath != item.workspacePath) {
-          configStore.setActiveWorkspace(item.workspacePath)
-          _uiState.update { it.copy(activeWorkspacePath = item.workspacePath) }
-        }
-      }
-      if (item.targetAgentMode != _uiState.value.providerConfig.agentMode) {
-        setAgentMode(item.targetAgentMode)
-      }
-      if (item.targetAgentMode == AgentMode.BYOAK_HARNESS && item.targetHarnessProfileId.isNotBlank()) {
-        if (_uiState.value.harnessProfiles.any { it.id == item.targetHarnessProfileId }) {
-          setActiveHarnessProfile(item.targetHarnessProfileId)
-        }
-      }
+      activeClockWakeInProgress = true
+      try {
+        // Switch workspace & agent mode to match the clock target.
+        val resolvedWs =
+            if (item.workspacePath.isNotBlank() && File(item.workspacePath).isDirectory) {
+              if (_uiState.value.activeWorkspacePath != item.workspacePath) {
+                configStore.setActiveWorkspace(item.workspacePath)
+                _uiState.update { it.copy(activeWorkspacePath = item.workspacePath) }
+              }
+              item.workspacePath
+            } else {
+              _uiState.value.activeWorkspacePath.ifBlank {
+                RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath
+              }
+            }
 
-      // Wait for local OpenCode engine to become ready if needed (up to 45s)
-      if (item.targetAgentMode == AgentMode.OPENCODE && !_uiState.value.isServerConnected) {
-        if (OpenCodeEngineManager.snapshot.value.state !is EngineState.Starting) {
-          startLocalEngine()
+        if (item.targetAgentMode != _uiState.value.providerConfig.agentMode) {
+          setAgentMode(item.targetAgentMode)
         }
-        val deadline = System.currentTimeMillis() + 45_000L
-        while (!_uiState.value.isServerConnected && System.currentTimeMillis() < deadline) {
-          delay(400L)
+        if (item.targetAgentMode == AgentMode.BYOAK_HARNESS && item.targetHarnessProfileId.isNotBlank()) {
+          if (_uiState.value.harnessProfiles.any { it.id == item.targetHarnessProfileId }) {
+            setActiveHarnessProfile(item.targetHarnessProfileId)
+          }
         }
-        if (!_uiState.value.isServerConnected) {
-          clockStore.updateStatus(item.id, AgentClockStatus.FAILED, "OpenCode engine did not connect in time")
-          showToast("Agent Clock could not connect to OpenCode engine", isError = true)
-          return@launch
-        }
-        if (item.targetSessionId.isNotBlank() && _uiState.value.sessions.any { it.id == item.targetSessionId }) {
-          selectSession(item.targetSessionId)
-        }
-      }
 
-      clockStore.updateStatus(item.id, AgentClockStatus.COMPLETED, "Woke & sent prompt: ${effectivePrompt.take(120)}")
-      sendPrompt(overrideText = "[Agent Clock · ${item.label}]\n$effectivePrompt")
+        val wakeMessageText = "[Agent Clock · ${item.label}]\n$effectivePrompt"
+
+        when (item.targetAgentMode) {
+          AgentMode.OPENCODE -> {
+            // Wait for local or remote OpenCode engine to become ready (up to 45s)
+            if (!_uiState.value.isServerConnected) {
+              if (OpenCodeEngineManager.snapshot.value.state !is EngineState.Starting) {
+                startLocalEngine()
+              }
+              val deadline = System.currentTimeMillis() + 45_000L
+              while (!_uiState.value.isServerConnected && System.currentTimeMillis() < deadline) {
+                delay(350L)
+              }
+              if (!_uiState.value.isServerConnected) {
+                clockStore.updateStatus(item.id, AgentClockStatus.FAILED, "OpenCode engine did not connect in time")
+                showToast("Agent Clock could not connect to OpenCode engine", isError = true)
+                return@launch
+              }
+            }
+
+            // Always fetch fresh sessions directly from server so cold-start
+            // wakes NEVER race with reloadSessions() or accidentally create a new session!
+            val freshSessions = runCatching { apiClient.listSessions(resolvedWs) }.getOrDefault(_uiState.value.sessions)
+
+            val resolvedSessionId: String =
+                if (item.sessionTarget == AgentClockSessionTarget.NEW_SESSION) {
+                  val customTitle =
+                      item.newSessionTitle.trim().ifBlank { item.label.ifBlank { "Agent Clock" } }
+                  val created =
+                      runCatching {
+                        apiClient.createSession(
+                            directory = resolvedWs,
+                            title = customTitle,
+                            agentId = _uiState.value.selectedAgentId,
+                            modelRef = _uiState.value.selectedModelRef,
+                        )
+                      }.getOrElse { err ->
+                        clockStore.updateStatus(item.id, AgentClockStatus.FAILED, "Could not create wake session: ${err.message}")
+                        showToast("Agent Clock failed to create new session", isError = true)
+                        return@launch
+                      }
+                  _uiState.update { st ->
+                    st.copy(
+                        sessions = listOf(created) + freshSessions.filterNot { it.id == created.id },
+                        activeSessionId = created.id,
+                        messages = emptyList(),
+                        sessionDiffs = emptyList(),
+                        isSessionBusy = false,
+                    )
+                  }
+                  created.id
+                } else {
+                  // SAME_SESSION (default): resume the AI's exact saved session!
+                  val exactMatch =
+                      item.targetSessionId.takeIf { id -> id.isNotBlank() && freshSessions.any { it.id == id } }
+                  val targetId =
+                      exactMatch
+                          ?: item.targetSessionId.takeIf { it.isNotBlank() }
+                          ?: freshSessions.firstOrNull()?.id
+                  if (targetId != null) {
+                    val targetSession = freshSessions.firstOrNull { it.id == targetId }
+                    _uiState.update { st ->
+                      st.copy(
+                          sessions = freshSessions,
+                          activeSessionId = targetId,
+                          selectedAgentId = targetSession?.agentId ?: st.selectedAgentId,
+                          selectedModelRef = targetSession?.modelRef ?: st.selectedModelRef,
+                          isSessionBusy = false,
+                      )
+                    }
+                    // Await loading prior messages synchronously so the resumed thread renders cleanly
+                    reloadMessages(targetId)
+                    targetId
+                  } else {
+                    val created =
+                        apiClient.createSession(
+                            directory = resolvedWs,
+                            title = item.label.ifBlank { "Agent Clock" },
+                            agentId = _uiState.value.selectedAgentId,
+                            modelRef = _uiState.value.selectedModelRef,
+                        )
+                    _uiState.update { st ->
+                      st.copy(
+                          sessions = listOf(created) + freshSessions,
+                          activeSessionId = created.id,
+                          messages = emptyList(),
+                          sessionDiffs = emptyList(),
+                      )
+                    }
+                    created.id
+                  }
+                }
+
+            clockStore.updateStatus(
+                item.id,
+                AgentClockStatus.COMPLETED,
+                "Woke (${item.sessionTarget.displayName}) & sent: ${effectivePrompt.take(110)}",
+            )
+            sendPrompt(overrideText = wakeMessageText, explicitSessionId = resolvedSessionId)
+          }
+          AgentMode.BYOAK_HARNESS -> {
+            if (item.sessionTarget == AgentClockSessionTarget.NEW_SESSION) {
+              val pid = _uiState.value.activeHarnessProfileId
+              val note =
+                  item.newSessionTitle.trim().takeIf { it.isNotBlank() }?.let {
+                    listOf(
+                        OpenCodeMessage.LedgerNote(
+                            id = "clk_session_${System.currentTimeMillis()}",
+                            sessionID = pid,
+                            kind = "agent_clock",
+                            summary = "Agent Clock session · $it",
+                            createdAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                  } ?: emptyList()
+              if (pid.isNotBlank()) {
+                _uiState.update { it.copy(harnessThreads = it.harnessThreads + (pid to note)) }
+                harnessThreadStore.save(_uiState.value.harnessThreads)
+              }
+            }
+            clockStore.updateStatus(
+                item.id,
+                AgentClockStatus.COMPLETED,
+                "Woke (${item.sessionTarget.displayName}) & sent: ${effectivePrompt.take(110)}",
+            )
+            sendPrompt(overrideText = wakeMessageText)
+          }
+          AgentMode.BYOAK_DIRECT -> {
+            if (item.sessionTarget == AgentClockSessionTarget.NEW_SESSION) {
+              _uiState.update { it.copy(byoakMessages = emptyList()) }
+            }
+            clockStore.updateStatus(
+                item.id,
+                AgentClockStatus.COMPLETED,
+                "Woke (${item.sessionTarget.displayName}) & sent: ${effectivePrompt.take(110)}",
+            )
+            sendPrompt(overrideText = wakeMessageText)
+          }
+        }
+      } finally {
+        activeClockWakeInProgress = false
+      }
     }
   }
 
@@ -3681,6 +3925,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               prompt = ev.prompt,
               delayMinutes = ev.delayMinutes,
               sleepMode = mode,
+              sessionTarget = AgentClockSessionTarget.fromWire(ev.sessionTarget),
+              newSessionTitle = ev.sessionTitle,
               watchCommand = ev.command,
               watchJobId = ev.jobId,
               closeAfterWake = ev.closeAfterWake,
@@ -3728,6 +3974,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   override fun onCleared() {
+    edgeTtsEngine.release()
     disconnectSse()
     stopControlEventStream()
     appCloseCountdownJob?.cancel()

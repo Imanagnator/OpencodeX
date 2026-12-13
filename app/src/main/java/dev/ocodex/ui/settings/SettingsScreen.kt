@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
+import dev.ocodex.engine.EdgeVoiceInfo
 import dev.ocodex.ui.ChatUiState
 import dev.ocodex.ui.chat.AgentIconBadge
 import dev.ocodex.ui.chat.ConfirmDialog
@@ -132,6 +133,12 @@ fun SettingsScreen(
     onSetAgentClockMaxChain: (Int) -> Unit,
     onSetAgentClockAutoRunBackground: (Boolean) -> Unit,
     onSetAgentClockAllowFullScreen: (Boolean) -> Unit,
+    onSetAgentClockSoundEnabled: (Boolean) -> Unit,
+    onLoadTtsVoices: (Boolean) -> Unit,
+    onSetTtsVoice: (String) -> Unit,
+    onSetTtsRatePercent: (Int) -> Unit,
+    onPreviewTtsVoice: (EdgeVoiceInfo) -> Unit,
+    onStopTts: () -> Unit,
     onRefreshClockPermissions: () -> Unit,
     onOpenAgentClockPanel: () -> Unit,
 ) {
@@ -218,6 +225,12 @@ fun SettingsScreen(
                     onSetAgentClockMaxChain = onSetAgentClockMaxChain,
                     onSetAgentClockAutoRunBackground = onSetAgentClockAutoRunBackground,
                     onSetAgentClockAllowFullScreen = onSetAgentClockAllowFullScreen,
+                    onSetAgentClockSoundEnabled = onSetAgentClockSoundEnabled,
+                    onLoadTtsVoices = onLoadTtsVoices,
+                    onSetTtsVoice = onSetTtsVoice,
+                    onSetTtsRatePercent = onSetTtsRatePercent,
+                    onPreviewTtsVoice = onPreviewTtsVoice,
+                    onStopTts = onStopTts,
                     onRefreshClockPermissions = onRefreshClockPermissions,
                     onOpenAgentClockPanel = {
                       onDismiss()

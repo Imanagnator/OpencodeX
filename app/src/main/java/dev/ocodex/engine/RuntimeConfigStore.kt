@@ -39,6 +39,9 @@ class RuntimeConfigStore(context: Context) {
           agentClockMaxChain = prefs.getInt(KEY_AGENT_CLOCK_MAX_CHAIN, 3).coerceIn(1, 10),
           agentClockAutoRunBackground = prefs.getBoolean(KEY_AGENT_CLOCK_AUTO_BG, true),
           agentClockAllowFullScreen = prefs.getBoolean(KEY_AGENT_CLOCK_FULL_SCREEN, true),
+          agentClockSoundEnabled = prefs.getBoolean(KEY_AGENT_CLOCK_SOUND, false),
+          ttsVoiceShortName = prefs.getString(KEY_TTS_VOICE, EdgeTtsEngine.DEFAULT_VOICE).orEmpty().ifBlank { EdgeTtsEngine.DEFAULT_VOICE },
+          ttsRatePercent = prefs.getInt(KEY_TTS_RATE_PERCENT, 0).coerceIn(-40, 60),
       )
 
   fun save(config: ProviderConfig) {
@@ -68,6 +71,9 @@ class RuntimeConfigStore(context: Context) {
         .putInt(KEY_AGENT_CLOCK_MAX_CHAIN, config.agentClockMaxChain.coerceIn(1, 10))
         .putBoolean(KEY_AGENT_CLOCK_AUTO_BG, config.agentClockAutoRunBackground)
         .putBoolean(KEY_AGENT_CLOCK_FULL_SCREEN, config.agentClockAllowFullScreen)
+        .putBoolean(KEY_AGENT_CLOCK_SOUND, config.agentClockSoundEnabled)
+        .putString(KEY_TTS_VOICE, config.ttsVoiceShortName.trim().ifBlank { EdgeTtsEngine.DEFAULT_VOICE })
+        .putInt(KEY_TTS_RATE_PERCENT, config.ttsRatePercent.coerceIn(-40, 60))
         .apply()
   }
 
@@ -125,6 +131,18 @@ class RuntimeConfigStore(context: Context) {
 
   fun setAgentClockAllowFullScreen(allowFullScreen: Boolean) {
     prefs.edit().putBoolean(KEY_AGENT_CLOCK_FULL_SCREEN, allowFullScreen).apply()
+  }
+
+  fun setAgentClockSoundEnabled(soundEnabled: Boolean) {
+    prefs.edit().putBoolean(KEY_AGENT_CLOCK_SOUND, soundEnabled).apply()
+  }
+
+  fun setTtsVoiceShortName(voiceShortName: String) {
+    prefs.edit().putString(KEY_TTS_VOICE, voiceShortName.trim().ifBlank { EdgeTtsEngine.DEFAULT_VOICE }).apply()
+  }
+
+  fun setTtsRatePercent(ratePercent: Int) {
+    prefs.edit().putInt(KEY_TTS_RATE_PERCENT, ratePercent.coerceIn(-40, 60)).apply()
   }
 
   // ── v4.4.0: BYOAK agent-harness profiles ──
@@ -255,5 +273,8 @@ class RuntimeConfigStore(context: Context) {
     private const val KEY_AGENT_CLOCK_MAX_CHAIN = "agent_clock_max_chain"
     private const val KEY_AGENT_CLOCK_AUTO_BG = "agent_clock_auto_run_bg"
     private const val KEY_AGENT_CLOCK_FULL_SCREEN = "agent_clock_full_screen"
+    private const val KEY_AGENT_CLOCK_SOUND = "agent_clock_sound_enabled"
+    private const val KEY_TTS_VOICE = "tts_voice_short_name"
+    private const val KEY_TTS_RATE_PERCENT = "tts_rate_percent"
   }
 }

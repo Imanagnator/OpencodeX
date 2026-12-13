@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ocodex.engine.AgentClockItem
+import dev.ocodex.engine.AgentClockSessionTarget
 import dev.ocodex.engine.AgentClockStatus
 import dev.ocodex.engine.AgentSleepMode
 import dev.ocodex.opencode.BackgroundJobInfo
@@ -91,6 +92,8 @@ fun AgentClockPanel(
         prompt: String,
         delayMinutes: Int,
         sleepMode: AgentSleepMode,
+        sessionTarget: AgentClockSessionTarget,
+        newSessionTitle: String,
         watchCommand: String,
         sleepImmediately: Boolean,
     ) -> Unit,
@@ -106,10 +109,13 @@ fun AgentClockPanel(
   var label by rememberSaveable { mutableStateOf("") }
   var prompt by rememberSaveable { mutableStateOf("") }
   var sleepModeWire by rememberSaveable { mutableStateOf(AgentSleepMode.DEEP_SLEEP.wireValue) }
+  var sessionTargetWire by rememberSaveable { mutableStateOf(AgentClockSessionTarget.SAME_SESSION.wireValue) }
+  var newSessionTitle by rememberSaveable { mutableStateOf("") }
   var delayText by rememberSaveable { mutableStateOf("10") }
   var watchCommand by rememberSaveable { mutableStateOf("") }
 
   val sleepMode = AgentSleepMode.fromWire(sleepModeWire)
+  val sessionTarget = AgentClockSessionTarget.fromWire(sessionTargetWire)
   val scheduledClocks = state.agentClocks.filter { it.status == AgentClockStatus.SCHEDULED }
   val historyClocks = state.agentClocks.filter { it.status != AgentClockStatus.SCHEDULED }
   val runningJobs = state.backgroundJobs.filter { it.isRunning }
@@ -308,6 +314,43 @@ fun AgentClockPanel(
           )
         }
 
+        // Wake-up session automation target (Same session default vs New custom-named session)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+              text = "Wake-up session",
+              style = MonoCaptionStyle,
+              color = palette.textDim,
+          )
+          Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            SleepModeChip(
+                title = "This session",
+                subtitle = "Default · continue task",
+                selected = sessionTarget == AgentClockSessionTarget.SAME_SESSION,
+                onClick = { sessionTargetWire = AgentClockSessionTarget.SAME_SESSION.wireValue },
+                modifier = Modifier.weight(1f).testTag("clock_session_same"),
+            )
+            SleepModeChip(
+                title = "New session",
+                subtitle = "Separate bot task",
+                selected = sessionTarget == AgentClockSessionTarget.NEW_SESSION,
+                onClick = { sessionTargetWire = AgentClockSessionTarget.NEW_SESSION.wireValue },
+                modifier = Modifier.weight(1f).testTag("clock_session_new"),
+            )
+          }
+          if (sessionTarget == AgentClockSessionTarget.NEW_SESSION) {
+            ClockTextField(
+                value = newSessionTitle,
+                onValueChange = { newSessionTitle = it },
+                placeholder = "Custom session name (optional, e.g. Nightly CI Audit)",
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("clock_new_session_title_input"),
+            )
+          }
+        }
+
         // Delay quick presets + numeric minutes field
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
           Text(
@@ -390,11 +433,14 @@ fun AgentClockPanel(
                     prompt.trim(),
                     parsedMinutes,
                     sleepMode,
+                    sessionTarget,
+                    newSessionTitle.trim(),
                     watchCommand.trim(),
                     false,
                 )
                 label = ""
                 prompt = ""
+                newSessionTitle = ""
                 watchCommand = ""
               },
               enabled = canSubmit,
@@ -409,11 +455,14 @@ fun AgentClockPanel(
                     prompt.trim(),
                     parsedMinutes,
                     sleepMode,
+                    sessionTarget,
+                    newSessionTitle.trim(),
                     watchCommand.trim(),
                     true,
                 )
                 label = ""
                 prompt = ""
+                newSessionTitle = ""
                 watchCommand = ""
               },
               enabled = canSubmit,
@@ -579,8 +628,15 @@ private fun ScheduledClockCard(
           color = palette.accent,
       )
     }
+    val sessionNote =
+        if (item.sessionTarget == AgentClockSessionTarget.NEW_SESSION) {
+          val custom = item.newSessionTitle.trim()
+          if (custom.isNotEmpty()) "new session \"$custom\"" else "new session"
+        } else {
+          "same session"
+        }
     Text(
-        text = "${item.sleepMode.displayName} · ${item.targetAgentMode.wireValue} · chain ${item.chainDepth}/$maxChain",
+        text = "${item.sleepMode.displayName} · $sessionNote · chain ${item.chainDepth}/$maxChain",
         style = MonoCaptionStyle,
         color = palette.muted,
     )

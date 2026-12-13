@@ -155,3 +155,49 @@ func TestControlHubValidationAndPendingDrain(t *testing.T) {
 		t.Fatalf("unexpected drained events: %+v", out.Events)
 	}
 }
+
+func TestControlHubScheduleClockSessionTarget(t *testing.T) {
+	home := t.TempDir()
+	ws := filepath.Join(home, "workspace")
+	_ = os.MkdirAll(ws, 0o755)
+	hub := NewControlHub(&Service{HomeDir: home, WorkspaceDir: ws})
+
+	// Default sessionTarget should normalize to same_session
+	reqSame := httptest.NewRequest(http.MethodPost, "/api/bridge/control/request",
+		strings.NewReader(`{"action":"schedule_clock","delayMinutes":10,"prompt":"Continue work"}`))
+	recSame := httptest.NewRecorder()
+	hub.HandleControlRequest(recSame, reqSame)
+	if recSame.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same_session default, got %d: %s", recSame.Code, recSame.Body.String())
+	}
+
+	// Explicit new_session + custom title
+	reqNew := httptest.NewRequest(http.MethodPost, "/api/bridge/control/request",
+		strings.NewReader(`{"action":"schedule_clock","delayMinutes":15,"prompt":"Audit repo","sessionTarget":"new_session","sessionTitle":"Nightly Audit"}`))
+	recNew := httptest.NewRecorder()
+	hub.HandleControlRequest(recNew, reqNew)
+	if recNew.Code != http.StatusOK {
+		t.Fatalf("expected 200 for new_session, got %d: %s", recNew.Code, recNew.Body.String())
+	}
+
+	// Invalid sessionTarget rejected with 400
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/bridge/control/request",
+		strings.NewReader(`{"action":"schedule_clock","delayMinutes":5,"prompt":"X","sessionTarget":"bogus"}`))
+	recBad := httptest.NewRecorder()
+	hub.HandleControlRequest(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid sessionTarget, got %d", recBad.Code)
+	}
+
+	events := hub.DrainPending()
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(events))
+	}
+	if events[0].SessionTarget != "same_session" {
+		t.Fatalf("expected default same_session, got %q", events[0].SessionTarget)
+	}
+	if events[1].SessionTarget != "new_session" || events[1].SessionTitle != "Nightly Audit" {
+		t.Fatalf("unexpected new_session event: %+v", events[1])
+	}
+}
+

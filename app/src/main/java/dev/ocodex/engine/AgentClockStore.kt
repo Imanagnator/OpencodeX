@@ -32,6 +32,20 @@ enum class AgentClockStatus(val wireValue: String) {
   }
 }
 
+enum class AgentClockSessionTarget(val wireValue: String, val displayName: String) {
+  SAME_SESSION("same_session", "Same session"),
+  NEW_SESSION("new_session", "New session"),
+  ;
+
+  companion object {
+    fun fromWire(value: String?): AgentClockSessionTarget =
+        when (value?.trim()?.lowercase()) {
+          "new", "new_session", "new-session", "separate", "fresh" -> NEW_SESSION
+          else -> SAME_SESSION
+        }
+  }
+}
+
 data class AgentClockItem(
     val id: String,
     val label: String,
@@ -41,6 +55,8 @@ data class AgentClockItem(
     val sleepMode: AgentSleepMode,
     val targetAgentMode: AgentMode,
     val targetSessionId: String = "",
+    val sessionTarget: AgentClockSessionTarget = AgentClockSessionTarget.SAME_SESSION,
+    val newSessionTitle: String = "",
     val targetHarnessProfileId: String = "",
     val workspacePath: String = "",
     val watchJobId: String = "",
@@ -80,6 +96,8 @@ class AgentClockStore(context: Context) {
               sleepMode = AgentSleepMode.fromWire(o.optString("sleepMode")),
               targetAgentMode = AgentMode.fromWire(o.optString("targetAgentMode")),
               targetSessionId = o.optString("targetSessionId"),
+              sessionTarget = AgentClockSessionTarget.fromWire(o.optString("sessionTarget")),
+              newSessionTitle = o.optString("newSessionTitle"),
               targetHarnessProfileId = o.optString("targetHarnessProfileId"),
               workspacePath = o.optString("workspacePath"),
               watchJobId = o.optString("watchJobId"),
@@ -112,6 +130,8 @@ class AgentClockStore(context: Context) {
               .put("sleepMode", item.sleepMode.wireValue)
               .put("targetAgentMode", item.targetAgentMode.wireValue)
               .put("targetSessionId", item.targetSessionId)
+              .put("sessionTarget", item.sessionTarget.wireValue)
+              .put("newSessionTitle", item.newSessionTitle)
               .put("targetHarnessProfileId", item.targetHarnessProfileId)
               .put("workspacePath", item.workspacePath)
               .put("watchJobId", item.watchJobId)

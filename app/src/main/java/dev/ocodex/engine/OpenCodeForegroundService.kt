@@ -111,7 +111,12 @@ class OpenCodeForegroundService : Service() {
     // 2. Fire the alarm-clock notification with full-screen wake intent (wakes the
     // screen over lock screen when locked, or pops a heads-up alert when active).
     val notifId = CLOCK_NOTIFICATION_ID_BASE + (AgentClockScheduler.requestCodeFor(clockId) % 500)
-    postAgentClockAlarmNotification(item, notifId, cfg.agentClockAllowFullScreen)
+    postAgentClockAlarmNotification(
+        item = item,
+        notifId = notifId,
+        allowFullScreen = cfg.agentClockAllowFullScreen,
+        soundEnabled = cfg.agentClockSoundEnabled,
+    )
 
     // 3. If the screen is OFF or optional "Display over other apps" is granted,
     // bring MainActivity to the foreground directly.
@@ -158,7 +163,7 @@ class OpenCodeForegroundService : Service() {
         onSuccess = { summary ->
           val clean = summary.trim().ifBlank { "Completed wake check." }.take(280)
           store.updateStatus(clockId, AgentClockStatus.COMPLETED, clean)
-          postAgentClockResultNotification(item, notifId, clean, isError = false)
+          postAgentClockResultNotification(item, notifId, clean, isError = false, soundEnabled = cfg.agentClockSoundEnabled)
           if (item.closeAfterWake && cfg.allowAgentAppClose) {
             OpenCodeEngineManager.stopEngine()
             releaseWakeLock()
@@ -171,7 +176,7 @@ class OpenCodeForegroundService : Service() {
         onFailure = { err ->
           val msg = err.message ?: "Wake prompt failed"
           store.updateStatus(clockId, AgentClockStatus.FAILED, msg.take(240))
-          postAgentClockResultNotification(item, notifId, msg, isError = true)
+          postAgentClockResultNotification(item, notifId, msg, isError = true, soundEnabled = cfg.agentClockSoundEnabled)
           updateOngoingNotification("Agent Clock failed: ${item.label}")
         },
     )
@@ -245,12 +250,28 @@ class OpenCodeForegroundService : Service() {
         val running = OpenCodeEngineManager.snapshot.value.state as? EngineState.Running
         val baseUrl = cfg.remoteServerUrl.trim().ifBlank { running?.url ?: "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}" }
         val token = running?.authToken ?: OpenCodeEngineManager.currentBridgeToken()
-        val api = OpenCodeApiClient(baseUrlProvider = { baseUrl }, authTokenProvider = { token.ifBlank { null } })
+        val isLocal = cfg.remoteServerUrl.isBlank()
+        val api =
+            OpenCodeApiClient(
+                baseUrlProvider = { baseUrl },
+                authTokenProvider = { token.ifBlank { null } },
+                useBridgePrefixProvider = { isLocal },
+                basicPasswordProvider = { cfg.remoteServerPassword.ifBlank { null } },
+            )
         val ws = item.workspacePath.ifBlank { RuntimeEnvironment.defaultWorkspaceDir(applicationContext).absolutePath }
         runBlocking {
           val sid =
-              item.targetSessionId.takeIf { it.isNotBlank() }
-                  ?: api.createSession(title = "Agent Clock · ${item.label.take(30)}", directory = ws).id
+              if (item.sessionTarget == AgentClockSessionTarget.NEW_SESSION) {
+                val customTitle = item.newSessionTitle.trim().ifBlank { "Agent Clock · ${item.label.take(36)}" }
+                api.createSession(title = customTitle, directory = ws).id
+              } else {
+                val sessions = runCatching { api.listSessions(ws) }.getOrDefault(emptyList())
+                val matched = item.targetSessionId.takeIf { id -> id.isNotBlank() && sessions.any { it.id == id } }
+                matched
+                    ?: item.targetSessionId.takeIf { it.isNotBlank() }
+                    ?: sessions.firstOrNull()?.id
+                    ?: api.createSession(title = "Agent Clock · ${item.label.take(36)}", directory = ws).id
+              }
           api.sendPrompt(sid, prompt, ws)
           "Prompt dispatched to OpenCode session ($sid)."
         }
@@ -311,17 +332,33 @@ class OpenCodeForegroundService : Service() {
   private fun ensureAlarmNotificationChannel() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-      val alarmSound =
-          RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-              ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-      val channel =
+      // Silent channel (DEFAULT): wakes screen / fires full-screen automation without ringing or waking the user.
+      val silentChannel =
           NotificationChannel(
-                  CLOCK_CHANNEL_ID,
-                  "Agent Clock Alarms",
+                  CLOCK_CHANNEL_SILENT_ID,
+                  "Agent Clock (Silent Automation)",
                   NotificationManager.IMPORTANCE_HIGH,
               )
               .apply {
-                description = "Wakes OpencodeX to run scheduled AI checks and background job completions"
+                description = "Silent wake-ups for autonomous AI Agent Clock automation"
+                enableVibration(false)
+                setSound(null, null)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+              }
+      nm.createNotificationChannel(silentChannel)
+
+      // Opt-in audible alarm channel: only used when user enables Agent Clock alarm sound in App Settings.
+      val alarmSound =
+          RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+              ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val audibleChannel =
+          NotificationChannel(
+                  CLOCK_CHANNEL_AUDIBLE_ID,
+                  "Agent Clock Alarms (Sound On)",
+                  NotificationManager.IMPORTANCE_HIGH,
+              )
+              .apply {
+                description = "Audible alarm-clock wake-ups when Agent Clock sound is turned on in App Settings"
                 enableVibration(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 setSound(
@@ -332,7 +369,7 @@ class OpenCodeForegroundService : Service() {
                         .build(),
                 )
               }
-      nm.createNotificationChannel(channel)
+      nm.createNotificationChannel(audibleChannel)
     }
   }
 
@@ -340,6 +377,7 @@ class OpenCodeForegroundService : Service() {
       item: AgentClockItem,
       notifId: Int,
       allowFullScreen: Boolean,
+      soundEnabled: Boolean,
   ) {
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
     val openPi = AgentClockScheduler.showActivityPendingIntent(applicationContext, item.id)
@@ -354,8 +392,9 @@ class OpenCodeForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+    val channelId = if (soundEnabled) CLOCK_CHANNEL_AUDIBLE_ID else CLOCK_CHANNEL_SILENT_ID
     val builder =
-        NotificationCompat.Builder(this, CLOCK_CHANNEL_ID)
+        NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Agent Clock · ${item.label}")
             .setContentText(item.prompt.take(120))
@@ -363,6 +402,7 @@ class OpenCodeForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setSilent(!soundEnabled)
             .setAutoCancel(true)
             .setContentIntent(openPi)
             .addAction(android.R.drawable.ic_menu_view, "Open", openPi)
@@ -379,11 +419,13 @@ class OpenCodeForegroundService : Service() {
       notifId: Int,
       summary: String,
       isError: Boolean,
+      soundEnabled: Boolean,
   ) {
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
     val openPi = AgentClockScheduler.showActivityPendingIntent(applicationContext, item.id)
+    val channelId = if (soundEnabled) CLOCK_CHANNEL_AUDIBLE_ID else CLOCK_CHANNEL_SILENT_ID
     val builder =
-        NotificationCompat.Builder(this, CLOCK_CHANNEL_ID)
+        NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(
                 if (isError) "Agent Clock failed · ${item.label}"
@@ -392,6 +434,7 @@ class OpenCodeForegroundService : Service() {
             .setContentText(summary.take(140))
             .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setSilent(!soundEnabled)
             .setAutoCancel(true)
             .setContentIntent(openPi)
     nm.notify(notifId, builder.build())
@@ -457,7 +500,8 @@ class OpenCodeForegroundService : Service() {
     const val EXTRA_STATUS_TEXT = "extra_status_text"
     const val EXTRA_PROMPT_OVERRIDE = "extra_prompt_override"
     private const val CHANNEL_ID = "opencodex_local_engine"
-    private const val CLOCK_CHANNEL_ID = "opencodex_agent_clock"
+    const val CLOCK_CHANNEL_SILENT_ID = "opencodex_agent_clock_silent"
+    const val CLOCK_CHANNEL_AUDIBLE_ID = "opencodex_agent_clock_audible"
     private const val NOTIFICATION_ID = 1244
     const val CLOCK_NOTIFICATION_ID_BASE = 2200
 

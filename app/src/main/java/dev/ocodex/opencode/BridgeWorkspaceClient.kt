@@ -109,6 +109,8 @@ data class BridgeControlEvent(
     val outputTail: String = "",
     val command: String = "",
     val closeAfterWake: Boolean = false,
+    val sessionTarget: String = "same_session",
+    val sessionTitle: String = "",
     val createdAtMs: Long = 0L,
 ) {
   companion object {
@@ -128,6 +130,8 @@ data class BridgeControlEvent(
             outputTail = o.optString("outputTail"),
             command = o.optString("command"),
             closeAfterWake = o.optBoolean("closeAfterWake", false),
+            sessionTarget = o.optString("sessionTarget", "same_session"),
+            sessionTitle = o.optString("sessionTitle"),
             createdAtMs = o.optLong("createdAtMs", 0L),
         )
   }

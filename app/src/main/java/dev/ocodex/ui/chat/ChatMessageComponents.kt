@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -40,7 +41,9 @@ import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -468,11 +471,29 @@ fun ChatMessageBubble(
     isStreamingMessage: Boolean,
     onCopyText: (String) -> Unit,
     onEditAndResend: (String) -> Unit,
+    ttsSpeakingMessageId: String? = null,
+    ttsLoadingMessageId: String? = null,
+    onToggleSpeak: (messageId: String, text: String) -> Unit = { _, _ -> },
 ) {
   when (message) {
-    is OpenCodeMessage.UserMessage -> UserBubble(message, onEditAndResend)
+    is OpenCodeMessage.UserMessage ->
+        UserBubble(
+            message = message,
+            onCopyText = onCopyText,
+            onEditAndResend = onEditAndResend,
+            isSpeaking = ttsSpeakingMessageId == message.id,
+            isLoadingTts = ttsLoadingMessageId == message.id,
+            onToggleSpeak = { onToggleSpeak(message.id, message.text) },
+        )
     is OpenCodeMessage.AssistantMessage ->
-        AssistantBubble(message, isStreamingMessage, onCopyText)
+        AssistantBubble(
+            message = message,
+            isStreamingMessage = isStreamingMessage,
+            onCopyText = onCopyText,
+            isSpeaking = ttsSpeakingMessageId == message.id,
+            isLoadingTts = ttsLoadingMessageId == message.id,
+            onToggleSpeak = { fullText -> onToggleSpeak(message.id, fullText) },
+        )
     is OpenCodeMessage.LedgerNote -> LedgerNoteRow(message.summary)
   }
 }
@@ -480,11 +501,23 @@ fun ChatMessageBubble(
 @Composable
 private fun UserBubble(
     message: OpenCodeMessage.UserMessage,
+    onCopyText: (String) -> Unit,
     onEditAndResend: (String) -> Unit,
+    isSpeaking: Boolean,
+    isLoadingTts: Boolean,
+    onToggleSpeak: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
+  var copiedFlash by remember(message.id) { mutableStateOf(false) }
+  LaunchedEffect(copiedFlash) {
+    if (copiedFlash) {
+      delay(1_400L)
+      copiedFlash = false
+    }
+  }
+
   Column(
-      modifier = Modifier.fillMaxWidth(),
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
       horizontalAlignment = Alignment.End,
   ) {
     Box(
@@ -505,12 +538,41 @@ private fun UserBubble(
           color = palette.userText,
       )
     }
-    Text(
-        text = formatClockTime(message.createdAtMs),
-        style = MonoPillStyle,
-        color = palette.faint,
-        modifier = Modifier.padding(top = 4.dp, end = 4.dp),
-    )
+    Row(
+        modifier = Modifier.padding(top = 4.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      Text(
+          text = formatClockTime(message.createdAtMs),
+          style = MonoPillStyle,
+          color = palette.faint,
+          modifier = Modifier.padding(end = 6.dp),
+      )
+      MessageActionIcon(
+          icon = if (copiedFlash) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+          contentDescription = "Copy message",
+          tint = if (copiedFlash) palette.green else palette.muted,
+          onClick = {
+            onCopyText(message.text)
+            copiedFlash = true
+          },
+          testTag = "copy_user_msg_${message.id}",
+      )
+      MessageTtsActionIcon(
+          isSpeaking = isSpeaking,
+          isLoading = isLoadingTts,
+          onClick = onToggleSpeak,
+          testTag = "tts_user_msg_${message.id}",
+      )
+      MessageActionIcon(
+          icon = Icons.Outlined.Edit,
+          contentDescription = "Edit and reuse prompt",
+          tint = palette.muted,
+          onClick = { onEditAndResend(message.text) },
+          testTag = "edit_user_msg_${message.id}",
+      )
+    }
   }
 }
 
@@ -519,11 +581,15 @@ private fun AssistantBubble(
     message: OpenCodeMessage.AssistantMessage,
     isStreamingMessage: Boolean,
     onCopyText: (String) -> Unit,
+    isSpeaking: Boolean,
+    isLoadingTts: Boolean,
+    onToggleSpeak: (String) -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   Column(
       modifier =
           Modifier.fillMaxWidth()
+              .padding(horizontal = 12.dp)
               .clip(RoundedCornerShape(14.dp))
               .background(palette.surface.copy(alpha = 0.55f))
               .border(1.dp, palette.border, RoundedCornerShape(14.dp))
@@ -618,7 +684,22 @@ private fun AssistantBubble(
       }
     }
 
-    // Footer stats (mono, tiny)
+    // Footer action bar (Copy + Microsoft Neural TTS Read Aloud + stats)
+    val plainAssistantText =
+        remember(message.parts) {
+          message.parts
+              .filterIsInstance<OpenCodeAssistantPart.TextPart>()
+              .joinToString("\n\n") { it.text.trim() }
+              .trim()
+        }
+    var copiedFlash by remember(message.id) { mutableStateOf(false) }
+    LaunchedEffect(copiedFlash) {
+      if (copiedFlash) {
+        delay(1_400L)
+        copiedFlash = false
+      }
+    }
+
     val footerBits = buildList {
       message.costUsd?.let { add("$" + String.format(java.util.Locale.US, "%.4f", it)) }
       val completed = message.completedAtMs
@@ -627,13 +708,110 @@ private fun AssistantBubble(
         if (secs > 0) add("${secs}s")
       }
     }
-    if (footerBits.isNotEmpty()) {
-      Text(
-          text = footerBits.joinToString("  ·  "),
-          style = MonoPillStyle,
-          color = palette.faint,
-          modifier = Modifier.padding(top = 2.dp),
-      )
+
+    if (!isStreamingMessage && (plainAssistantText.isNotEmpty() || footerBits.isNotEmpty())) {
+      Row(
+          modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        if (plainAssistantText.isNotEmpty()) {
+          MessageActionIcon(
+              icon = if (copiedFlash) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+              contentDescription = "Copy response",
+              tint = if (copiedFlash) palette.green else palette.muted,
+              onClick = {
+                onCopyText(plainAssistantText)
+                copiedFlash = true
+              },
+              testTag = "copy_assistant_msg_${message.id}",
+          )
+          MessageTtsActionIcon(
+              isSpeaking = isSpeaking,
+              isLoading = isLoadingTts,
+              onClick = { onToggleSpeak(plainAssistantText) },
+              testTag = "tts_assistant_msg_${message.id}",
+          )
+        }
+        Spacer(Modifier.weight(1f))
+        if (footerBits.isNotEmpty()) {
+          Text(
+              text = footerBits.joinToString("  ·  "),
+              style = MonoPillStyle,
+              color = palette.faint,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun MessageActionIcon(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    onClick: () -> Unit,
+    testTag: String,
+) {
+  Box(
+      modifier =
+          Modifier.size(32.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .clickable(onClick = onClick)
+              .testTag(testTag),
+      contentAlignment = Alignment.Center,
+  ) {
+    Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        tint = tint,
+        modifier = Modifier.size(16.dp),
+    )
+  }
+}
+
+@Composable
+private fun MessageTtsActionIcon(
+    isSpeaking: Boolean,
+    isLoading: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+) {
+  val palette = LocalOpencodePalette.current
+  Box(
+      modifier =
+          Modifier.size(32.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .background(if (isSpeaking || isLoading) palette.accentSoft else Color.Transparent)
+              .clickable(onClick = onClick)
+              .testTag(testTag),
+      contentAlignment = Alignment.Center,
+  ) {
+    when {
+      isLoading -> {
+        CircularProgressIndicator(
+            strokeWidth = 1.8.dp,
+            color = palette.accent,
+            modifier = Modifier.size(15.dp),
+        )
+      }
+      isSpeaking -> {
+        Icon(
+            imageVector = Icons.Outlined.StopCircle,
+            contentDescription = "Stop reading aloud",
+            tint = palette.accent,
+            modifier = Modifier.size(17.dp),
+        )
+      }
+      else -> {
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
+            contentDescription = "Read aloud with Microsoft Neural voice",
+            tint = palette.muted,
+            modifier = Modifier.size(17.dp),
+        )
+      }
     }
   }
 }

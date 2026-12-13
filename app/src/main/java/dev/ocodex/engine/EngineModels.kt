@@ -123,6 +123,10 @@ data class ProviderConfig(
     val agentClockMaxChain: Int = 3,
     val agentClockAutoRunBackground: Boolean = true,
     val agentClockAllowFullScreen: Boolean = true,
+    // v4.8.0: silent Agent Clock alarms by default (opt-in sound toggle) & Microsoft Neural TTS.
+    val agentClockSoundEnabled: Boolean = false,
+    val ttsVoiceShortName: String = EdgeTtsEngine.DEFAULT_VOICE,
+    val ttsRatePercent: Int = 0,
 )
 
 /**

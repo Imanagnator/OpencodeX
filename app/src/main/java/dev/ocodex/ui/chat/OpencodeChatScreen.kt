@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Menu
@@ -253,7 +254,11 @@ fun OpencodeChatScreen(
               verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
           ) {
             item(key = "session_pill") {
-              Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+              Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                  horizontalArrangement = Arrangement.Center,
+                  verticalAlignment = Alignment.CenterVertically,
+              ) {
                 Text(
                     // v4.4.0: harness threads are per-agent — show which agent's
                     // thread this is instead of the engine session title.
@@ -261,16 +266,42 @@ fun OpencodeChatScreen(
                         when {
                           state.providerConfig.agentMode == dev.ocodex.engine.AgentMode.BYOAK_HARNESS ->
                               "${state.activeHarnessProfile?.displayName ?: "Agent"} · agent harness"
-                          else -> state.activeSession?.title?.take(40) ?: "New session"
+                          else -> state.activeSession?.title?.take(34) ?: "New session"
                         },
                     style = MonoPillStyle,
                     color = palette.faint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier =
                         Modifier.clip(RoundedCornerShape(20.dp))
                             .background(palette.surface2)
                             .border(1.dp, palette.border, RoundedCornerShape(20.dp))
                             .padding(horizontal = 12.dp, vertical = 4.dp),
                 )
+                Spacer(Modifier.width(6.dp))
+                Row(
+                    modifier =
+                        Modifier.clip(RoundedCornerShape(20.dp))
+                            .background(palette.surface2)
+                            .border(1.dp, palette.border, RoundedCornerShape(20.dp))
+                            .clickable { viewModel.copyFullConversation() }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("copy_full_chat_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  Icon(
+                      Icons.Outlined.ContentCopy,
+                      contentDescription = "Copy entire chat",
+                      tint = palette.textDim,
+                      modifier = Modifier.size(12.dp),
+                  )
+                  Text(
+                      text = "Copy chat",
+                      style = MonoPillStyle,
+                      color = palette.textDim,
+                  )
+                }
               }
             }
 
@@ -287,6 +318,9 @@ fun OpencodeChatScreen(
                   isStreamingMessage = isStreaming,
                   onCopyText = { text -> viewModel.copyToClipboard("OpencodeX", text, "Copied") },
                   onEditAndResend = { text -> viewModel.updateComposer(text) },
+                  ttsSpeakingMessageId = state.ttsSpeakingMessageId,
+                  ttsLoadingMessageId = state.ttsLoadingMessageId,
+                  onToggleSpeak = viewModel::toggleSpeakMessage,
               )
             }
 
@@ -512,12 +546,14 @@ fun OpencodeChatScreen(
     ) {
       AgentClockPanel(
           state = state,
-          onScheduleClock = { label, prompt, delayMin, sleepMode, watchCmd, sleepNow ->
+          onScheduleClock = { label, prompt, delayMin, sleepMode, sessionTarget, newSessionTitle, watchCmd, sleepNow ->
             viewModel.scheduleAgentClock(
                 label = label,
                 prompt = prompt,
                 delayMinutes = delayMin,
                 sleepMode = sleepMode,
+                sessionTarget = sessionTarget,
+                newSessionTitle = newSessionTitle,
                 watchCommand = watchCmd,
                 sleepImmediately = sleepNow,
                 fromAiTool = false,
@@ -622,6 +658,12 @@ fun OpencodeChatScreen(
           onSetAgentClockMaxChain = viewModel::setAgentClockMaxChain,
           onSetAgentClockAutoRunBackground = viewModel::setAgentClockAutoRunBackground,
           onSetAgentClockAllowFullScreen = viewModel::setAgentClockAllowFullScreen,
+          onSetAgentClockSoundEnabled = viewModel::setAgentClockSoundEnabled,
+          onLoadTtsVoices = viewModel::loadTtsVoices,
+          onSetTtsVoice = viewModel::setTtsVoice,
+          onSetTtsRatePercent = viewModel::setTtsRatePercent,
+          onPreviewTtsVoice = viewModel::previewTtsVoice,
+          onStopTts = viewModel::stopSpeaking,
           onRefreshClockPermissions = viewModel::refreshAgentClockPermissions,
           onOpenAgentClockPanel = { viewModel.openPanel(ActivePanel.CLOCK) },
       )
