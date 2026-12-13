@@ -46,8 +46,8 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.PowerSettingsNew
-import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.Icon
@@ -1276,7 +1276,7 @@ private fun ComposerDock(
           )
         } else {
           Icon(
-              Icons.Outlined.Send,
+              Icons.AutoMirrored.Outlined.Send,
               contentDescription = "Send prompt",
               tint =
                   when {

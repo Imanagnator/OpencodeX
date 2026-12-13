@@ -40,10 +40,45 @@ class V480FeaturesTest {
     val g2 = EdgeTtsEngine.generateSecMsGec(t2)
     val g3 = EdgeTtsEngine.generateSecMsGec(t3)
 
-    assertEquals(64, g1.length)
-    assertTrue(g1.all { it in '0'..'9' || it in 'A'..'F' })
+    assertEquals("2-143.0.3650.75", EdgeTtsEngine.SEC_MS_GEC_VERSION)
+    assertEquals(81, g1.length)
+    assertEquals(
+        "59C18C894F295720-49424A879EF6ED076694E850D1F93D250AD35A5DEFE352812834C81F36849B42",
+        g1,
+    )
     assertEquals(g1, g2)
     assertNotEquals(g1, g3)
+  }
+
+  @Test
+  fun edgeTtsFormatsCanonicalServerVoiceNamesInSsml() {
+    assertEquals(
+        "Microsoft Server Speech Text to Speech Voice (en-US, AndrewMultilingualNeural)",
+        EdgeTtsEngine.formatServerVoiceName("en-US-AndrewMultilingualNeural"),
+    )
+    assertEquals(
+        "Microsoft Server Speech Text to Speech Voice (bn-IN, TanishaaNeural)",
+        EdgeTtsEngine.formatServerVoiceName("bn-IN-TanishaaNeural"),
+    )
+    assertEquals(
+        "Microsoft Server Speech Text to Speech Voice (zh-CN-liaoning, XiaobeiNeural)",
+        EdgeTtsEngine.formatServerVoiceName("zh-CN-liaoning-XiaobeiNeural"),
+    )
+    assertEquals(
+        "Microsoft Server Speech Text to Speech Voice (iu-Latn-CA, TaqqiqNeural)",
+        EdgeTtsEngine.formatServerVoiceName("iu-Latn-CA-TaqqiqNeural"),
+    )
+    val ssml =
+        EdgeTtsEngine.buildSsmlFrame(
+            requestId = "req123",
+            timestamp = "Fri Dec 12 2026 21:20:10 GMT+0000 (Coordinated Universal Time)",
+            voiceShortName = "bn-IN-TanishaaNeural",
+            ratePercent = 20,
+            text = "Hello & welcome",
+        )
+    assertTrue(ssml.contains("Microsoft Server Speech Text to Speech Voice (bn-IN, TanishaaNeural)"))
+    assertTrue(ssml.contains("rate='+20%'"))
+    assertTrue(ssml.contains("Hello &amp; welcome"))
   }
 
   @Test

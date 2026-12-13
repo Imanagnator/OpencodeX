@@ -21,13 +21,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
+import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.CallSplit
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -248,7 +248,7 @@ fun GitPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
               Icon(
-                  Icons.Outlined.CallSplit,
+                  Icons.AutoMirrored.Outlined.CallSplit,
                   contentDescription = "Branch ${branch.name}",
                   tint = if (branch.current) palette.accent else palette.faint,
                   modifier = Modifier.size(14.dp),
@@ -551,7 +551,7 @@ private fun GitFileRow(
     if (!busy && file.staged) {
       IconButton(onClick = onUnstage, enabled = !busy, modifier = Modifier.size(30.dp)) {
         Icon(
-            Icons.Outlined.Undo,
+            Icons.AutoMirrored.Outlined.Undo,
             contentDescription = "Unstage ${file.path}",
             tint = palette.textDim,
             modifier = Modifier.size(16.dp),

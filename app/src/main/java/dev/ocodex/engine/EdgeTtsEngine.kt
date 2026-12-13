@@ -10,7 +10,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -18,6 +17,7 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,9 +56,7 @@ data class EdgeVoiceInfo(
   val languageLabel: String
     get() =
         runCatching {
-          val parts = locale.split("-")
-          val loc =
-              if (parts.size >= 2) Locale(parts[0], parts[1]) else Locale(locale)
+          val loc = Locale.forLanguageTag(locale)
           val lang = loc.getDisplayLanguage(Locale.ENGLISH)
           val country = loc.getDisplayCountry(Locale.ENGLISH)
           if (country.isNotBlank()) "$lang ($country)" else lang.ifBlank { locale }
@@ -73,8 +71,9 @@ data class TtsPlaybackState(
 
 /**
  * Microsoft Edge Neural TTS engine (300+ free realistic neural voices via
- * Microsoft Edge Read Aloud WebSocket service) with automatic clock-skew
- * recovery and honest fallback to Android system TextToSpeech if offline.
+ * Microsoft Edge Read Aloud WebSocket service using Sec-MS-GEC v2 DRM tokens),
+ * with automatic clock-skew recovery and honest fallback to Android system
+ * TextToSpeech only when offline or unreachable.
  */
 class EdgeTtsEngine(
     context: Context,
@@ -101,6 +100,7 @@ class EdgeTtsEngine(
   val voicesLoading: StateFlow<Boolean> = _voicesLoading.asStateFlow()
 
   @Volatile private var clockSkewSeconds: Double = 0.0
+  private val playbackSeq = AtomicLong(0L)
   private var activeJob: Job? = null
   private var mediaPlayer: MediaPlayer? = null
   private var activeWebSocket: WebSocket? = null
@@ -142,6 +142,7 @@ class EdgeTtsEngine(
       return
     }
     stop()
+    val seq = playbackSeq.incrementAndGet()
     val voice = voiceShortName.trim().ifBlank { DEFAULT_VOICE }
     val clampedRate = ratePercent.coerceIn(-40, 60)
 
@@ -152,17 +153,19 @@ class EdgeTtsEngine(
               withContext(Dispatchers.IO) {
                 runCatching { synthesizeAllChunks(clean, voice, clampedRate) }
               }
+          if (seq != playbackSeq.get()) return@launch
           mp3Result
               .onSuccess { mp3Bytes ->
                 if (mp3Bytes.isEmpty()) {
-                  fallbackToSystemTts(messageId, clean, voice, clampedRate, "Empty neural audio")
+                  fallbackToSystemTts(seq, messageId, clean, voice, clampedRate, "Empty neural audio")
                 } else {
-                  playMp3Bytes(messageId, mp3Bytes)
+                  playMp3Bytes(seq, messageId, mp3Bytes)
                 }
               }
               .onFailure { err ->
                 Log.w(TAG, "Microsoft Edge Neural TTS failed, falling back to device TTS", err)
                 fallbackToSystemTts(
+                    seq = seq,
                     messageId = messageId,
                     text = clean,
                     voiceShortName = voice,
@@ -174,6 +177,7 @@ class EdgeTtsEngine(
   }
 
   fun stop() {
+    playbackSeq.incrementAndGet()
     activeJob?.cancel()
     activeJob = null
     runCatching { activeWebSocket?.cancel() }
@@ -233,6 +237,9 @@ class EdgeTtsEngine(
               .header("Authority", "speech.platform.bing.com")
               .header("Sec-CH-UA", SEC_CH_UA)
               .header("Sec-CH-UA-Mobile", "?0")
+              .header("Sec-Fetch-Site", "none")
+              .header("Sec-Fetch-Mode", "cors")
+              .header("Sec-Fetch-Dest", "empty")
               .header("Cookie", "muid=${generateMuid()};")
               .build()
       httpClient.newCall(req).execute().use { resp ->
@@ -304,7 +311,6 @@ class EdgeTtsEngine(
             .header("Cache-Control", "no-cache")
             .header("Origin", EDGE_ORIGIN)
             .header("User-Agent", EDGE_USER_AGENT)
-            .header("Accept-Encoding", "gzip, deflate, br")
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("Cookie", "muid=${generateMuid()};")
             .build()
@@ -384,16 +390,25 @@ class EdgeTtsEngine(
     }
   }
 
-  private fun playMp3Bytes(messageId: String, mp3Bytes: ByteArray) {
-    releaseMediaPlayer()
-    val tmpFile = File(appContext.cacheDir, "opencodex_tts_${System.currentTimeMillis()}.mp3")
-    // Clean up older temp mp3 files so cache never grows unbounded
-    appContext.cacheDir
-        .listFiles { f -> f.name.startsWith("opencodex_tts_") && f.name.endsWith(".mp3") }
-        ?.forEach { old -> runCatching { old.delete() } }
+  private suspend fun playMp3Bytes(seq: Long, messageId: String, mp3Bytes: ByteArray) {
+    val tmpFile =
+        withContext(Dispatchers.IO) {
+          // Clean up older temp mp3 files on IO thread so cache never grows unbounded
+          appContext.cacheDir
+              .listFiles { f -> f.name.startsWith("opencodex_tts_") && f.name.endsWith(".mp3") }
+              ?.forEach { old -> runCatching { old.delete() } }
+          val file = File(appContext.cacheDir, "opencodex_tts_${System.currentTimeMillis()}.mp3")
+          file.writeBytes(mp3Bytes)
+          file
+        }
 
+    if (seq != playbackSeq.get()) {
+      withContext(Dispatchers.IO) { runCatching { tmpFile.delete() } }
+      return
+    }
+
+    releaseMediaPlayer()
     try {
-      tmpFile.writeBytes(mp3Bytes)
       val player =
           MediaPlayer().apply {
             setAudioAttributes(
@@ -404,6 +419,14 @@ class EdgeTtsEngine(
             )
             setDataSource(tmpFile.absolutePath)
             setOnPreparedListener { mp ->
+              if (seq != playbackSeq.get()) {
+                runCatching {
+                  mp.reset()
+                  mp.release()
+                }
+                scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
+                return@setOnPreparedListener
+              }
               _state.value =
                   TtsPlaybackState(
                       speakingMessageId = messageId,
@@ -414,17 +437,21 @@ class EdgeTtsEngine(
             }
             setOnCompletionListener {
               releaseMediaPlayer()
-              runCatching { tmpFile.delete() }
-              _state.update {
-                if (it.speakingMessageId == messageId) TtsPlaybackState() else it
+              scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
+              if (seq == playbackSeq.get()) {
+                _state.update {
+                  if (it.speakingMessageId == messageId) TtsPlaybackState() else it
+                }
               }
             }
             setOnErrorListener { _, what, extra ->
               Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
               releaseMediaPlayer()
-              runCatching { tmpFile.delete() }
-              _state.value = TtsPlaybackState()
-              onNotice("Could not play neural voice audio", true)
+              scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
+              if (seq == playbackSeq.get()) {
+                _state.value = TtsPlaybackState()
+                onNotice("Could not play neural voice audio", true)
+              }
               true
             }
             prepareAsync()
@@ -432,9 +459,11 @@ class EdgeTtsEngine(
       mediaPlayer = player
     } catch (e: Exception) {
       Log.e(TAG, "Failed to start MediaPlayer", e)
-      runCatching { tmpFile.delete() }
-      _state.value = TtsPlaybackState()
-      onNotice("Audio playback failed: ${e.message ?: "unknown"}", true)
+      scope.launch(Dispatchers.IO) { runCatching { tmpFile.delete() } }
+      if (seq == playbackSeq.get()) {
+        _state.value = TtsPlaybackState()
+        onNotice("Audio playback failed: ${e.message ?: "unknown"}", true)
+      }
     }
   }
 
@@ -451,12 +480,14 @@ class EdgeTtsEngine(
   }
 
   private fun fallbackToSystemTts(
+      seq: Long,
       messageId: String,
       text: String,
       voiceShortName: String,
       ratePercent: Int,
       reason: String,
   ) {
+    if (seq != playbackSeq.get()) return
     Log.i(TAG, "Falling back to Android system TTS ($reason)")
     onNotice("Microsoft Neural TTS unreachable ($reason) — using device voice", false)
 
@@ -464,11 +495,13 @@ class EdgeTtsEngine(
     val locale = parseLocaleFromVoiceShortName(voiceShortName)
 
     fun speakNow(tts: TextToSpeech) {
+      if (seq != playbackSeq.get()) return
       tts.language = locale
       tts.setSpeechRate(speechRate)
       tts.setOnUtteranceProgressListener(
           object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
+              if (seq != playbackSeq.get()) return
               _state.value =
                   TtsPlaybackState(
                       speakingMessageId = messageId,
@@ -478,6 +511,7 @@ class EdgeTtsEngine(
             }
 
             override fun onDone(utteranceId: String?) {
+              if (seq != playbackSeq.get()) return
               _state.update {
                 if (it.speakingMessageId == messageId) TtsPlaybackState() else it
               }
@@ -485,7 +519,9 @@ class EdgeTtsEngine(
 
             @Deprecated("Deprecated in Android API")
             override fun onError(utteranceId: String?) {
-              _state.value = TtsPlaybackState()
+              if (seq == playbackSeq.get()) {
+                _state.value = TtsPlaybackState()
+              }
             }
           },
       )
@@ -503,8 +539,10 @@ class EdgeTtsEngine(
         TextToSpeech(appContext) { status ->
           if (status == TextToSpeech.SUCCESS) {
             systemTtsReady = true
-            created?.let { speakNow(it) }
-          } else {
+            if (seq == playbackSeq.get()) {
+              created?.let { speakNow(it) }
+            }
+          } else if (seq == playbackSeq.get()) {
             _state.value = TtsPlaybackState()
             onNotice("Device TTS engine is unavailable", true)
           }
@@ -557,6 +595,340 @@ class EdgeTtsEngine(
       val dateHeader: String?,
   ) : IOException(message)
 
+  /**
+   * Exact Kotlin implementation of Microsoft Edge Read Aloud's Sec-MS-GEC v2
+   * DRM token generator (CS64 + custom-initialized SHA-256 digest).
+   */
+  private object EdgeDrmV2 {
+    private const val U32_MASK = 0xFFFFFFFFL
+
+    private val SHA256_INITIAL =
+        longArrayOf(
+            0x6A09E667L, 0xBB67AE85L, 0x3C6EF372L, 0xA54FF53AL,
+            0x510E527FL, 0x9B05688CL, 0x1F83D9ABL, 0x5BE0CD19L,
+        )
+
+    private val SHA256_STATE =
+        longArrayOf(
+            0xFD9FBEA2L, 0x91243CE7L, 0xBE499094L, 0xCD2E1E0AL,
+            0x6C006F49L, 0x04BD35ABL, 0xFEB0A7E4L, 0x03EFFBD2L,
+        )
+
+    private val SHA256_SCHEDULE =
+        longArrayOf(
+            0xEB24BF9EL, 0x1558691FL, 0xA0C09EE2L, 0x0CFA32BAL,
+            0xA622EE8CL, 0xD1DD9491L, 0xC0DD25A0L, 0xF9E70AB6L,
+            0xF0C31573L, 0x7058CE4EL, 0x7188E606L, 0x00E5AB33L,
+            0xD258B060L, 0x72766564L,
+        )
+
+    private val SHA256_ROUND_CONSTANTS =
+        longArrayOf(
+            0x428A2F98L, 0x71374491L, 0xB5C0FBCFL, 0xE9B5DBA5L,
+            0x3956C25BL, 0x59F111F1L, 0x923F82A4L, 0xAB1C5ED5L,
+            0xD807AA98L, 0x12835B01L, 0x243185BEL, 0x550C7DC3L,
+            0x72BE5D74L, 0x80DEB1FEL, 0x9BDC06A7L, 0xC19BF174L,
+            0xE49B69C1L, 0xEFBE4786L, 0x0FC19DC6L, 0x240CA1CCL,
+            0x2DE92C6FL, 0x4A7484AAL, 0x5CB0A9DCL, 0x76F988DAL,
+            0x983E5152L, 0xA831C66DL, 0xB00327C8L, 0xBF597FC7L,
+            0xC6E00BF3L, 0xD5A79147L, 0x06CA6351L, 0x14292967L,
+            0x27B70A85L, 0x2E1B2138L, 0x4D2C6DFCL, 0x53380D13L,
+            0x650A7354L, 0x766A0ABBL, 0x81C2C92EL, 0x92722C85L,
+            0xA2BFE8A1L, 0xA81A664BL, 0xC24B8B70L, 0xC76C51A3L,
+            0xD192E819L, 0xD6990624L, 0xF40E3585L, 0x106AA070L,
+            0x19A4C116L, 0x1E376C08L, 0x2748774CL, 0x34B0BCB5L,
+            0x391C0CB3L, 0x4ED8AA4AL, 0x5B9CCA4FL, 0x682E6FF3L,
+            0x748F82EEL, 0x78A5636FL, 0x84C87814L, 0x8CC70208L,
+            0x90BEFFFAL, 0xA4506CEBL, 0xBEF9A3F7L, 0xC67178F2L,
+        )
+
+    private const val SHA256_ADJUSTMENT = 0xC9DC06A7L
+    private const val SHA256_SIGMA0_ADJUSTMENT = 0x059C0B80L
+    private const val SHA256_SIGMA1_ADJUSTMENT = 0x000B92C0L
+
+    private val SHA256_BLOCK_CONSTANTS =
+        LongArray(64) { i ->
+          if (i == 14) SHA256_ADJUSTMENT else SHA256_ROUND_CONSTANTS[i]
+        }
+
+    private val CS64_COEFF_A =
+        longArrayOf(
+            0xE82E91B1L, 0x44DE24C6L, 0x3BEB65BCL, 0xC89C5933L,
+            0x8D1EC211L, 0x314EF5D5L, 0xE92491B1L, 0xF0A5B9D5L,
+            0x06064CF3L, 0xDA79FA60L, 0xBED20560L, 0x89F9C9F8L,
+            0x35FA38C6L, 0xCB49E3C6L,
+        )
+
+    private val CS64_COEFF_B =
+        longArrayOf(
+            0xB32700D0L, 0x88DFF51DL, 0x29514038L, 0xB328CBDFL,
+            0xD405B4D5L, 0x26E55F3CL, 0x607801C6L, 0x82B2C1FBL,
+            0xFA51A3DAL, 0x207CC464L, 0x3C3C74F3L, 0xD2D14B61L,
+            0xBB04A2C1L, 0xC5626167L,
+        )
+
+    private const val CS64_FACTOR = 0x82893933L
+    private const val CS64_ADJUSTMENT0 = 0xF2F90B1AL
+    private const val CS64_ADJUSTMENT1 = 0x0B1A0000L
+
+    private fun rotr32(value: Long, bits: Int): Long {
+      val v = value and U32_MASK
+      return ((v ushr bits) or (v shl (32 - bits))) and U32_MASK
+    }
+
+    private fun rol16(value: Long): Long {
+      val v = value and U32_MASK
+      return ((v shl 16) or (v ushr 16)) and U32_MASK
+    }
+
+    private fun sigma0(value: Long): Long {
+      val v = value and U32_MASK
+      return (rotr32(v, 7) xor rotr32(v, 18) xor (v ushr 3)) and U32_MASK
+    }
+
+    private fun sigma1(value: Long): Long {
+      val v = value and U32_MASK
+      return (rotr32(v, 17) xor rotr32(v, 19) xor (v ushr 10)) and U32_MASK
+    }
+
+    private fun expandSchedule(words: LongArray, firstWord: Int) {
+      for (i in firstWord until 64) {
+        val s1 = sigma1(words[i - 2])
+        val s0 = sigma0(words[i - 15])
+        words[i] = (s1 + words[i - 7] + s0 + words[i - 16]) and U32_MASK
+      }
+    }
+
+    private fun sha256Rounds(state: LongArray, words: LongArray, firstRound: Int): LongArray {
+      var a = state[0]
+      var b = state[1]
+      var c = state[2]
+      var d = state[3]
+      var e = state[4]
+      var f = state[5]
+      var g = state[6]
+      var h = state[7]
+      val constants = if (firstRound == 14) SHA256_BLOCK_CONSTANTS else SHA256_ROUND_CONSTANTS
+
+      for (i in firstRound until 64) {
+        val bigSigma1 = rotr32(e, 6) xor rotr32(e, 11) xor rotr32(e, 25)
+        val ch = g xor (e and (f xor g))
+        val t1 = (h + bigSigma1 + ch + constants[i] + words[i]) and U32_MASK
+        val bigSigma0 = rotr32(a, 2) xor rotr32(a, 13) xor rotr32(a, 22)
+        val maj = (a and b) or (c and (a or b))
+        val t2 = (bigSigma0 + maj) and U32_MASK
+        h = g
+        g = f
+        f = e
+        e = (d + t1) and U32_MASK
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) and U32_MASK
+      }
+      return longArrayOf(a, b, c, d, e, f, g, h)
+    }
+
+    private fun sha256Init(prefix7: ByteArray): LongArray {
+      val words = LongArray(64)
+      words[14] =
+          ((prefix7[0].toLong() and 0xFFL) shl 16) or
+              ((prefix7[1].toLong() and 0xFFL) shl 8) or
+              (prefix7[2].toLong() and 0xFFL)
+      words[15] =
+          ((prefix7[3].toLong() and 0xFFL) shl 24) or
+              ((prefix7[4].toLong() and 0xFFL) shl 16) or
+              ((prefix7[5].toLong() and 0xFFL) shl 8) or
+              (prefix7[6].toLong() and 0xFFL)
+
+      for (i in 16 until 30) {
+        var value = SHA256_SCHEDULE[i - 16]
+        if (i - 2 >= 14) {
+          val s1 = sigma1(words[i - 2])
+          value += if (i == 16) (s1 xor SHA256_SIGMA1_ADJUSTMENT) else s1
+        }
+        if (i - 7 >= 14) {
+          value += words[i - 7]
+        }
+        if (i - 15 >= 14) {
+          val s0 = sigma0(words[i - 15])
+          value += if (i == 29) (s0 xor SHA256_SIGMA0_ADJUSTMENT) else s0
+        }
+        words[i] = value and U32_MASK
+      }
+
+      words[30] =
+          (sigma1(words[28]) +
+              words[23] +
+              sigma0(words[15]) +
+              words[14] +
+              SHA256_ADJUSTMENT -
+              SHA256_ROUND_CONSTANTS[14]) and U32_MASK
+
+      expandSchedule(words, 31)
+      val working = sha256Rounds(SHA256_STATE, words, 14)
+      return LongArray(8) { i -> (SHA256_INITIAL[i] + working[i]) and U32_MASK }
+    }
+
+    private fun sha256Digest(data: ByteArray): ByteArray {
+      require(data.size >= 7) { "Token data must contain at least 7 bytes" }
+      val totalLen = 57 + data.size
+      val tailLen = data.size - 7
+      val zeroPad = ((55 - totalLen) % 64 + 64) % 64
+      val padded = ByteArray(tailLen + 1 + zeroPad + 8)
+      System.arraycopy(data, 7, padded, 0, tailLen)
+      padded[tailLen] = 0x80.toByte()
+      val bitLen = totalLen.toLong() * 8L
+      val lenOffset = padded.size - 8
+      for (i in 0 until 8) {
+        padded[lenOffset + i] = ((bitLen ushr ((7 - i) * 8)) and 0xFFL).toByte()
+      }
+
+      var state = sha256Init(data.copyOfRange(0, 7))
+      val words = LongArray(64)
+      var offset = 0
+      while (offset < padded.size) {
+        for (w in 0 until 16) {
+          val p = offset + w * 4
+          words[w] =
+              ((padded[p].toLong() and 0xFFL) shl 24) or
+                  ((padded[p + 1].toLong() and 0xFFL) shl 16) or
+                  ((padded[p + 2].toLong() and 0xFFL) shl 8) or
+                  (padded[p + 3].toLong() and 0xFFL)
+        }
+        expandSchedule(words, 16)
+        val working = sha256Rounds(state, words, 0)
+        state = LongArray(8) { i -> (state[i] + working[i]) and U32_MASK }
+        offset += 64
+      }
+
+      val out = ByteArray(32)
+      for (i in 0 until 8) {
+        val v = state[i]
+        out[i * 4] = ((v ushr 24) and 0xFFL).toByte()
+        out[i * 4 + 1] = ((v ushr 16) and 0xFFL).toByte()
+        out[i * 4 + 2] = ((v ushr 8) and 0xFFL).toByte()
+        out[i * 4 + 3] = (v and 0xFFL).toByte()
+      }
+      return out
+    }
+
+    private fun unpackLeU32(bytes: ByteArray, offset: Int): Long =
+        (bytes[offset].toLong() and 0xFFL) or
+            ((bytes[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((bytes[offset + 3].toLong() and 0xFFL) shl 24)
+
+    private fun wordsLe4Even(data: ByteArray): LongArray {
+      if (data.isEmpty()) return LongArray(0)
+      val paddedLen = ((data.size + 3) / 4) * 4
+      val padded = ByteArray(paddedLen)
+      System.arraycopy(data, 0, padded, 0, data.size)
+      val rawCount = paddedLen / 4
+      val evenCount = if (rawCount % 2 == 1) rawCount + 1 else rawCount
+      return LongArray(evenCount) { i ->
+        if (i < rawCount) unpackLeU32(padded, i * 4) else 0L
+      }
+    }
+
+    private fun cs64Digest(data: ByteArray, digest: ByteArray): Pair<Long, Long> {
+      val keyA = (unpackLeU32(digest, 0) or 1L) and U32_MASK
+      val keyB = (unpackLeU32(digest, 4) or 1L) and U32_MASK
+      val factor0 = (keyA * CS64_FACTOR) and U32_MASK
+      val factor1 = (keyB * CS64_FACTOR) and U32_MASK
+
+      val prefixed = ByteArray(1 + data.size)
+      prefixed[0] = 0
+      System.arraycopy(data, 0, prefixed, 1, data.size)
+      val dataWords = wordsLe4Even(prefixed)
+
+      val totalPairs = CS64_COEFF_A.size + dataWords.size
+      val terms = LongArray(totalPairs)
+      val offsets = LongArray(totalPairs)
+
+      for (i in CS64_COEFF_A.indices) {
+        val f = if (i % 2 == 0) factor0 else factor1
+        terms[i] = (CS64_COEFF_A[i] * f) and U32_MASK
+        offsets[i] = CS64_COEFF_B[i]
+      }
+      for (i in dataWords.indices) {
+        val word = dataWords[i]
+        var term = word * (if (i % 2 == 0) keyA else keyB)
+        var offset = rol16(word) * (if (i % 2 == 0) 0xEF0569FBL else 0xC31713DBL)
+        if (i == 0) {
+          term += CS64_ADJUSTMENT0 * factor0
+          offset += CS64_ADJUSTMENT1
+        }
+        terms[CS64_COEFF_A.size + i] = term and U32_MASK
+        offsets[CS64_COEFF_A.size + i] = offset and U32_MASK
+      }
+
+      var swapAcc = 0L
+      var swapLast = 0L
+      var state = 0L
+      var acc = 0L
+
+      var i = 0
+      while (i < totalPairs) {
+        val x = terms[i]
+        val y = terms[i + 1]
+
+        var t = rol16((offsets[i] + x) and U32_MASK)
+        var q = (t * 0x76F50F34L) and U32_MASK
+        swapAcc = (swapAcc + ((rol16(q) * 0xC3EFEA97L + q) and U32_MASK)) and U32_MASK
+
+        t = rol16((offsets[i + 1] + y) and U32_MASK)
+        q = (t * 0x1881CE3CL) and U32_MASK
+        swapLast = (rol16(q) * 0x35BD1EC9L + q) and U32_MASK
+        swapAcc = (swapAcc + swapLast) and U32_MASK
+
+        state = (state * keyA + x) and U32_MASK
+        state = (rol16(state) * 0xCF98B111L) and U32_MASK
+        state = (rol16(state) * 0x87085B9FL) and U32_MASK
+        state = (rol16(state) * 0x12CEB96DL) and U32_MASK
+        state = (rol16(state) * 0x257E1D83L) and U32_MASK
+        acc = (acc + state) and U32_MASK
+
+        t = (state * keyB + y) and U32_MASK
+        t = (rol16(t) * 0xA27416F5L) and U32_MASK
+        t = (rol16(t) * 0xD38396FFL) and U32_MASK
+        state = (rol16((rol16(t) * 0x7C932B89L) and U32_MASK) * 0xBFA49F69L) and U32_MASK
+        acc = (acc + state) and U32_MASK
+
+        i += 2
+      }
+      return Pair((swapLast xor state) and U32_MASK, (swapAcc xor acc) and U32_MASK)
+    }
+
+    fun tokenHash(data: ByteArray): String {
+      val digest = sha256Digest(data)
+      val (w0, w1) = cs64Digest(data, digest)
+      val cs64Bytes =
+          byteArrayOf(
+              (w0 and 0xFFL).toByte(),
+              ((w0 ushr 8) and 0xFFL).toByte(),
+              ((w0 ushr 16) and 0xFFL).toByte(),
+              ((w0 ushr 24) and 0xFFL).toByte(),
+              (w1 and 0xFFL).toByte(),
+              ((w1 ushr 8) and 0xFFL).toByte(),
+              ((w1 ushr 16) and 0xFFL).toByte(),
+              ((w1 ushr 24) and 0xFFL).toByte(),
+          )
+      return "${toUpperHex(cs64Bytes)}-${toUpperHex(digest)}"
+    }
+
+    private fun toUpperHex(bytes: ByteArray): String {
+      val hexChars = "0123456789ABCDEF"
+      val sb = StringBuilder(bytes.size * 2)
+      for (b in bytes) {
+        val v = b.toInt() and 0xFF
+        sb.append(hexChars[v ushr 4])
+        sb.append(hexChars[v and 0x0F])
+      }
+      return sb.toString()
+    }
+  }
+
   companion object {
     private const val TAG = "OpencodeXEdgeTts"
     const val DEFAULT_VOICE = "en-US-AndrewMultilingualNeural"
@@ -564,7 +936,7 @@ class EdgeTtsEngine(
     const val TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
     private const val CHROMIUM_MAJOR_VERSION = "143"
     private const val CHROMIUM_FULL_VERSION = "143.0.3650.75"
-    const val SEC_MS_GEC_VERSION = "1-$CHROMIUM_FULL_VERSION"
+    const val SEC_MS_GEC_VERSION = "2-$CHROMIUM_FULL_VERSION"
     private const val EDGE_ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
     private const val EDGE_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$CHROMIUM_MAJOR_VERSION.0.0.0 Safari/537.36 Edg/$CHROMIUM_MAJOR_VERSION.0.0.0"
@@ -580,24 +952,43 @@ class EdgeTtsEngine(
     private const val MAX_CHUNK_CHARS = 1500
     private const val VOICES_CACHE_FILENAME = "edge_tts_voices_v1.json"
 
+    private val SHORT_VOICE_REGEX =
+        Regex("^([a-z]{2,}(?:-[A-Z][a-z]{3})?)-([A-Z]{2,})-(.+Neural)$")
+
     /**
-     * Generates Microsoft Edge's `Sec-MS-GEC` SHA-256 DRM token:
+     * Generates Microsoft Edge's `Sec-MS-GEC` v2 DRM token (`<16-char CS64>-<64-char SHA256>`):
      * Unix epoch seconds -> Windows FILETIME -> floored to 5-min window ->
-     * 100ns ticks integer + TrustedClientToken -> SHA-256 uppercase hex.
+     * 100ns ticks integer + TrustedClientToken -> Edge v2 CS64 + SHA-256 uppercase hex.
      */
     fun generateSecMsGec(epochSeconds: Double): String {
       var ticks = epochSeconds + WIN_EPOCH_SECONDS
       ticks -= ticks % 300.0
       val ticks100Ns = (ticks * S_TO_NS_TICKS).toLong()
       val strToHash = "${ticks100Ns}$TRUSTED_CLIENT_TOKEN"
-      val digest =
-          MessageDigest.getInstance("SHA-256")
-              .digest(strToHash.toByteArray(StandardCharsets.US_ASCII))
-      val sb = StringBuilder(digest.size * 2)
-      for (b in digest) {
-        sb.append(String.format(Locale.US, "%02X", b))
+      return EdgeDrmV2.tokenHash(strToHash.toByteArray(StandardCharsets.US_ASCII))
+    }
+
+    /**
+     * Formats short voice identifiers (e.g. `en-US-AndrewMultilingualNeural`,
+     * `bn-IN-TanishaaNeural`, `zh-CN-liaoning-XiaobeiNeural`,
+     * `iu-Latn-CA-TaqqiqNeural`) into Microsoft Edge's canonical server voice
+     * attribute string used inside SSML `<voice name='...'>`.
+     */
+    fun formatServerVoiceName(voiceShortName: String): String {
+      val trimmed = voiceShortName.trim()
+      if (trimmed.startsWith("Microsoft Server Speech Text to Speech Voice (")) {
+        return trimmed
       }
-      return sb.toString()
+      val m = SHORT_VOICE_REGEX.matchEntire(trimmed) ?: return trimmed
+      val lang = m.groupValues[1]
+      var region = m.groupValues[2]
+      var name = m.groupValues[3]
+      val dashIdx = name.indexOf('-')
+      if (dashIdx >= 0) {
+        region = "$region-${name.substring(0, dashIdx)}"
+        name = name.substring(dashIdx + 1)
+      }
+      return "Microsoft Server Speech Text to Speech Voice ($lang-$region, $name)"
     }
 
     fun generateMuid(): String =
@@ -635,9 +1026,10 @@ class EdgeTtsEngine(
     ): String {
       val rateStr = if (ratePercent >= 0) "+${ratePercent}%" else "${ratePercent}%"
       val escaped = xmlEscape(text)
+      val serverVoice = formatServerVoiceName(voiceShortName)
       val ssml =
           "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
-              "<voice name='${xmlEscape(voiceShortName)}'>" +
+              "<voice name='${xmlEscape(serverVoice)}'>" +
               "<prosody pitch='+0Hz' rate='$rateStr' volume='+0%'>$escaped</prosody>" +
               "</voice></speak>"
       return "X-RequestId:$requestId\r\n" +
@@ -749,7 +1141,7 @@ class EdgeTtsEngine(
 
     fun parseLocaleFromVoiceShortName(shortName: String): Locale {
       val parts = shortName.split("-")
-      return if (parts.size >= 2) Locale(parts[0], parts[1]) else Locale.US
+      return if (parts.size >= 2) Locale.forLanguageTag("${parts[0]}-${parts[1]}") else Locale.US
     }
 
     val CURATED_FALLBACK_VOICES: List<EdgeVoiceInfo> =

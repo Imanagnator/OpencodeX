@@ -39,8 +39,8 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.IosShare
-import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -709,7 +709,7 @@ fun FirstRunSetupSheet(
         )
         SecondaryButton(
             label = if (setup.needsBundledApk) "Find engine APK" else "Settings",
-            icon = if (setup.needsBundledApk) Icons.Outlined.OpenInNew else Icons.Outlined.Settings,
+            icon = if (setup.needsBundledApk) Icons.AutoMirrored.Outlined.OpenInNew else Icons.Outlined.Settings,
             onClick = if (setup.needsBundledApk) onCheckLatestApk else onOpenSettings,
             modifier = Modifier.weight(0.8f),
         )
@@ -1328,7 +1328,7 @@ fun SettingsSheet(
         )
         SecondaryButton(
             label = "Reconnect",
-            icon = Icons.Outlined.OpenInNew,
+            icon = Icons.AutoMirrored.Outlined.OpenInNew,
             enabled = state.isServerConnected,
             onClick = onReconnect,
             modifier = Modifier.weight(1f),

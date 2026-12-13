@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.9.1] - 2026-12-13
+
+Critical Microsoft Edge Neural TTS protocol fix (Sec-MS-GEC v2) + reliability and background wake-up fixes.
+
+### Fixed
+- **Microsoft Edge Neural TTS (Real 300+ Neural Voices Now Active):**
+  - Upgraded `EdgeTtsEngine` from deprecated v1 `Sec-MS-GEC` (`1-143.0.3650.75` + plain SHA-256, which Microsoft's live servers now reject with `HTTP 403 Forbidden`) to Microsoft's current **Sec-MS-GEC v2** DRM algorithm (`2-143.0.3650.75` + CS64 & custom-initialized SHA-256 digest), eliminating forced fallback to Android basic TTS so every selected Microsoft Neural voice speaks with its true neural voice.
+  - Formatted SSML `<voice name='...'>` using Microsoft Edge's canonical server voice identifier (`Microsoft Server Speech Text to Speech Voice (locale, Name)`) with full support for regional and script subtags (e.g., `bn-IN-TanishaaNeural`, `zh-CN-liaoning-XiaobeiNeural`, `iu-Latn-CA-TaqqiqNeural`).
+  - Removed manual `Accept-Encoding` header from WebSocket upgrade requests and added matching `Sec-Fetch-*` headers to the 300+ voice catalog fetch.
+  - Moved temporary MP3 disk writes and cleanup off the Main thread onto `Dispatchers.IO`, and added playback generation sequence guards so stopping or switching voices can never race with stale `MediaPlayer` or fallback TTS callbacks.
+  - Added a one-tap **Test** button and live engine status label in **App Settings → Voice & Read Aloud** (`Playing via Microsoft Neural TTS` vs `Offline fallback · using device voice`).
+- **Agent Clock Background Reliability:**
+  - Fixed `OpenCodeForegroundService` persisting BYOAK Harness background wake conversations back to `HarnessThreadStore` while honoring `SAME_SESSION` (keeps full conversation history) vs `NEW_SESSION` (starts a clean labeled thread).
+  - Fixed `OpenCodeForegroundService` getting stuck on `"Agent Clock waking up…"` notification if a scheduled alarm fired for a deleted or missing clock ID.
+- **Safety & Code Hygiene:**
+  - Removed unsafe `!!` non-null assertions in `ChatExportEngine` PDF page generation.
+  - Migrated deprecated Material icon references to `Icons.AutoMirrored.Outlined.*` (`HelpOutline`, `OpenInNew`, `Send`, `CallSplit`, `Undo`) and removed deprecated `Locale(lang, region)` constructors.
+
 ## [4.9.0] - 2026-12-13
 
 Full Message Action Bar & Popup Menu (Share, Copy, Branch in new chat, Export to Docs / MD / PDF, See thinking steps, Read Aloud) + Strong GNU AGPL-3.0 Licensing & Attribution Protection.

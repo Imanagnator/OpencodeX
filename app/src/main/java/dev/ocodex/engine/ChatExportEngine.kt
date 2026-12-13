@@ -566,8 +566,9 @@ object ChatExportEngine {
       finishCurrentPage()
       pageNum++
       val info = PdfDocument.PageInfo.Builder(PDF_PAGE_WIDTH, PDF_PAGE_HEIGHT, pageNum).create()
-      currentPage = pdf.startPage(info)
-      canvas = currentPage!!.canvas
+      val page = pdf.startPage(info)
+      currentPage = page
+      canvas = page.canvas
       cursorY = PDF_MARGIN_TOP
     }
 
@@ -647,7 +648,7 @@ object ChatExportEngine {
               if (cursorY + boxHeight > maxY && cursorY > PDF_MARGIN_TOP + 20f) {
                 startNewPage()
               }
-              val c = canvas!!
+              val c = canvas ?: break
               val rect = RectF(PDF_MARGIN_X, cursorY, PDF_PAGE_WIDTH - PDF_MARGIN_X, cursorY + boxHeight)
               c.drawRoundRect(rect, 6f, 6f, codeBgPaint)
               c.drawRoundRect(rect, 6f, 6f, borderPaint)

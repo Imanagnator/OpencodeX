@@ -22,6 +22,9 @@ import dev.ocodex.R
 import dev.ocodex.opencode.ByoakDirectClient
 import dev.ocodex.opencode.HarnessClient
 import dev.ocodex.opencode.OpenCodeApiClient
+import dev.ocodex.opencode.OpenCodeAssistantPart
+import dev.ocodex.opencode.OpenCodeMessage
+import dev.ocodex.opencode.OpenCodeModelRef
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -79,6 +82,8 @@ class OpenCodeForegroundService : Service() {
                   "opencodex-agent-clock-wake",
               )
               .start()
+        } else {
+          restoreOrStopAfterEmptyWake()
         }
         return START_STICKY
       }
@@ -101,7 +106,11 @@ class OpenCodeForegroundService : Service() {
 
   private fun handleAgentClockWake(clockId: String, promptOverride: String?) {
     val store = AgentClockStore(applicationContext)
-    val item = store.getById(clockId) ?: return
+    val item = store.getById(clockId)
+    if (item == null) {
+      restoreOrStopAfterEmptyWake()
+      return
+    }
     val cfg = RuntimeConfigStore(applicationContext).load()
 
     // 1. Enqueue wake on the in-process bus so a live or newly opened MainActivity
@@ -225,22 +234,93 @@ class OpenCodeForegroundService : Service() {
         val url = snap?.url ?: "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}"
         val token = snap?.authToken ?: OpenCodeEngineManager.currentBridgeToken()
         val ws = item.workspacePath.ifBlank { RuntimeEnvironment.harnessWorkspaceDir(applicationContext) }
-        val conv =
-            JSONArray()
-                .put(
+        val threadStore = HarnessThreadStore(applicationContext)
+        val allThreads = threadStore.load().toMutableMap()
+        val priorMessages: List<OpenCodeMessage> =
+            if (item.sessionTarget == AgentClockSessionTarget.NEW_SESSION) {
+              val title = item.newSessionTitle.trim()
+              if (title.isNotBlank()) {
+                listOf(
+                    OpenCodeMessage.LedgerNote(
+                        id = "clk_session_${System.currentTimeMillis()}",
+                        sessionID = resolved.id,
+                        kind = "agent_clock",
+                        summary = "Agent Clock session · $title",
+                        createdAtMs = System.currentTimeMillis(),
+                    ),
+                )
+              } else {
+                emptyList()
+              }
+            } else {
+              allThreads[resolved.id].orEmpty()
+            }
+        val conv = JSONArray()
+        priorMessages.takeLast(24).forEach { msg ->
+          when (msg) {
+            is OpenCodeMessage.UserMessage -> {
+              if (msg.text.isNotBlank()) {
+                conv.put(
                     JSONObject()
                         .put("role", "user")
-                        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", prompt))),
+                        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", msg.text))),
                 )
+              }
+            }
+            is OpenCodeMessage.AssistantMessage -> {
+              val text =
+                  msg.parts
+                      .filterIsInstance<OpenCodeAssistantPart.TextPart>()
+                      .joinToString("\n\n") { it.text }
+              if (text.isNotBlank()) {
+                conv.put(
+                    JSONObject()
+                        .put("role", "assistant")
+                        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", text))),
+                )
+              }
+            }
+            is OpenCodeMessage.LedgerNote -> Unit
+          }
+        }
+        val wakeMessageText = "[Agent Clock · ${item.label}]\n$prompt"
+        conv.put(
+            JSONObject()
+                .put("role", "user")
+                .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", wakeMessageText))),
+        )
         ByoakHarnessLogger.info("Agent Clock background wake running (${item.label}) -> ${resolved.displayName}")
-        val res =
-            HarnessClient(url, token).run(
-                profile = resolved,
-                conversation = conv,
-                workspaceDir = ws,
-                onEvent = {},
-            )
-        res.getOrThrow()
+        val startedAt = System.currentTimeMillis()
+        val replyText =
+            HarnessClient(url, token)
+                .run(
+                    profile = resolved,
+                    conversation = conv,
+                    workspaceDir = ws,
+                    onEvent = {},
+                )
+                .getOrThrow()
+        val nowMs = System.currentTimeMillis()
+        val updatedThread =
+            priorMessages +
+                OpenCodeMessage.UserMessage(
+                    id = "clk_u_${item.id}_$startedAt",
+                    sessionID = resolved.id,
+                    text = wakeMessageText,
+                    createdAtMs = startedAt,
+                ) +
+                OpenCodeMessage.AssistantMessage(
+                    id = "clk_a_${item.id}_$nowMs",
+                    sessionID = resolved.id,
+                    agentId = resolved.displayName,
+                    modelRef = OpenCodeModelRef(providerID = resolved.providerId, id = resolved.model),
+                    parts = listOf(OpenCodeAssistantPart.TextPart(ordinal = 0, text = replyText)),
+                    createdAtMs = nowMs,
+                    completedAtMs = nowMs,
+                )
+        allThreads[resolved.id] = updatedThread
+        threadStore.save(allThreads)
+        replyText
       }
       AgentMode.OPENCODE -> {
         if (!OpenCodeEngineManager.isEngineAlive() || OpenCodeEngineManager.isBridgeOnly()) {
@@ -286,6 +366,16 @@ class OpenCodeForegroundService : Service() {
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
+
+  private fun restoreOrStopAfterEmptyWake() {
+    if (OpenCodeEngineManager.isEngineAlive()) {
+      updateOngoingNotification("Bridge (:1244) & OpenCode running")
+    } else {
+      releaseWakeLock()
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      stopSelf()
+    }
+  }
 
   private fun updateOngoingNotification(text: String) {
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager

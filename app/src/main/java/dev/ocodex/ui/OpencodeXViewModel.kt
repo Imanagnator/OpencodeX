@@ -256,6 +256,7 @@ data class ChatUiState(
     // v4.8.0: Microsoft Edge Neural TTS playback & 300+ voices catalog.
     val ttsSpeakingMessageId: String? = null,
     val ttsLoadingMessageId: String? = null,
+    val ttsUsingOfflineFallback: Boolean = false,
     val ttsVoices: List<EdgeVoiceInfo> = EdgeTtsEngine.CURATED_FALLBACK_VOICES,
     val ttsVoicesLoading: Boolean = false,
 ) {
@@ -523,6 +524,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           it.copy(
               ttsSpeakingMessageId = tts.speakingMessageId,
               ttsLoadingMessageId = tts.loadingMessageId,
+              ttsUsingOfflineFallback = tts.usingOfflineFallback,
           )
         }
       }
@@ -3562,6 +3564,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun setTtsVoice(voiceShortName: String) {
     val clean = voiceShortName.trim().ifBlank { EdgeTtsEngine.DEFAULT_VOICE }
+    edgeTtsEngine.stop()
     configStore.setTtsVoiceShortName(clean)
     _uiState.update { it.copy(providerConfig = it.providerConfig.copy(ttsVoiceShortName = clean)) }
     val label = _uiState.value.ttsVoices.firstOrNull { it.shortName == clean }?.displayName ?: clean

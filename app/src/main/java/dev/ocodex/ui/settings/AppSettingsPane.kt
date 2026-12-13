@@ -272,6 +272,9 @@ fun AppSettingsPane(
               .padding(horizontal = 11.dp, vertical = 10.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
+    val previewKey = "preview_${activeVoice.shortName}"
+    val isTestingActive = state.ttsSpeakingMessageId == previewKey
+    val isLoadingActive = state.ttsLoadingMessageId == previewKey
     Row(verticalAlignment = Alignment.CenterVertically) {
       Icon(
           Icons.AutoMirrored.Outlined.VolumeUp,
@@ -290,11 +293,30 @@ fun AppSettingsPane(
             overflow = TextOverflow.Ellipsis,
         )
         Text(
-            text = "${activeVoice.languageLabel} · ${state.ttsVoices.size} free Microsoft neural voices",
+            text =
+                when {
+                  isLoadingActive -> "Connecting to Microsoft Neural TTS…"
+                  isTestingActive && state.ttsUsingOfflineFallback -> "Offline fallback · using device voice"
+                  isTestingActive -> "Playing via Microsoft Neural TTS"
+                  else -> "${activeVoice.languageLabel} · ${state.ttsVoices.size} free Microsoft neural voices"
+                },
             style = MonoPillStyle,
-            color = palette.muted,
+            color = if (isTestingActive && state.ttsUsingOfflineFallback) palette.amber else palette.muted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+        )
+      }
+      TextButton(
+          onClick = {
+            if (isTestingActive || isLoadingActive) onStopTts() else onPreviewTtsVoice(activeVoice)
+          },
+          modifier = Modifier.testTag("test_active_tts_voice"),
+      ) {
+        Text(
+            text = if (isTestingActive || isLoadingActive) "Stop" else "Test",
+            style = MonoPillStyle,
+            color = if (isTestingActive || isLoadingActive) palette.red else palette.textDim,
+            fontWeight = FontWeight.SemiBold,
         )
       }
       TextButton(

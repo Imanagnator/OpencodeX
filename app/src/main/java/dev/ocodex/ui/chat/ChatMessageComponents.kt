@@ -39,8 +39,8 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PictureAsPdf
@@ -1373,7 +1373,7 @@ private fun ToolRunCard(
                 when (part.status) {
                   ToolRunStatus.COMPLETED -> Icons.Outlined.Check
                   ToolRunStatus.ERROR -> Icons.Outlined.ErrorOutline
-                  else -> Icons.Outlined.Build
+                  ToolRunStatus.RUNNING, ToolRunStatus.STREAMING -> Icons.Outlined.Build
                 },
             contentDescription = null,
             tint = statusColor,
@@ -1836,7 +1836,7 @@ fun FormRequestCard(
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
       Icon(
-          Icons.Outlined.HelpOutline,
+          Icons.AutoMirrored.Outlined.HelpOutline,
           contentDescription = null,
           tint = palette.accent,
           modifier = Modifier.size(16.dp),
