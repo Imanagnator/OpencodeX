@@ -2,7 +2,9 @@ package main
 
 import (
         "context"
+        "crypto/rand"
         "crypto/subtle"
+        "encoding/hex"
         "encoding/json"
         "flag"
         "fmt"
@@ -29,7 +31,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "4.5.4"
+var bridgeVersion = "4.7.0"
 
 func main() {
         if len(os.Args) > 1 {
@@ -41,6 +43,8 @@ func main() {
                 case "version", "--version":
                         fmt.Printf("opencodex-bridge %s (%s)\n", bridgeVersion, relocate.Capability)
                         return
+                case "ctl":
+                        os.Exit(runCtlCLI(os.Args[2:]))
                 case "serve":
                         os.Exit(runServer(os.Args[2:]))
                 }
@@ -73,13 +77,24 @@ func runServer(args []string) int {
         _ = os.MkdirAll(*home, 0o755)
         _ = os.MkdirAll(*wsDir, 0o755)
 
-        mgr := opencode.NewManager(*prefix, *home, *wsDir, *opencodeBin)
         wsSvc := &workspace.Service{
                 PrefixDir:    *prefix,
                 HomeDir:      *home,
                 WorkspaceDir: *wsDir,
         }
-        harnessSvc := &harness.Service{Workspace: wsSvc}
+        controlHub := workspace.NewControlHub(wsSvc)
+        harnessSvc := &harness.Service{Workspace: wsSvc, Control: controlHub}
+
+        // Scoped control token passed to child tools (`ocodex-ctl`) so OpenCode
+        // can request app-close, Agent Clock, and background jobs WITHOUT ever
+        // receiving BRIDGE_AUTH_TOKEN (which stays scrubbed per v4.5.3 P1-6).
+        ctrlTokBytes := make([]byte, 24)
+        _, _ = rand.Read(ctrlTokBytes)
+        controlToken := hex.EncodeToString(ctrlTokBytes)
+        _ = os.Setenv("OCODEX_CONTROL_TOKEN", controlToken)
+        _ = os.Setenv("OCODEX_BRIDGE_PORT", strconv.Itoa(*port))
+
+        mgr := opencode.NewManager(*prefix, *home, *wsDir, *opencodeBin)
 
         startedAt := time.Now()
         authToken := strings.TrimSpace(*token)
@@ -120,6 +135,21 @@ func runServer(args []string) int {
                                 !bearerTokenMatches(r.Header.Get("Authorization"), authToken) {
                                 writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized bridge token"})
                                 return
+                        }
+                        next(w, r)
+                }
+        }
+
+        // Accepts either the primary bridge auth token (Android app) OR the
+        // scoped OCODEX_CONTROL_TOKEN (OpenCode CLI helper `ocodex-ctl`).
+        requireAuthOrControl := func(next http.HandlerFunc) http.HandlerFunc {
+                return func(w http.ResponseWriter, r *http.Request) {
+                        if authToken != "" {
+                                hdr := r.Header.Get("Authorization")
+                                if !bearerTokenMatches(hdr, authToken) && !bearerTokenMatches(hdr, controlToken) {
+                                        writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized control token"})
+                                        return
+                                }
                         }
                         next(w, r)
                 }
@@ -195,6 +225,15 @@ func runServer(args []string) int {
         mux.HandleFunc("/api/bridge/fs/search", requireAuth(wsSvc.HandleSearchFiles))
         mux.HandleFunc("/api/bridge/fs/upload", requireAuth(wsSvc.HandleUploadFile))
         mux.HandleFunc("/api/bridge/fs/raw", requireAuth(wsSvc.HandleRawFile))
+        mux.HandleFunc("/api/bridge/fs/zip", requireAuth(wsSvc.HandleZipDownload))
+
+        // v4.7.0: AI app-control, Agent Clock & local background job endpoints
+        mux.HandleFunc("/api/bridge/control/request", requireAuthOrControl(controlHub.HandleControlRequest))
+        mux.HandleFunc("/api/bridge/control/events", requireAuth(controlHub.HandleControlEvents))
+        mux.HandleFunc("/api/bridge/control/pending", requireAuth(controlHub.HandleControlPending))
+        mux.HandleFunc("/api/bridge/jobs/start", requireAuthOrControl(controlHub.HandleJobsStart))
+        mux.HandleFunc("/api/bridge/jobs", requireAuthOrControl(controlHub.HandleJobsList))
+        mux.HandleFunc("/api/bridge/jobs/kill", requireAuthOrControl(controlHub.HandleJobsKill))
 
         // Git tool endpoints
         mux.HandleFunc("/api/bridge/git/status", requireAuth(wsSvc.HandleGitStatus))
@@ -265,6 +304,7 @@ func runServer(args []string) int {
         go func() {
                 <-sigCh
                 fmt.Println("opencodex-bridge: shutting down")
+                controlHub.StopAll()
                 mgr.Stop()
                 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
                 defer cancel()

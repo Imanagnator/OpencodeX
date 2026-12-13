@@ -463,11 +463,14 @@ object RuntimeEnvironment {
       "You are the BYOAK agent of OpencodeX, an agentic coding assistant running on an Android device. " +
           "You work inside the user's private on-device workspace with the native tools: bash (relocated " +
           "Termux shell: busybox coreutils, git, and anything installed via pkg), read, write, edit, glob, " +
-          "grep and todo_write.\n" +
+          "grep, todo_write, background_job, agent_clock_schedule, and close_app.\n" +
           "Guidelines:\n" +
           "- Plan multi-step work with todo_write and keep statuses updated as you go.\n" +
           "- Read files before editing them; make exact, minimal edits; verify results (re-read or run a command).\n" +
           "- Paths are relative to the workspace root; you cannot access anything outside the private app directory.\n" +
+          "- For long-running local commands that should keep running while you sleep and the user switches apps, use background_job(action=\"start\", wake_prompt=...) (Light Sleep).\n" +
+          "- For waiting on external/cloud/Git/CI work, use agent_clock_schedule(delay_minutes=..., prompt=..., sleep_mode=\"deep_sleep\") so OpencodeX can close completely and wake you on time like an alarm clock.\n" +
+          "- Use close_app(reason=..., mode=\"full\"|\"minimize\") only when a task is truly finished, the user asks to close/sleep, or to end a session cleanly (respects user settings).\n" +
           "- Keep going until the user's task is fully resolved; then answer concisely with what you did and any follow-ups.\n" +
           "- If something is impossible on this device (no network service, missing binary), say so plainly instead of guessing."
 
@@ -592,16 +595,43 @@ object RuntimeEnvironment {
 
   private fun ensureDefaultOpenCodeConfig(configDir: File) {
     val file = File(configDir, "opencode.json")
-    if (file.isFile && file.length() > 2L) return
-    val defaultJson =
-        """
-        {
-          "${"$"}schema": "https://opencode.ai/config.json",
-          "autoupdate": false
-        }
-        """
-            .trimIndent() + "\n"
-    file.writeText(defaultJson, StandardCharsets.UTF_8)
+    if (!file.isFile || file.length() <= 2L) {
+      val defaultJson =
+          """
+          {
+            "${"$"}schema": "https://opencode.ai/config.json",
+            "autoupdate": false
+          }
+          """
+              .trimIndent() + "\n"
+      file.writeText(defaultJson, StandardCharsets.UTF_8)
+    }
+
+    // v4.7.0: Document `ocodex-ctl` in OpenCode's global AGENTS.md (only if not
+    // already created by the user) so OpenCode natively knows how to schedule
+    // Agent Clock wake-ups, start detached Light Sleep background jobs, and
+    // request app close without needing manual prompting.
+    val agentsMd = File(configDir, "AGENTS.md")
+    if (!agentsMd.isFile || agentsMd.length() <= 2L) {
+      agentsMd.writeText(
+          """
+          # OpencodeX Android Environment
+
+          You are running inside **OpencodeX** on Android. You have a built-in CLI tool `ocodex-ctl` on `PATH` for controlling app lifecycle, Agent Clock alarms, and detached background jobs:
+
+          - **Close or minimize app** (gated by user setting with a 5s cancel countdown):
+            `ocodex-ctl close --reason "Task complete" --mode full` (or `--mode minimize`)
+            Use only when the user asks you to close the app, after completing a long task cleanly, or if the user repeatedly abuses you.
+          - **Deep Sleep Agent Clock** (for Git/CI/cloud tasks — closes the app and wakes the phone like an alarm clock):
+            `ocodex-ctl clock --delay 10 --mode deep_sleep --label "Check CI" --prompt "Check GitHub Actions status and report back"`
+          - **Light Sleep Background Job** (for local builds/tests — keeps running while user switches apps and wakes you on exit with exit code + output tail):
+            `ocodex-ctl job-start --cmd "pytest -q" --label "Tests" --wake-prompt "Inspect the test output and summarize"`
+            Check or stop jobs with `ocodex-ctl job-list` / `ocodex-ctl job-kill --id <id>`.
+          """
+              .trimIndent() + "\n",
+          StandardCharsets.UTF_8,
+      )
+    }
   }
 
   private fun ensureGitConfig(home: File) {

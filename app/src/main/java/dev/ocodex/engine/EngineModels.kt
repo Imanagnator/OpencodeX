@@ -117,6 +117,12 @@ data class ProviderConfig(
     // a custom provider id, plus the model to request). Empty until configured.
     val byoakProviderId: String = "",
     val byoakModel: String = "",
+    // v4.7.0: AI app-close autonomy & Agent Clock preferences.
+    val allowAgentAppClose: Boolean = false,
+    val agentClockEnabled: Boolean = true,
+    val agentClockMaxChain: Int = 3,
+    val agentClockAutoRunBackground: Boolean = true,
+    val agentClockAllowFullScreen: Boolean = true,
 )
 
 /**

@@ -9,7 +9,14 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.ocodex.BuildConfig
+import dev.ocodex.engine.AgentClockItem
+import dev.ocodex.engine.AgentClockPermissions
+import dev.ocodex.engine.AgentClockScheduler
+import dev.ocodex.engine.AgentClockStatus
+import dev.ocodex.engine.AgentClockStore
+import dev.ocodex.engine.AgentClockWakeBus
 import dev.ocodex.engine.AgentMode
+import dev.ocodex.engine.AgentSleepMode
 import dev.ocodex.engine.AiProviderEntry
 import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.ByoakDirectConfig
@@ -26,6 +33,9 @@ import dev.ocodex.engine.RuntimeConfigStore
 import dev.ocodex.engine.RuntimeEnvironment
 import dev.ocodex.engine.RuntimeSetupManager
 import dev.ocodex.engine.SetupSnapshot
+import dev.ocodex.engine.WorkspaceExporter
+import dev.ocodex.opencode.BackgroundJobInfo
+import dev.ocodex.opencode.BridgeControlEvent
 import dev.ocodex.opencode.BridgeWorkspaceClient
 import dev.ocodex.opencode.ByoakDirectClient
 import dev.ocodex.opencode.FsEntry
@@ -88,7 +98,15 @@ enum class ActivePanel {
   NONE,
   FILES,
   GIT,
+  CLOCK,
 }
+
+data class PendingAppCloseState(
+    val reason: String,
+    val mode: String, // "full" | "minimize"
+    val secondsRemaining: Int,
+    val blockedBySetting: Boolean = false,
+)
 
 data class WorkspaceFolder(
     val name: String,
@@ -222,6 +240,12 @@ data class ChatUiState(
     val files: FilesPanelState = FilesPanelState(),
     val git: GitPanelState = GitPanelState(),
     val ingestedFiles: List<IngestedFile> = emptyList(),
+    // v4.7.0: Workspace export, AI app-close countdown, Agent Clock & local background jobs.
+    val isExportingFile: Boolean = false,
+    val agentClocks: List<AgentClockItem> = emptyList(),
+    val backgroundJobs: List<BackgroundJobInfo> = emptyList(),
+    val clockPermissions: AgentClockPermissions = AgentClockPermissions(),
+    val pendingAppClose: PendingAppCloseState? = null,
 ) {
   val activeSession: OpenCodeSession?
     get() = sessions.firstOrNull { it.id == activeSessionId }
@@ -330,6 +354,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private val _exitRequested = MutableStateFlow(false)
   val exitRequested: StateFlow<Boolean> = _exitRequested.asStateFlow()
 
+  private val _minimizeRequested = MutableStateFlow(false)
+  val minimizeRequested: StateFlow<Boolean> = _minimizeRequested.asStateFlow()
+
+  private val clockStore = AgentClockStore(appContext)
+
   private val apiClient =
       OpenCodeApiClient(
           baseUrlProvider = { _uiState.value.activeEndpointUrl },
@@ -351,12 +380,16 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       )
 
   private var sseJob: Job? = null
+  private var controlEventsJob: Job? = null
+  private var appCloseCountdownJob: Job? = null
   private var toastClearJob: Job? = null
   private var autoRetryJob: Job? = null
   private var lastConnectedEndpoint: String? = null
   private var lastAutoConnectKey: String? = null
   private var lastAutoConnectAttemptMs: Long = 0L
   private var autoConnectFailStreak: Int = 0
+  private var activeWakeChainDepth: Int = 0
+  private val seenControlEventIds = ConcurrentHashMap.newKeySet<String>()
   // v4.2.2 BYOAK direct chat: the in-flight client (cancel handle) — one at a time.
   private var byoakClient: ByoakDirectClient? = null
 
@@ -407,6 +440,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(engine = snap) }
         val remoteConfigured = _uiState.value.providerConfig.remoteServerUrl.isNotBlank()
         if (snap.state is EngineState.Running) {
+          startControlEventStream()
           if (snap.bridgeOnly) {
             // v4.4.0: harness-only runtime — the bridge is live but no OpenCode
             // server sits behind it, so there is nothing to SSE-connect to and
@@ -427,6 +461,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         } else if (!remoteConfigured) {
           lastAutoConnectKey = null
           disconnectSse()
+          stopControlEventStream()
           _uiState.update { it.copy(isServerConnected = false, isSseLive = false) }
         }
       }
@@ -441,6 +476,21 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch {
       ByoakHarnessLogger.logs.collectLatest { entries ->
         _uiState.update { it.copy(harnessLogs = entries) }
+      }
+    }
+
+    AgentClockWakeBus.refresh(appContext)
+    refreshAgentClockPermissions()
+    viewModelScope.launch {
+      AgentClockWakeBus.clocks.collectLatest { items ->
+        _uiState.update { it.copy(agentClocks = items) }
+      }
+    }
+    viewModelScope.launch {
+      AgentClockWakeBus.pendingWake.collectLatest { pending ->
+        if (pending != null) {
+          executePendingAgentClockWake(pending)
+        }
       }
     }
 
@@ -1947,6 +1997,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
                       ByoakHarnessLogger.info("[${profile.displayName}] ${e.text}")
                       showToast(e.text)
                     }
+                    is HarnessEvent.AppControl -> {
+                      handleBridgeControlEvent(e.event)
+                    }
                     else -> Unit // run_started / turn / done are cosmetic only
                   }
                 },
@@ -2341,6 +2394,13 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       closePanel()
       return
     }
+    if (panel == ActivePanel.CLOCK) {
+      _uiState.update { it.copy(activePanel = ActivePanel.CLOCK, drawerOpen = false) }
+      AgentClockWakeBus.refresh(appContext)
+      refreshAgentClockPermissions()
+      refreshBackgroundJobs()
+      return
+    }
     if (!requireLocalBridge()) return
     _uiState.update { it.copy(activePanel = panel, drawerOpen = false) }
     when (panel) {
@@ -2350,6 +2410,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         browseFiles(dir)
       }
       ActivePanel.GIT -> refreshGitData()
+      ActivePanel.CLOCK,
       ActivePanel.NONE -> Unit
     }
   }
@@ -3192,8 +3253,484 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         }
   }
 
+  // ── v4.7.0: Workspace Downloads, AI App Close & Agent Clock ──
+
+  fun exportWorkspaceEntry(
+      sourcePath: String,
+      isDir: Boolean,
+      destUri: Uri,
+      includeJunk: Boolean = false,
+  ) {
+    val label = WorkspaceExporter.suggestedExportName(sourcePath, isDir)
+    _uiState.update { it.copy(isExportingFile = true) }
+    viewModelScope.launch {
+      val useBridge = _uiState.value.isUsingLocalBridge && OpenCodeEngineManager.isEngineAlive()
+      val res =
+          WorkspaceExporter.exportToUri(
+              context = appContext,
+              bridgeClient = bridgeClient,
+              useBridge = useBridge,
+              sourcePath = sourcePath,
+              isDir = isDir,
+              destUri = destUri,
+              includeJunk = includeJunk,
+          )
+      _uiState.update { it.copy(isExportingFile = false) }
+      res.onSuccess { bytes ->
+        val sizeStr =
+            when {
+              bytes < 1024L -> "$bytes B"
+              bytes < 1024L * 1024L -> "%.1f KB".format(bytes / 1024f)
+              else -> "%.1f MB".format(bytes / (1024f * 1024f))
+            }
+        showToast("Saved $label ($sizeStr)")
+      }.onFailure { err ->
+        showToast("Download failed: ${err.message ?: "unknown error"}", isError = true)
+      }
+    }
+  }
+
+  fun setAllowAgentAppClose(allowed: Boolean) {
+    configStore.setAllowAgentAppClose(allowed)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(allowAgentAppClose = allowed)) }
+    showToast(if (allowed) "AI app-close enabled (5s cancel countdown)" else "AI app-close disabled")
+  }
+
+  fun setAgentClockEnabled(enabled: Boolean) {
+    configStore.setAgentClockEnabled(enabled)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(agentClockEnabled = enabled)) }
+    if (!enabled) {
+      clockStore.loadAll()
+          .filter { it.status == AgentClockStatus.SCHEDULED }
+          .forEach { AgentClockScheduler.cancel(appContext, it.id) }
+      showToast("Agent Clock paused")
+    } else {
+      AgentClockScheduler.rescheduleAll(appContext)
+      showToast("Agent Clock enabled")
+    }
+  }
+
+  fun setAgentClockMaxChain(maxChain: Int) {
+    val clamped = maxChain.coerceIn(1, 10)
+    configStore.setAgentClockMaxChain(clamped)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(agentClockMaxChain = clamped)) }
+  }
+
+  fun setAgentClockAutoRunBackground(autoRun: Boolean) {
+    configStore.setAgentClockAutoRunBackground(autoRun)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(agentClockAutoRunBackground = autoRun)) }
+  }
+
+  fun setAgentClockAllowFullScreen(allowFullScreen: Boolean) {
+    configStore.setAgentClockAllowFullScreen(allowFullScreen)
+    _uiState.update { it.copy(providerConfig = it.providerConfig.copy(agentClockAllowFullScreen = allowFullScreen)) }
+  }
+
+  fun refreshAgentClockPermissions() {
+    val perms = AgentClockScheduler.inspectPermissions(appContext)
+    _uiState.update { it.copy(clockPermissions = perms) }
+  }
+
+  fun consumeMinimizeRequest() {
+    _minimizeRequested.value = false
+  }
+
+  fun minimizeToBackground() {
+    _minimizeRequested.value = true
+  }
+
+  fun cancelPendingAppClose() {
+    appCloseCountdownJob?.cancel()
+    appCloseCountdownJob = null
+    _uiState.update { it.copy(pendingAppClose = null) }
+    showToast("Cancelled AI app close")
+  }
+
+  fun confirmPendingAppCloseNow() {
+    val pending = _uiState.value.pendingAppClose ?: return
+    appCloseCountdownJob?.cancel()
+    appCloseCountdownJob = null
+    _uiState.update { it.copy(pendingAppClose = null) }
+    if (pending.mode == "minimize") {
+      minimizeToBackground()
+    } else {
+      exitApplication()
+    }
+  }
+
+  fun triggerAgentAppClose(reason: String, mode: String = "full") {
+    val cleanReason = reason.trim().ifBlank { "Task completed" }
+    val normalizedMode = if (mode.equals("minimize", ignoreCase = true)) "minimize" else "full"
+    val allowed = _uiState.value.providerConfig.allowAgentAppClose
+    ByoakHarnessLogger.info("AI close_app requested (mode=$normalizedMode, allowed=$allowed): $cleanReason")
+    if (!allowed) {
+      _uiState.update {
+        it.copy(
+            pendingAppClose =
+                PendingAppCloseState(
+                    reason = cleanReason,
+                    mode = normalizedMode,
+                    secondsRemaining = 0,
+                    blockedBySetting = true,
+                ),
+        )
+      }
+      return
+    }
+    appCloseCountdownJob?.cancel()
+    appCloseCountdownJob =
+        viewModelScope.launch {
+          for (sec in 5 downTo 1) {
+            _uiState.update {
+              it.copy(
+                  pendingAppClose =
+                      PendingAppCloseState(
+                          reason = cleanReason,
+                          mode = normalizedMode,
+                          secondsRemaining = sec,
+                          blockedBySetting = false,
+                      ),
+              )
+            }
+            delay(1_000L)
+          }
+          _uiState.update { it.copy(pendingAppClose = null) }
+          if (normalizedMode == "minimize") {
+            minimizeToBackground()
+          } else {
+            exitApplication()
+          }
+        }
+  }
+
+  fun scheduleAgentClock(
+      label: String,
+      prompt: String,
+      delayMinutes: Int,
+      sleepMode: AgentSleepMode,
+      watchCommand: String = "",
+      watchJobId: String = "",
+      closeAfterWake: Boolean = false,
+      sleepImmediately: Boolean = false,
+      fromAiTool: Boolean = false,
+  ) {
+    val cfg = _uiState.value.providerConfig
+    if (!cfg.agentClockEnabled) {
+      showToast("Agent Clock is disabled in App Settings", isError = true)
+      return
+    }
+    val cleanPrompt = prompt.trim()
+    if (cleanPrompt.isEmpty()) {
+      showToast("Enter a wake-up prompt for the Agent Clock", isError = true)
+      return
+    }
+    val nextDepth = if (fromAiTool) activeWakeChainDepth + 1 else 1
+    if (fromAiTool && nextDepth > cfg.agentClockMaxChain) {
+      val msg =
+          "Agent Clock safety limit reached (${cfg.agentClockMaxChain} consecutive auto-wakeups). Reset or raise the cap in App Settings."
+      ByoakHarnessLogger.warn(msg)
+      showToast(msg, isError = true)
+      return
+    }
+
+    viewModelScope.launch {
+      val cleanLabel = label.trim().ifBlank { "Agent Clock" }
+      val ws = _uiState.value.activeWorkspacePath.ifBlank { RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath }
+      var resolvedJobId = watchJobId.trim()
+      val cleanCmd = watchCommand.trim()
+
+      // If user supplied a local command to watch in Light Sleep, start it on the bridge now.
+      if (sleepMode == AgentSleepMode.LIGHT_SLEEP && cleanCmd.isNotEmpty() && resolvedJobId.isEmpty()) {
+        if (!OpenCodeEngineManager.isEngineAlive()) {
+          val booted = withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
+          if (!booted) {
+            showToast("Could not start local bridge for background job", isError = true)
+            return@launch
+          }
+        }
+        val started =
+            runCatching {
+              bridgeClient.startBackgroundJob(
+                  command = cleanCmd,
+                  dir = ws,
+                  wakePrompt = cleanPrompt,
+                  wakeLabel = cleanLabel,
+              )
+            }.getOrElse { err ->
+              showToast("Background job failed: ${err.message ?: "unknown"}", isError = true)
+              return@launch
+            }
+        resolvedJobId = started.id
+        refreshBackgroundJobs()
+      }
+
+      val now = System.currentTimeMillis()
+      val clampedDelay =
+          when {
+            delayMinutes >= 1 -> delayMinutes.coerceAtMost(10_080)
+            resolvedJobId.isNotEmpty() -> 0
+            else -> 1
+          }
+      val triggerAtMs = if (clampedDelay > 0) now + clampedDelay * 60_000L else 0L
+      val item =
+          AgentClockItem(
+              id = "clk_${now}_${(1000..9999).random()}",
+              label = cleanLabel,
+              prompt = cleanPrompt,
+              triggerAtMs = triggerAtMs,
+              createdAtMs = now,
+              sleepMode = sleepMode,
+              targetAgentMode = cfg.agentMode,
+              targetSessionId = _uiState.value.activeSessionId.orEmpty(),
+              targetHarnessProfileId = _uiState.value.activeHarnessProfileId,
+              workspacePath = ws,
+              watchJobId = resolvedJobId,
+              watchCommand = cleanCmd,
+              closeAfterWake = closeAfterWake,
+              chainDepth = nextDepth,
+              status = AgentClockStatus.SCHEDULED,
+          )
+      clockStore.upsert(item)
+
+      val exactUsed =
+          if (triggerAtMs > 0L) {
+            AgentClockScheduler.schedule(appContext, item)
+          } else {
+            true
+          }
+
+      ByoakHarnessLogger.info(
+          "Agent Clock scheduled: \"${item.label}\" · ${sleepMode.displayName} · delay=${clampedDelay}m · job=${resolvedJobId.ifBlank { "none" }} · chain=$nextDepth/${cfg.agentClockMaxChain}",
+      )
+
+      if (sleepMode == AgentSleepMode.LIGHT_SLEEP) {
+        OpenCodeForegroundService.enterLightSleep(appContext, cleanLabel)
+        showToast(
+            if (resolvedJobId.isNotEmpty()) "Light Sleep active · watching job $resolvedJobId"
+            else "Light Sleep Agent Clock set (${clampedDelay}m)",
+        )
+        if (sleepImmediately) {
+          delay(450L)
+          minimizeToBackground()
+        }
+      } else {
+        showToast(
+            if (exactUsed) "Deep Sleep Alarm set for ${clampedDelay}m · ${item.label}"
+            else "Alarm set (${clampedDelay}m) — grant Exact Alarms in Settings for Doze precision",
+        )
+        if (sleepImmediately) {
+          delay(550L)
+          exitApplication()
+        } else if (fromAiTool && cfg.allowAgentAppClose) {
+          triggerAgentAppClose("Deep Sleep Agent Clock armed (${clampedDelay}m): ${item.label}", mode = "full")
+        }
+      }
+    }
+  }
+
+  fun cancelAgentClock(clockId: String) {
+    AgentClockScheduler.cancel(appContext, clockId)
+    val item = clockStore.getById(clockId)
+    clockStore.updateStatus(clockId, AgentClockStatus.CANCELLED, "Cancelled by user")
+    if (item != null && item.watchJobId.isNotBlank()) {
+      killBackgroundJob(item.watchJobId)
+    }
+    showToast("Agent Clock cancelled")
+  }
+
+  fun runAgentClockNow(clockId: String) {
+    val item = clockStore.getById(clockId) ?: return
+    AgentClockScheduler.cancel(appContext, clockId)
+    clockStore.updateStatus(clockId, AgentClockStatus.FIRED, "Triggered manually")
+    AgentClockWakeBus.enqueueWake(clockId)
+    closePanel()
+  }
+
+  fun clearAgentClockHistory() {
+    clockStore.clearHistory()
+    showToast("Cleared past Agent Clock entries")
+  }
+
+  fun refreshBackgroundJobs() {
+    if (!_uiState.value.isUsingLocalBridge || !OpenCodeEngineManager.isEngineAlive()) {
+      _uiState.update { it.copy(backgroundJobs = emptyList()) }
+      return
+    }
+    viewModelScope.launch {
+      runCatching { bridgeClient.listBackgroundJobs() }
+          .onSuccess { jobs -> _uiState.update { it.copy(backgroundJobs = jobs) } }
+    }
+  }
+
+  fun killBackgroundJob(jobId: String) {
+    if (jobId.isBlank()) return
+    viewModelScope.launch {
+      runCatching { bridgeClient.killBackgroundJob(jobId) }
+          .onSuccess {
+            showToast("Stopped background job $jobId")
+            refreshBackgroundJobs()
+          }
+          .onFailure { err ->
+            showToast("Could not stop job: ${err.message ?: "unknown"}", isError = true)
+          }
+    }
+  }
+
+  fun handleAgentClockWakeFromActivity(clockId: String) {
+    val item = clockStore.getById(clockId) ?: return
+    if (item.status == AgentClockStatus.COMPLETED || item.status == AgentClockStatus.CANCELLED) return
+    AgentClockWakeBus.enqueueWake(clockId)
+  }
+
+  private fun executePendingAgentClockWake(pending: AgentClockWakeBus.PendingWake) {
+    AgentClockWakeBus.consumeWake(pending.clockId)
+    val item = clockStore.getById(pending.clockId) ?: return
+    if (item.status == AgentClockStatus.COMPLETED || item.status == AgentClockStatus.CANCELLED) return
+
+    activeWakeChainDepth = item.chainDepth
+    val effectivePrompt = pending.promptOverride?.takeIf { it.isNotBlank() } ?: item.prompt
+    ByoakHarnessLogger.info("Agent Clock woke UI: \"${item.label}\" (chain=${item.chainDepth}, mode=${item.targetAgentMode.wireValue})")
+    showToast("Agent Clock woke: ${item.label}")
+
+    viewModelScope.launch {
+      // Switch workspace & agent mode to match the clock target.
+      if (item.workspacePath.isNotBlank() && File(item.workspacePath).isDirectory) {
+        if (_uiState.value.activeWorkspacePath != item.workspacePath) {
+          configStore.setActiveWorkspace(item.workspacePath)
+          _uiState.update { it.copy(activeWorkspacePath = item.workspacePath) }
+        }
+      }
+      if (item.targetAgentMode != _uiState.value.providerConfig.agentMode) {
+        setAgentMode(item.targetAgentMode)
+      }
+      if (item.targetAgentMode == AgentMode.BYOAK_HARNESS && item.targetHarnessProfileId.isNotBlank()) {
+        if (_uiState.value.harnessProfiles.any { it.id == item.targetHarnessProfileId }) {
+          setActiveHarnessProfile(item.targetHarnessProfileId)
+        }
+      }
+
+      // Wait for local OpenCode engine to become ready if needed (up to 45s)
+      if (item.targetAgentMode == AgentMode.OPENCODE && !_uiState.value.isServerConnected) {
+        if (OpenCodeEngineManager.snapshot.value.state !is EngineState.Starting) {
+          startLocalEngine()
+        }
+        val deadline = System.currentTimeMillis() + 45_000L
+        while (!_uiState.value.isServerConnected && System.currentTimeMillis() < deadline) {
+          delay(400L)
+        }
+        if (!_uiState.value.isServerConnected) {
+          clockStore.updateStatus(item.id, AgentClockStatus.FAILED, "OpenCode engine did not connect in time")
+          showToast("Agent Clock could not connect to OpenCode engine", isError = true)
+          return@launch
+        }
+        if (item.targetSessionId.isNotBlank() && _uiState.value.sessions.any { it.id == item.targetSessionId }) {
+          selectSession(item.targetSessionId)
+        }
+      }
+
+      clockStore.updateStatus(item.id, AgentClockStatus.COMPLETED, "Woke & sent prompt: ${effectivePrompt.take(120)}")
+      sendPrompt(overrideText = "[Agent Clock · ${item.label}]\n$effectivePrompt")
+    }
+  }
+
+  private fun startControlEventStream() {
+    if (controlEventsJob?.isActive == true) return
+    if (!_uiState.value.isUsingLocalBridge) return
+    controlEventsJob =
+        viewModelScope.launch {
+          while (true) {
+            if (!OpenCodeEngineManager.isEngineAlive()) {
+              delay(1_500L)
+              continue
+            }
+            runCatching {
+              bridgeClient.streamControlEvents { ev ->
+                handleBridgeControlEvent(ev)
+              }
+            }
+            delay(2_000L)
+          }
+        }
+  }
+
+  private fun stopControlEventStream() {
+    controlEventsJob?.cancel()
+    controlEventsJob = null
+  }
+
+  private fun handleBridgeControlEvent(ev: BridgeControlEvent) {
+    if (ev.id.isNotBlank() && !seenControlEventIds.add(ev.id)) {
+      return
+    }
+    when (ev.action) {
+      "close_app" -> {
+        viewModelScope.launch {
+          triggerAgentAppClose(reason = ev.reason, mode = ev.mode.ifBlank { "full" })
+        }
+      }
+      "schedule_clock" -> {
+        viewModelScope.launch {
+          val mode =
+              if (ev.mode.equals("light_sleep", ignoreCase = true) || ev.jobId.isNotBlank()) {
+                AgentSleepMode.LIGHT_SLEEP
+              } else {
+                AgentSleepMode.DEEP_SLEEP
+              }
+          scheduleAgentClock(
+              label = ev.label.ifBlank { "Agent Clock" },
+              prompt = ev.prompt,
+              delayMinutes = ev.delayMinutes,
+              sleepMode = mode,
+              watchCommand = ev.command,
+              watchJobId = ev.jobId,
+              closeAfterWake = ev.closeAfterWake,
+              sleepImmediately = false,
+              fromAiTool = true,
+          )
+        }
+      }
+      "cancel_clock" -> {
+        if (ev.clockId.isNotBlank()) {
+          viewModelScope.launch { cancelAgentClock(ev.clockId) }
+        }
+      }
+      "job_completed" -> {
+        viewModelScope.launch {
+          refreshBackgroundJobs()
+          val matchedClock = clockStore.findScheduledByJobId(ev.jobId)
+          if (matchedClock != null) {
+            AgentClockScheduler.cancel(appContext, matchedClock.id)
+            val tail = ev.outputTail.trim().takeLast(2500)
+            val enrichedPrompt =
+                buildString {
+                  append(matchedClock.prompt)
+                  append("\n\n[Local background job finished]")
+                  append("\nJob ID: ").append(ev.jobId)
+                  append("\nCommand: ").append(ev.command.ifBlank { matchedClock.watchCommand })
+                  append("\nStatus: ").append(ev.mode.ifBlank { if (ev.exitCode == 0) "completed" else "failed" })
+                  append(" (exit code ").append(ev.exitCode).append(", ").append(ev.durationMs).append(" ms)")
+                  if (tail.isNotBlank()) {
+                    append("\nOutput tail:\n").append(tail)
+                  }
+                }
+            clockStore.updateStatus(
+                matchedClock.id,
+                AgentClockStatus.FIRED,
+                "Background job finished (exit ${ev.exitCode}) — waking AI",
+            )
+            OpenCodeForegroundService.wakeForAgentClock(appContext, matchedClock.id, enrichedPrompt)
+          } else {
+            showToast("Background job finished (exit ${ev.exitCode}): ${ev.command.take(40)}")
+          }
+        }
+      }
+    }
+  }
+
   override fun onCleared() {
     disconnectSse()
+    stopControlEventStream()
+    appCloseCountdownJob?.cancel()
     super.onCleared()
   }
 }

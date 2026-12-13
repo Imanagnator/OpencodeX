@@ -204,6 +204,18 @@ object TermuxBootstrapManager {
     )
     chmod0755(patchPrefixScript)
 
+    // 1b. $PREFIX/bin/ocodex-ctl (v4.7.0: OpenCode CLI bridge to Agent Clock, background jobs & app-close)
+    val ocodexCtlScript = File(binDir, "ocodex-ctl")
+    ocodexCtlScript.writeText(
+        """
+        #!$shPath
+        exec "$bridgePath" ctl "${'$'}@"
+        """
+            .trimIndent() + "\n",
+        StandardCharsets.UTF_8,
+    )
+    chmod0755(ocodexCtlScript)
+
     // 2. $PREFIX/libexec/ocodex/relocate-debs (APT DPkg::Pre-Install-Pkgs hook)
     val relocateHook = File(libexecDir, "relocate-debs")
     relocateHook.writeText(

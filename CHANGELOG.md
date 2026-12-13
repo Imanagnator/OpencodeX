@@ -11,6 +11,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.7.0] - 2026-12-12
+
+Workspace Downloads, AI Agent App-Close Capacity, and the two-mode Agent Clock (Deep Sleep exact alarms + Light Sleep background job watcher) — all wired end-to-end across the Go bridge, Android AlarmManager/ForegroundService, BYOAK Harness tools, OpenCode CLI (`ocodex-ctl`), and Jetpack Compose UI.
+
+### Added
+- **Workspace Downloads (zero-permission Android SAF):**
+  - Download any single file (text or binary, up to 100 MiB) from the Files panel overflow menu or directly inside the File Editor header / binary read-only screen via `ActivityResultContracts.CreateDocument`.
+  - Download any folder or the entire current workspace as a `.zip` archive via the Files panel top-bar Download button or folder overflow menu.
+  - Streaming jail-safe Go bridge endpoint `GET /api/bridge/fs/zip` (skips symlinks and build junk like `.git`, `node_modules`, `.gradle`, `build` by default; 2,500-file / 150 MiB cap), plus a canonical jail-checked local fallback in `WorkspaceExporter` so exports still work even when the bridge is stopped.
+- **AI Agent App-Close Capacity (opt-in with 5-second safety countdown):**
+  - Native BYOAK Harness tool `close_app` (`reason`, `mode="full"|"minimize"`) and OpenCode CLI command `ocodex-ctl close` (`$PREFIX/bin/ocodex-ctl`).
+  - Controlled by **App Settings → Allow AI to close app** (default OFF). When enabled, displays a live 5-second cancellable banner (`Cancel` / `Close now`) showing the AI's reason before cleanly shutting down or minimizing. When disabled, shows a non-destructive notice banner with `Dismiss` / `Close now`.
+- **Two-Mode Agent Clock & Local Background Jobs:**
+  - **Deep Sleep (Full App Close + Exact Alarm Clock):** Designed for Git/CI/cloud tasks. Persists prompt, session, workspace, and active agent mode in `AgentClockStore`, schedules a real Android `AlarmManager.setAlarmClock`, cleanly closes OpencodeX, wakes the device over the lock screen like an alarm clock (`USE_FULL_SCREEN_INTENT` + `setShowWhenLocked` / `setTurnScreenOn` when locked; high-priority heads-up notification + optional background auto-run or optional overlay when screen is active), and auto-dispatches the saved prompt. Survives reboots via `AgentClockBootReceiver`.
+  - **Light Sleep (Background Mode + Local Job Watcher):** Designed for local commands. Starts detached local commands on the Go bridge (`/api/bridge/jobs/start`, `/api/bridge/jobs`, `/api/bridge/jobs/kill`, 16 KiB rolling output tail), keeps the engine alive in `OpenCodeForegroundService` so you can switch to other apps (`moveTaskToBack`), and immediately wakes the AI with exit code + output tail when the job exits (or when a backup timer fires).
+  - **AI & User Controls:** Dedicated slide-over **Agent Clock** panel (alarm icon in top bar with active dot) to schedule Deep/Light Sleep clocks, monitor live countdowns and local background jobs, trigger `Run now`, or cancel/stop jobs. Both BYOAK Harness (`agent_clock_schedule`, `background_job`) and OpenCode (`ocodex-ctl clock`, `ocodex-ctl job-start`) can arm clocks and background jobs natively.
+  - **App Settings Autonomy & Permissions Checklist:** Live Green/Amber status rows with one-tap Android Settings intents for Unrestricted Background (Battery Optimization), Exact Alarms & Reminders, Full-Screen Alarm Wake, Notifications, and optional Display Over Other Apps, plus a configurable autonomous wake-up chain cap (`1x`, `3x` default, `5x`, `10x`) to prevent runaway loops.
+
+### Security
+- **Scoped `OCODEX_CONTROL_TOKEN` isolation:** Preserves the v4.5.3 P1-6 boundary where `BRIDGE_AUTH_TOKEN` is scrubbed from OpenCode's child environment. The Go bridge mints a separate per-boot `OCODEX_CONTROL_TOKEN` accepted *only* on `/api/bridge/control/request` and `/api/bridge/jobs/*` (never on `/api/bridge/fs/*`, `/api/bridge/git/*`, or `/api/bridge/harness/*`), enabling `$PREFIX/bin/ocodex-ctl` without expanding filesystem or credential privileges.
+
+### Honest Notes / Platform Limits
+- Android 10+ background activity launch restrictions mean that while you are actively using another app (screen unlocked), an alarm shows a high-priority heads-up notification + runs the prompt in the background by default unless you optionally grant *Display over other apps* in App Settings. When the screen is locked/off, `USE_FULL_SCREEN_INTENT` wakes the screen and opens OpencodeX directly like an alarm clock.
+- Local background commands run in Light Sleep require the foreground service and Unrestricted Battery Optimization; closing the app fully (Deep Sleep) intentionally stops local processes.
+
 ## [4.6.0] - 2026-12-12
 
 Interactive Git, a real PTY fix, hardened resumable downloads, search that sees hidden directories, six locales, and the last fingerprint removed from `/health` — the v4.6 items promised in the 4.5.4 report's "known gaps" list, each verified against the actual source or the upstream binary before changing it.

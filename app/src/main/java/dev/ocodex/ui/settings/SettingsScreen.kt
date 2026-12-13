@@ -72,7 +72,7 @@ enum class SettingsCategory(
   APP_SETTINGS(
       id = "app_settings",
       windowTitle = "App Settings",
-      windowSubtitle = "theme · active agent · status · exit",
+      windowSubtitle = "theme · autonomy · clock · permissions · exit",
   ),
   OPENCODE(
       id = "opencode",
@@ -127,6 +127,13 @@ fun SettingsScreen(
     onRemoveHarnessKey: (String, Int) -> Unit,
     onSetHarnessSystemPrompt: (String, String) -> Unit,
     onSetHarnessToolsEnabled: (String, Boolean) -> Unit,
+    onSetAllowAgentAppClose: (Boolean) -> Unit,
+    onSetAgentClockEnabled: (Boolean) -> Unit,
+    onSetAgentClockMaxChain: (Int) -> Unit,
+    onSetAgentClockAutoRunBackground: (Boolean) -> Unit,
+    onSetAgentClockAllowFullScreen: (Boolean) -> Unit,
+    onRefreshClockPermissions: () -> Unit,
+    onOpenAgentClockPanel: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   var selectedCategory by rememberSaveable(initialCategory) { mutableStateOf(initialCategory) }
@@ -206,6 +213,16 @@ fun SettingsScreen(
                     state = state,
                     onSetTheme = onSetTheme,
                     onSetAgentMode = onSetAgentMode,
+                    onSetAllowAgentAppClose = onSetAllowAgentAppClose,
+                    onSetAgentClockEnabled = onSetAgentClockEnabled,
+                    onSetAgentClockMaxChain = onSetAgentClockMaxChain,
+                    onSetAgentClockAutoRunBackground = onSetAgentClockAutoRunBackground,
+                    onSetAgentClockAllowFullScreen = onSetAgentClockAllowFullScreen,
+                    onRefreshClockPermissions = onRefreshClockPermissions,
+                    onOpenAgentClockPanel = {
+                      onDismiss()
+                      onOpenAgentClockPanel()
+                    },
                     onOpenCategory = { selectedCategory = it },
                     onReplayIntro = onReplayIntro,
                     onRequestReset = { confirmReset = true },

@@ -8,18 +8,29 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.ocodex.BuildConfig
 import dev.ocodex.MainActivity
 import dev.ocodex.R
+import dev.ocodex.opencode.ByoakDirectClient
+import dev.ocodex.opencode.HarnessClient
+import dev.ocodex.opencode.OpenCodeApiClient
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
- * Foreground service that keeps the local ARM64 `opencode serve` engine alive
- * while the user switches apps or leaves long-running agent tasks running.
+ * Foreground service that keeps the local ARM64 bridge/engine alive while the
+ * user switches apps, watches Light Sleep local background tasks, and executes
+ * Agent Clock alarm wake-ups (full-screen wake when locked + background prompt
+ * dispatch when the user is in another app).
  */
 class OpenCodeForegroundService : Service() {
   private var wakeLock: PowerManager.WakeLock? = null
@@ -48,6 +59,29 @@ class OpenCodeForegroundService : Service() {
             .start()
         return START_STICKY
       }
+      ACTION_LIGHT_SLEEP_WATCH -> {
+        val label = intent.getStringExtra(EXTRA_STATUS_TEXT).orEmpty().ifBlank { "background task" }
+        ensureNotificationChannel()
+        promoteForeground("Light Sleep · watching $label")
+        acquireWakeLock()
+        return START_STICKY
+      }
+      ACTION_WAKE_AGENT_CLOCK -> {
+        val clockId = intent.getStringExtra(AgentClockScheduler.EXTRA_CLOCK_ID).orEmpty()
+        val promptOverride = intent.getStringExtra(EXTRA_PROMPT_OVERRIDE)
+        ensureNotificationChannel()
+        ensureAlarmNotificationChannel()
+        promoteForeground("Agent Clock waking up…")
+        acquireWakeLock()
+        if (clockId.isNotBlank()) {
+          Thread(
+                  { handleAgentClockWake(clockId, promptOverride) },
+                  "opencodex-agent-clock-wake",
+              )
+              .start()
+        }
+        return START_STICKY
+      }
       else -> {
         ensureNotificationChannel()
         promoteForeground("Starting Go bridge on 127.0.0.1:${BuildConfig.BRIDGE_PORT}…")
@@ -65,6 +99,165 @@ class OpenCodeForegroundService : Service() {
     }
   }
 
+  private fun handleAgentClockWake(clockId: String, promptOverride: String?) {
+    val store = AgentClockStore(applicationContext)
+    val item = store.getById(clockId) ?: return
+    val cfg = RuntimeConfigStore(applicationContext).load()
+
+    // 1. Enqueue wake on the in-process bus so a live or newly opened MainActivity
+    // picks it up immediately and dispatches the prompt in the visible chat UI.
+    AgentClockWakeBus.enqueueWake(clockId, promptOverride)
+
+    // 2. Fire the alarm-clock notification with full-screen wake intent (wakes the
+    // screen over lock screen when locked, or pops a heads-up alert when active).
+    val notifId = CLOCK_NOTIFICATION_ID_BASE + (AgentClockScheduler.requestCodeFor(clockId) % 500)
+    postAgentClockAlarmNotification(item, notifId, cfg.agentClockAllowFullScreen)
+
+    // 3. If the screen is OFF or optional "Display over other apps" is granted,
+    // bring MainActivity to the foreground directly.
+    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val screenOff = pm?.isInteractive == false
+    val canOverlay = runCatching { Settings.canDrawOverlays(applicationContext) }.getOrDefault(false)
+    if (screenOff || canOverlay) {
+      val launchIntent =
+          Intent(applicationContext, MainActivity::class.java).apply {
+            flags =
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(AgentClockScheduler.EXTRA_CLOCK_ID, clockId)
+            putExtra(AgentClockScheduler.EXTRA_WAKE_FROM_CLOCK, true)
+          }
+      runCatching { startActivity(launchIntent) }
+    }
+
+    // 4. Give MainActivity ~2.5s to come up and consume the wake event cleanly.
+    // If MainActivity is NOT in the foreground (e.g., user is using another app
+    // and Android kept the Activity behind the heads-up notification) AND
+    // auto-run-in-background is enabled, execute the saved prompt directly here
+    // and post a completion notification with the AI's reply!
+    try {
+      Thread.sleep(2_500L)
+    } catch (_: InterruptedException) {
+      return
+    }
+    val stillPending = AgentClockWakeBus.pendingWake.value?.clockId == clockId
+    if (!stillPending) {
+      return
+    }
+    if (!cfg.agentClockAutoRunBackground) {
+      updateOngoingNotification("Agent Clock ready: ${item.label} (tap notification to run)")
+      return
+    }
+
+    AgentClockWakeBus.consumeWake(clockId)
+    val effectivePrompt = promptOverride?.takeIf { it.isNotBlank() } ?: item.prompt
+    updateOngoingNotification("Agent Clock running: ${item.label}")
+    val replyResult = runBackgroundWakePrompt(item, cfg, effectivePrompt)
+    replyResult.fold(
+        onSuccess = { summary ->
+          val clean = summary.trim().ifBlank { "Completed wake check." }.take(280)
+          store.updateStatus(clockId, AgentClockStatus.COMPLETED, clean)
+          postAgentClockResultNotification(item, notifId, clean, isError = false)
+          if (item.closeAfterWake && cfg.allowAgentAppClose) {
+            OpenCodeEngineManager.stopEngine()
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+          } else {
+            updateOngoingNotification("Agent Clock finished: ${item.label}")
+          }
+        },
+        onFailure = { err ->
+          val msg = err.message ?: "Wake prompt failed"
+          store.updateStatus(clockId, AgentClockStatus.FAILED, msg.take(240))
+          postAgentClockResultNotification(item, notifId, msg, isError = true)
+          updateOngoingNotification("Agent Clock failed: ${item.label}")
+        },
+    )
+  }
+
+  private fun runBackgroundWakePrompt(
+      item: AgentClockItem,
+      cfg: ProviderConfig,
+      prompt: String,
+  ): Result<String> = runCatching {
+    when (item.targetAgentMode) {
+      AgentMode.BYOAK_DIRECT -> {
+        val direct =
+            RuntimeEnvironment.resolveByoakDirectConfig(applicationContext, cfg, requireModel = true)
+                ?: error("BYOAK Direct provider/model is not configured")
+        val sb = StringBuilder()
+        val msg =
+            dev.ocodex.opencode.OpenCodeMessage.UserMessage(
+                id = "clock_${item.id}",
+                sessionID = "agent-clock",
+                text = prompt,
+                createdAtMs = System.currentTimeMillis(),
+            )
+        ByoakDirectClient(direct)
+            .streamChat(
+                history = listOf(msg),
+                onDelta = { sb.append(it) },
+            )
+            .getOrThrow()
+        sb.toString()
+      }
+      AgentMode.BYOAK_HARNESS -> {
+        if (!OpenCodeEngineManager.isEngineAlive()) {
+          val ok = OpenCodeEngineManager.startBridgeOnlyBlocking(applicationContext)
+          if (!ok) error("Go bridge failed to start for BYOAK wake-up")
+        }
+        val store = RuntimeConfigStore(applicationContext)
+        val profiles = store.readHarnessProfiles()
+        val raw =
+            profiles.firstOrNull { it.id == item.targetHarnessProfileId }
+                ?: profiles.firstOrNull { it.id == store.readActiveHarnessProfileId() }
+                ?: profiles.firstOrNull()
+                ?: error("No BYOAK harness agent profile configured")
+        val resolved = RuntimeEnvironment.resolveHarnessProfile(raw) ?: error("Invalid BYOAK harness profile endpoint")
+        val snap = OpenCodeEngineManager.snapshot.value.state as? EngineState.Running
+        val url = snap?.url ?: "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}"
+        val token = snap?.authToken ?: OpenCodeEngineManager.currentBridgeToken()
+        val ws = item.workspacePath.ifBlank { RuntimeEnvironment.harnessWorkspaceDir(applicationContext) }
+        val conv =
+            JSONArray()
+                .put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", prompt))),
+                )
+        ByoakHarnessLogger.info("Agent Clock background wake running (${item.label}) -> ${resolved.displayName}")
+        val res =
+            HarnessClient(url, token).run(
+                profile = resolved,
+                conversation = conv,
+                workspaceDir = ws,
+                onEvent = {},
+            )
+        res.getOrThrow()
+      }
+      AgentMode.OPENCODE -> {
+        if (!OpenCodeEngineManager.isEngineAlive() || OpenCodeEngineManager.isBridgeOnly()) {
+          val ok = OpenCodeEngineManager.startEngineBlocking(applicationContext)
+          if (!ok) error("Local OpenCode engine failed to start for Agent Clock wake-up")
+        }
+        val running = OpenCodeEngineManager.snapshot.value.state as? EngineState.Running
+        val baseUrl = cfg.remoteServerUrl.trim().ifBlank { running?.url ?: "http://127.0.0.1:${BuildConfig.BRIDGE_PORT}" }
+        val token = running?.authToken ?: OpenCodeEngineManager.currentBridgeToken()
+        val api = OpenCodeApiClient(baseUrlProvider = { baseUrl }, authTokenProvider = { token.ifBlank { null } })
+        val ws = item.workspacePath.ifBlank { RuntimeEnvironment.defaultWorkspaceDir(applicationContext).absolutePath }
+        runBlocking {
+          val sid =
+              item.targetSessionId.takeIf { it.isNotBlank() }
+                  ?: api.createSession(title = "Agent Clock · ${item.label.take(30)}", directory = ws).id
+          api.sendPrompt(sid, prompt, ws)
+          "Prompt dispatched to OpenCode session ($sid)."
+        }
+      }
+    }
+  }
+
   override fun onDestroy() {
     OpenCodeEngineManager.stopEngine()
     releaseWakeLock()
@@ -73,13 +266,14 @@ class OpenCodeForegroundService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  private fun updateOngoingNotification(text: String) {
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    nm?.notify(NOTIFICATION_ID, buildNotification(text))
+  }
+
   private fun updateNotificationAfterBoot(started: Boolean) {
     if (started) {
-      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-      nm?.notify(
-          NOTIFICATION_ID,
-          buildNotification("Bridge (:1244) & OpenCode running"),
-      )
+      updateOngoingNotification("Bridge (:1244) & OpenCode running")
     } else {
       releaseWakeLock()
       stopForeground(STOP_FOREGROUND_REMOVE)
@@ -114,6 +308,95 @@ class OpenCodeForegroundService : Service() {
     }
   }
 
+  private fun ensureAlarmNotificationChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+      val alarmSound =
+          RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+              ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val channel =
+          NotificationChannel(
+                  CLOCK_CHANNEL_ID,
+                  "Agent Clock Alarms",
+                  NotificationManager.IMPORTANCE_HIGH,
+              )
+              .apply {
+                description = "Wakes OpencodeX to run scheduled AI checks and background job completions"
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setSound(
+                    alarmSound,
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+              }
+      nm.createNotificationChannel(channel)
+    }
+  }
+
+  private fun postAgentClockAlarmNotification(
+      item: AgentClockItem,
+      notifId: Int,
+      allowFullScreen: Boolean,
+  ) {
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    val openPi = AgentClockScheduler.showActivityPendingIntent(applicationContext, item.id)
+    val dismissPi =
+        PendingIntent.getBroadcast(
+            applicationContext,
+            AgentClockScheduler.requestCodeFor(item.id) + 20_000,
+            Intent(applicationContext, AgentClockReceiver::class.java).apply {
+              action = AgentClockScheduler.ACTION_DISMISS_ALARM
+              putExtra(AgentClockScheduler.EXTRA_CLOCK_ID, item.id)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+    val builder =
+        NotificationCompat.Builder(this, CLOCK_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Agent Clock · ${item.label}")
+            .setContentText(item.prompt.take(120))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(item.prompt.take(400)))
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .addAction(android.R.drawable.ic_menu_view, "Open", openPi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss", dismissPi)
+
+    if (allowFullScreen) {
+      builder.setFullScreenIntent(openPi, true)
+    }
+    nm.notify(notifId, builder.build())
+  }
+
+  private fun postAgentClockResultNotification(
+      item: AgentClockItem,
+      notifId: Int,
+      summary: String,
+      isError: Boolean,
+  ) {
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    val openPi = AgentClockScheduler.showActivityPendingIntent(applicationContext, item.id)
+    val builder =
+        NotificationCompat.Builder(this, CLOCK_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(
+                if (isError) "Agent Clock failed · ${item.label}"
+                else "Agent Clock done · ${item.label}",
+            )
+            .setContentText(summary.take(140))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+    nm.notify(notifId, builder.build())
+  }
+
   private fun buildNotification(statusText: String): Notification {
     val openIntent =
         PendingIntent.getActivity(
@@ -133,8 +416,6 @@ class OpenCodeForegroundService : Service() {
         )
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
-        // v4.2.0: dedicated flat white robot glyph — the full-colour launcher
-        // mipmap renders as an unrecognisable blob in the status bar.
         .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle(getString(R.string.app_name))
         .setContentText(statusText)
@@ -171,8 +452,14 @@ class OpenCodeForegroundService : Service() {
     const val ACTION_START = "dev.ocodex.ACTION_START"
     const val ACTION_STOP = "dev.ocodex.ACTION_STOP"
     const val ACTION_RESTART = "dev.ocodex.ACTION_RESTART"
+    const val ACTION_WAKE_AGENT_CLOCK = "dev.ocodex.ACTION_WAKE_AGENT_CLOCK"
+    const val ACTION_LIGHT_SLEEP_WATCH = "dev.ocodex.ACTION_LIGHT_SLEEP_WATCH"
+    const val EXTRA_STATUS_TEXT = "extra_status_text"
+    const val EXTRA_PROMPT_OVERRIDE = "extra_prompt_override"
     private const val CHANNEL_ID = "opencodex_local_engine"
+    private const val CLOCK_CHANNEL_ID = "opencodex_agent_clock"
     private const val NOTIFICATION_ID = 1244
+    const val CLOCK_NOTIFICATION_ID_BASE = 2200
 
     fun start(context: Context) {
       val intent = Intent(context, OpenCodeForegroundService::class.java).setAction(ACTION_START)
@@ -189,12 +476,27 @@ class OpenCodeForegroundService : Service() {
       runCatching { context.startService(intent) }
     }
 
-    /**
-     * v4.3.0: removes the engine notification immediately. Used by the Exit
-     * button — startService(ACTION_STOP) is async and the app process may end
-     * before the service handles it, so the notification is cancelled directly
-     * by its fixed ID (cancelling a non-existent notification is a no-op).
-     */
+    fun enterLightSleep(context: Context, label: String) {
+      val intent =
+          Intent(context, OpenCodeForegroundService::class.java).apply {
+            action = ACTION_LIGHT_SLEEP_WATCH
+            putExtra(EXTRA_STATUS_TEXT, label)
+          }
+      ContextCompat.startForegroundService(context, intent)
+    }
+
+    fun wakeForAgentClock(context: Context, clockId: String, promptOverride: String? = null) {
+      val intent =
+          Intent(context, OpenCodeForegroundService::class.java).apply {
+            action = ACTION_WAKE_AGENT_CLOCK
+            putExtra(AgentClockScheduler.EXTRA_CLOCK_ID, clockId)
+            if (!promptOverride.isNullOrBlank()) {
+              putExtra(EXTRA_PROMPT_OVERRIDE, promptOverride)
+            }
+          }
+      ContextCompat.startForegroundService(context, intent)
+    }
+
     fun cancelNotification(context: Context) {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       runCatching { nm?.cancel(NOTIFICATION_ID) }

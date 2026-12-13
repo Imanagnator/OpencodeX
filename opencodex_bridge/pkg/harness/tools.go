@@ -152,6 +152,55 @@ func toolDefinitions() []toolSpec {
 				"required": []string{"todos"},
 			},
 		},
+		{
+			Name: "close_app",
+			Description: "Request OpencodeX to close (mode=\"full\" stops the app cleanly after a 5s user-cancellable countdown; " +
+				"mode=\"minimize\" sends the UI to the background while keeping local background jobs alive). " +
+				"Use when a task is completely finished or the user asks you to close/sleep the app. Respects the user's App Settings permission.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"reason": map[string]any{"type": "string", "description": "Short plain-English reason shown to the user"},
+					"mode":   map[string]any{"type": "string", "description": "full | minimize (default full)"},
+				},
+				"required": []string{"reason"},
+			},
+		},
+		{
+			Name: "agent_clock_schedule",
+			Description: "Schedule an Agent Clock alarm to wake you up later and automatically send yourself a saved prompt. " +
+				"Use sleep_mode=\"deep_sleep\" for cloud/Git/CI checks so OpencodeX can close completely and wake on time like an alarm clock. " +
+				"Use sleep_mode=\"light_sleep\" with watch_job_id when waiting on a local background job so the foreground service stays alive and wakes you the instant the job finishes (or when delay_minutes expires).",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"delay_minutes":    map[string]any{"type": "integer", "description": "Minutes until alarm wake-up (1 to 10080). Required unless watch_job_id is set."},
+					"prompt":           map[string]any{"type": "string", "description": "Exact prompt sent to you automatically when the Agent Clock wakes up"},
+					"label":            map[string]any{"type": "string", "description": "Short display label for the Agent Clock list"},
+					"sleep_mode":       map[string]any{"type": "string", "description": "deep_sleep (close app fully) | light_sleep (keep background job alive)"},
+					"watch_job_id":     map[string]any{"type": "string", "description": "Optional background job ID from background_job(action=start) to wake on completion"},
+					"close_after_wake": map[string]any{"type": "boolean", "description": "Optional hint to close/sleep again after wake-up completes"},
+				},
+				"required": []string{"prompt"},
+			},
+		},
+		{
+			Name: "background_job",
+			Description: "Start, check, list, or kill a detached long-running local command inside the workspace (keeps running in Light Sleep while the user uses other apps). " +
+				"Pass wake_prompt with action=\"start\" to automatically wake the AI the instant the command finishes.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":               map[string]any{"type": "string", "description": "start | status | list | kill"},
+					"command":              map[string]any{"type": "string", "description": "Shell command to run (required for action=start)"},
+					"job_id":               map[string]any{"type": "string", "description": "Job ID (required for status or kill)"},
+					"wake_prompt":          map[string]any{"type": "string", "description": "Optional prompt to auto-send when this background job finishes"},
+					"wake_label":           map[string]any{"type": "string", "description": "Short label shown in the Agent Clock & notification"},
+					"backup_delay_minutes": map[string]any{"type": "integer", "description": "Optional backup timer in minutes (default 15) if you also want a timed check"},
+				},
+				"required": []string{"action"},
+			},
+		},
 	}
 }
 
@@ -184,24 +233,170 @@ func (in toolInput) boolVal(key string) bool {
 // runTool executes one tool call inside the jail and returns the text that
 // goes back to the model as the tool_result content.
 func (s *Service) runTool(ctx context.Context, wsRoot string, name string, rawInput jsonish, todos *todoList) string {
+	out, _ := s.runToolWithControl(ctx, wsRoot, name, rawInput, todos)
+	return out
+}
+
+func (s *Service) runToolWithControl(ctx context.Context, wsRoot string, name string, rawInput jsonish, todos *todoList) (string, *workspace.ControlEvent) {
 	input := normalizeInput(rawInput)
 	switch name {
 	case "bash":
-		return s.toolBash(ctx, wsRoot, input)
+		return s.toolBash(ctx, wsRoot, input), nil
 	case "read":
-		return s.toolRead(wsRoot, input)
+		return s.toolRead(wsRoot, input), nil
 	case "write":
-		return s.toolWrite(wsRoot, input)
+		return s.toolWrite(wsRoot, input), nil
 	case "edit":
-		return s.toolEdit(wsRoot, input)
+		return s.toolEdit(wsRoot, input), nil
 	case "glob":
-		return s.toolGlob(wsRoot, input)
+		return s.toolGlob(wsRoot, input), nil
 	case "grep":
-		return s.toolGrep(wsRoot, input)
+		return s.toolGrep(wsRoot, input), nil
 	case "todo_write":
-		return toolTodoWrite(input, todos)
+		return toolTodoWrite(input, todos), nil
+	case "close_app":
+		return s.toolCloseApp(input)
+	case "agent_clock_schedule":
+		return s.toolAgentClockSchedule(input)
+	case "background_job":
+		return s.toolBackgroundJob(wsRoot, input)
 	default:
-		return fmt.Sprintf("Error: unknown tool %q", name)
+		return fmt.Sprintf("Error: unknown tool %q", name), nil
+	}
+}
+
+func (s *Service) toolCloseApp(in toolInput) (string, *workspace.ControlEvent) {
+	reason := strings.TrimSpace(in.str("reason"))
+	if reason == "" {
+		reason = "Task completed"
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.str("mode")))
+	if mode == "" {
+		mode = "full"
+	}
+	if mode != "full" && mode != "minimize" {
+		return "Error: mode must be \"full\" or \"minimize\"", nil
+	}
+	ev := workspace.ControlEvent{
+		Action: "close_app",
+		Reason: reason,
+		Mode:   mode,
+	}
+	if s.Control != nil {
+		ev = s.Control.Publish(ev)
+	}
+	return fmt.Sprintf("Requested app %s close (%s). The Android app will honor it if AI app-close is enabled (with a 5s cancel countdown).", mode, reason), &ev
+}
+
+func (s *Service) toolAgentClockSchedule(in toolInput) (string, *workspace.ControlEvent) {
+	prompt := strings.TrimSpace(in.str("prompt"))
+	if prompt == "" {
+		return "Error: agent_clock_schedule requires a non-empty \"prompt\"", nil
+	}
+	delay := in.intVal("delay_minutes")
+	jobID := strings.TrimSpace(in.str("watch_job_id"))
+	if delay < 1 && jobID == "" {
+		return "Error: provide delay_minutes >= 1 or a watch_job_id", nil
+	}
+	if delay > 10080 {
+		return "Error: delay_minutes cannot exceed 10080 (7 days)", nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.str("sleep_mode")))
+	if mode == "" {
+		if jobID != "" {
+			mode = "light_sleep"
+		} else {
+			mode = "deep_sleep"
+		}
+	}
+	if mode != "deep_sleep" && mode != "light_sleep" {
+		return "Error: sleep_mode must be \"deep_sleep\" or \"light_sleep\"", nil
+	}
+	label := strings.TrimSpace(in.str("label"))
+	if label == "" {
+		label = "Agent Clock"
+	}
+	ev := workspace.ControlEvent{
+		Action:         "schedule_clock",
+		Mode:           mode,
+		Label:          label,
+		Prompt:         prompt,
+		DelayMinutes:   delay,
+		JobID:          jobID,
+		CloseAfterWake: in.boolVal("close_after_wake"),
+	}
+	if s.Control != nil {
+		ev = s.Control.Publish(ev)
+	}
+	return fmt.Sprintf("Scheduled Agent Clock %q (mode=%s, delay=%dm, watch_job=%s). You may now summarize and finish your turn.", label, mode, delay, jobID), &ev
+}
+
+func (s *Service) toolBackgroundJob(wsRoot string, in toolInput) (string, *workspace.ControlEvent) {
+	if s.Control == nil {
+		return "Error: background job runner is unavailable in this bridge instance", nil
+	}
+	action := strings.ToLower(strings.TrimSpace(in.str("action")))
+	switch action {
+	case "start":
+		cmdStr := strings.TrimSpace(in.str("command"))
+		if cmdStr == "" {
+			return "Error: background_job action=start requires \"command\"", nil
+		}
+		wakePrompt := strings.TrimSpace(in.str("wake_prompt"))
+		wakeLabel := strings.TrimSpace(in.str("wake_label"))
+		if wakeLabel == "" {
+			wakeLabel = cmdStr
+			if len(wakeLabel) > 48 {
+				wakeLabel = wakeLabel[:48] + "…"
+			}
+		}
+		job, err := s.Control.StartJob(cmdStr, wsRoot, wakePrompt, wakeLabel, 60)
+		if err != nil {
+			return "Error: " + err.Error(), nil
+		}
+		var ctl *workspace.ControlEvent
+		if wakePrompt != "" {
+			backup := in.intVal("backup_delay_minutes")
+			if backup < 0 {
+				backup = 0
+			}
+			ev := s.Control.Publish(workspace.ControlEvent{
+				Action:       "schedule_clock",
+				Mode:         "light_sleep",
+				Label:        wakeLabel,
+				Prompt:       wakePrompt,
+				DelayMinutes: backup,
+				JobID:        job.ID,
+				Command:      cmdStr,
+			})
+			ctl = &ev
+		}
+		return fmt.Sprintf("Started background job %s in %s: %s (status=%s). Use action=status with job_id=%q to inspect or let Light Sleep wake you automatically when it finishes.", job.ID, job.Dir, job.Command, job.Status, job.ID), ctl
+	case "status":
+		id := strings.TrimSpace(in.str("job_id"))
+		job, ok := s.Control.GetJob(id)
+		if !ok {
+			return fmt.Sprintf("Error: job %q not found", id), nil
+		}
+		return fmt.Sprintf("job=%s status=%s exit=%d duration=%dms\ncommand=%s\noutput_tail:\n%s", job.ID, job.Status, job.ExitCode, job.DurationMs, job.Command, job.OutputTail), nil
+	case "list":
+		jobs := s.Control.ListJobs()
+		if len(jobs) == 0 {
+			return "(no background jobs)", nil
+		}
+		var b strings.Builder
+		for _, j := range jobs {
+			fmt.Fprintf(&b, "- %s [%s] exit=%d (%dms): %s\n", j.ID, j.Status, j.ExitCode, j.DurationMs, j.Command)
+		}
+		return b.String(), nil
+	case "kill":
+		id := strings.TrimSpace(in.str("job_id"))
+		if !s.Control.KillJob(id) {
+			return fmt.Sprintf("Error: running job %q not found", id), nil
+		}
+		return fmt.Sprintf("Terminated background job %s", id), nil
+	default:
+		return fmt.Sprintf("Error: unknown background_job action %q (use start|status|list|kill)", action), nil
 	}
 }
 

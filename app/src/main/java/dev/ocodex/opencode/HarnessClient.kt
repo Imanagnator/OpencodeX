@@ -205,6 +205,8 @@ class HarnessClient(
               detail = frame.optString("detail"),
           )
       "notice" -> HarnessEvent.Notice(text = frame.optString("text"))
+      "app_control" ->
+          frame.optJSONObject("control")?.let { HarnessEvent.AppControl(BridgeControlEvent.fromJson(it)) }
       "done" -> HarnessEvent.Done(text = frame.optString("text"), toolCalls = frame.optInt("toolCalls"))
       "error" -> HarnessEvent.Error(message = frame.optString("message").ifBlank { "Unknown harness error" })
       else -> null
@@ -299,6 +301,7 @@ sealed class HarnessEvent {
   data class ToolResult(val id: String, val name: String, val output: String, val isError: Boolean, val durationMs: Long) : HarnessEvent()
   data class KeyRotation(val fromKey: Int, val toKey: Int, val reason: String, val detail: String) : HarnessEvent()
   data class Notice(val text: String) : HarnessEvent()
+  data class AppControl(val event: BridgeControlEvent) : HarnessEvent()
   data class Done(val text: String, val toolCalls: Int) : HarnessEvent()
   data class Error(val message: String) : HarnessEvent()
 }

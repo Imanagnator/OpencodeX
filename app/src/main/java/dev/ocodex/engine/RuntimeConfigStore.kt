@@ -34,6 +34,11 @@ class RuntimeConfigStore(context: Context) {
           agentMode = AgentMode.fromWire(prefs.getString(KEY_AGENT_MODE, AgentMode.OPENCODE.wireValue)),
           byoakProviderId = prefs.getString(KEY_BYOAK_PROVIDER, "").orEmpty(),
           byoakModel = prefs.getString(KEY_BYOAK_MODEL, "").orEmpty(),
+          allowAgentAppClose = prefs.getBoolean(KEY_ALLOW_AGENT_APP_CLOSE, false),
+          agentClockEnabled = prefs.getBoolean(KEY_AGENT_CLOCK_ENABLED, true),
+          agentClockMaxChain = prefs.getInt(KEY_AGENT_CLOCK_MAX_CHAIN, 3).coerceIn(1, 10),
+          agentClockAutoRunBackground = prefs.getBoolean(KEY_AGENT_CLOCK_AUTO_BG, true),
+          agentClockAllowFullScreen = prefs.getBoolean(KEY_AGENT_CLOCK_FULL_SCREEN, true),
       )
 
   fun save(config: ProviderConfig) {
@@ -58,6 +63,11 @@ class RuntimeConfigStore(context: Context) {
         .putString(KEY_AGENT_MODE, config.agentMode.wireValue)
         .putString(KEY_BYOAK_PROVIDER, config.byoakProviderId.trim().lowercase())
         .putString(KEY_BYOAK_MODEL, config.byoakModel.trim())
+        .putBoolean(KEY_ALLOW_AGENT_APP_CLOSE, config.allowAgentAppClose)
+        .putBoolean(KEY_AGENT_CLOCK_ENABLED, config.agentClockEnabled)
+        .putInt(KEY_AGENT_CLOCK_MAX_CHAIN, config.agentClockMaxChain.coerceIn(1, 10))
+        .putBoolean(KEY_AGENT_CLOCK_AUTO_BG, config.agentClockAutoRunBackground)
+        .putBoolean(KEY_AGENT_CLOCK_FULL_SCREEN, config.agentClockAllowFullScreen)
         .apply()
   }
 
@@ -93,6 +103,28 @@ class RuntimeConfigStore(context: Context) {
         .putString(KEY_BYOAK_PROVIDER, providerId.trim().lowercase())
         .putString(KEY_BYOAK_MODEL, model.trim())
         .apply()
+  }
+
+  // ── v4.7.0: AI app-close autonomy & Agent Clock preferences ──
+
+  fun setAllowAgentAppClose(allowed: Boolean) {
+    prefs.edit().putBoolean(KEY_ALLOW_AGENT_APP_CLOSE, allowed).apply()
+  }
+
+  fun setAgentClockEnabled(enabled: Boolean) {
+    prefs.edit().putBoolean(KEY_AGENT_CLOCK_ENABLED, enabled).apply()
+  }
+
+  fun setAgentClockMaxChain(maxChain: Int) {
+    prefs.edit().putInt(KEY_AGENT_CLOCK_MAX_CHAIN, maxChain.coerceIn(1, 10)).apply()
+  }
+
+  fun setAgentClockAutoRunBackground(autoRun: Boolean) {
+    prefs.edit().putBoolean(KEY_AGENT_CLOCK_AUTO_BG, autoRun).apply()
+  }
+
+  fun setAgentClockAllowFullScreen(allowFullScreen: Boolean) {
+    prefs.edit().putBoolean(KEY_AGENT_CLOCK_FULL_SCREEN, allowFullScreen).apply()
   }
 
   // ── v4.4.0: BYOAK agent-harness profiles ──
@@ -218,5 +250,10 @@ class RuntimeConfigStore(context: Context) {
     private const val KEY_BYOAK_MODEL = "byoak_model_id"
     private const val KEY_HARNESS_PROFILES = "byoak_harness_profiles"
     private const val KEY_HARNESS_ACTIVE = "byoak_harness_active_profile"
+    private const val KEY_ALLOW_AGENT_APP_CLOSE = "allow_agent_app_close"
+    private const val KEY_AGENT_CLOCK_ENABLED = "agent_clock_enabled"
+    private const val KEY_AGENT_CLOCK_MAX_CHAIN = "agent_clock_max_chain"
+    private const val KEY_AGENT_CLOCK_AUTO_BG = "agent_clock_auto_run_bg"
+    private const val KEY_AGENT_CLOCK_FULL_SCREEN = "agent_clock_full_screen"
   }
 }

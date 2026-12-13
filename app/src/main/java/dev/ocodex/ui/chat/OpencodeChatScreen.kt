@@ -38,12 +38,14 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Stop
@@ -51,6 +53,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -86,8 +89,11 @@ import dev.ocodex.ui.theme.JetBrainsMonoFamily
 import dev.ocodex.ui.theme.LocalOpencodePalette
 import dev.ocodex.ui.theme.MonoPillStyle
 import dev.ocodex.ui.theme.PlusJakartaFamily
+import dev.ocodex.engine.AgentClockStatus
+import dev.ocodex.ui.PendingAppCloseState
 import dev.ocodex.ui.settings.SettingsCategory
 import dev.ocodex.ui.settings.SettingsScreen
+import dev.ocodex.ui.tools.AgentClockPanel
 import dev.ocodex.ui.tools.FilesPanel
 import dev.ocodex.ui.tools.GitPanel
 import kotlinx.coroutines.launch
@@ -198,7 +204,17 @@ fun OpencodeChatScreen(
           onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
           onOpenFiles = { viewModel.openPanel(ActivePanel.FILES) },
           onOpenGit = { viewModel.openPanel(ActivePanel.GIT) },
+          onOpenClock = { viewModel.openPanel(ActivePanel.CLOCK) },
       )
+
+      // ── AI App-Close Cancellable Countdown / Blocked Banner ──
+      state.pendingAppClose?.let { pending ->
+        AgentAppCloseBanner(
+            pending = pending,
+            onCancel = viewModel::cancelPendingAppClose,
+            onConfirmNow = viewModel::confirmPendingAppCloseNow,
+        )
+      }
 
       // ── Chat thread ──
       Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -467,6 +483,7 @@ fun OpencodeChatScreen(
       FilesPanel(
           state = state.files,
           workspaceRoot = state.activeWorkspacePath,
+          isExportingFile = state.isExportingFile,
           viewModel = viewModel,
           onClose = viewModel::closePanel,
       )
@@ -482,6 +499,39 @@ fun OpencodeChatScreen(
       GitPanel(
           state = state.git,
           viewModel = viewModel,
+          onClose = viewModel::closePanel,
+      )
+    }
+
+    // ── Agent Clock panel ──
+    AnimatedVisibility(
+        visible = state.activePanel == ActivePanel.CLOCK,
+        enter = slideInHorizontally(initialOffsetX = { it }),
+        exit = slideOutHorizontally(targetOffsetX = { it }),
+        modifier = Modifier.align(Alignment.CenterEnd),
+    ) {
+      AgentClockPanel(
+          state = state,
+          onScheduleClock = { label, prompt, delayMin, sleepMode, watchCmd, sleepNow ->
+            viewModel.scheduleAgentClock(
+                label = label,
+                prompt = prompt,
+                delayMinutes = delayMin,
+                sleepMode = sleepMode,
+                watchCommand = watchCmd,
+                sleepImmediately = sleepNow,
+                fromAiTool = false,
+            )
+          },
+          onCancelClock = viewModel::cancelAgentClock,
+          onRunClockNow = viewModel::runAgentClockNow,
+          onClearHistory = viewModel::clearAgentClockHistory,
+          onRefreshJobs = viewModel::refreshBackgroundJobs,
+          onKillJob = viewModel::killBackgroundJob,
+          onOpenPermissions = {
+            viewModel.closePanel()
+            viewModel.openOverlay(ActiveOverlay.SETTINGS)
+          },
           onClose = viewModel::closePanel,
       )
     }
@@ -567,6 +617,13 @@ fun OpencodeChatScreen(
           onRemoveHarnessKey = viewModel::removeHarnessKey,
           onSetHarnessSystemPrompt = viewModel::setHarnessSystemPrompt,
           onSetHarnessToolsEnabled = viewModel::setHarnessToolsEnabled,
+          onSetAllowAgentAppClose = viewModel::setAllowAgentAppClose,
+          onSetAgentClockEnabled = viewModel::setAgentClockEnabled,
+          onSetAgentClockMaxChain = viewModel::setAgentClockMaxChain,
+          onSetAgentClockAutoRunBackground = viewModel::setAgentClockAutoRunBackground,
+          onSetAgentClockAllowFullScreen = viewModel::setAgentClockAllowFullScreen,
+          onRefreshClockPermissions = viewModel::refreshAgentClockPermissions,
+          onOpenAgentClockPanel = { viewModel.openPanel(ActivePanel.CLOCK) },
       )
     }
     ActiveOverlay.WELCOME -> {
@@ -595,11 +652,15 @@ private fun StudioTopBar(
     onOpenSettings: () -> Unit,
     onOpenFiles: () -> Unit,
     onOpenGit: () -> Unit,
+    onOpenClock: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   val connInfo = resolveConnectionIndicator(state)
   val statusColor = connInfo.state.colorFor(palette)
   val statusLabel = connInfo.label
+  val hasActiveClock =
+      state.agentClocks.any { it.status == AgentClockStatus.SCHEDULED } ||
+          state.backgroundJobs.any { it.isRunning }
 
   Column(
       modifier =
@@ -644,6 +705,23 @@ private fun StudioTopBar(
         }
       }
 
+      Box(modifier = Modifier.testTag("topbar_clock_button")) {
+        IconAction(
+            icon = Icons.Outlined.Alarm,
+            contentDescription = "Open Agent Clock panel",
+            onClick = onOpenClock,
+            active = state.activePanel == ActivePanel.CLOCK,
+        )
+        if (hasActiveClock) {
+          Box(
+              modifier =
+                  Modifier.align(Alignment.TopEnd)
+                      .padding(top = 6.dp, end = 6.dp)
+                      .size(7.dp)
+                      .background(palette.green, CircleShape),
+          )
+        }
+      }
       IconAction(
           icon = Icons.Outlined.AccountTree,
           contentDescription = "Open Git panel",
@@ -762,6 +840,83 @@ private fun IconAction(
         tint = if (active) palette.accent else palette.textDim,
         modifier = Modifier.size(19.dp),
     )
+  }
+}
+
+@Composable
+private fun AgentAppCloseBanner(
+    pending: PendingAppCloseState,
+    onCancel: () -> Unit,
+    onConfirmNow: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  val accent = if (pending.blockedBySetting) palette.amber else palette.red
+  val title =
+      when {
+        pending.blockedBySetting -> "AI asked to close app (blocked by App Settings)"
+        pending.mode == "minimize" -> "AI moving app to background in ${pending.secondsRemaining}s"
+        else -> "AI closing OpencodeX in ${pending.secondsRemaining}s"
+      }
+
+  Column(
+      modifier =
+          Modifier.fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 6.dp)
+              .clip(RoundedCornerShape(12.dp))
+              .background(accent.copy(alpha = 0.14f))
+              .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+              .padding(horizontal = 12.dp, vertical = 9.dp)
+              .testTag("ai_app_close_banner"),
+      verticalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Icon(
+          Icons.Outlined.PowerSettingsNew,
+          contentDescription = null,
+          tint = accent,
+          modifier = Modifier.size(17.dp),
+      )
+      Spacer(Modifier.width(7.dp))
+      Text(
+          text = title,
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.SemiBold,
+          color = palette.text,
+          modifier = Modifier.weight(1f),
+      )
+    }
+    Text(
+        text = pending.reason,
+        style = MaterialTheme.typography.bodySmall,
+        color = palette.textDim,
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+    ) {
+      TextButton(
+          onClick = onCancel,
+          modifier = Modifier.testTag("app_close_cancel_button"),
+      ) {
+        Text(
+            text = if (pending.blockedBySetting) "Dismiss" else "Cancel",
+            color = palette.text,
+            fontWeight = FontWeight.SemiBold,
+        )
+      }
+      TextButton(
+          onClick = onConfirmNow,
+          modifier = Modifier.testTag("app_close_now_button"),
+      ) {
+        Text(
+            text = if (pending.mode == "minimize") "Minimize now" else "Close now",
+            color = accent,
+            fontWeight = FontWeight.SemiBold,
+        )
+      }
+    }
   }
 }
 

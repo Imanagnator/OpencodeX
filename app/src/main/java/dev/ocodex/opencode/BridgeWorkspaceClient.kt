@@ -3,11 +3,13 @@ package dev.ocodex.opencode
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -91,6 +93,79 @@ data class GitDiscardResult(
     val removed: List<String>,
     val failures: List<String>,
 )
+
+data class BridgeControlEvent(
+    val id: String,
+    val action: String, // close_app | schedule_clock | cancel_clock | job_completed
+    val reason: String = "",
+    val mode: String = "",
+    val label: String = "",
+    val prompt: String = "",
+    val delayMinutes: Int = 0,
+    val jobId: String = "",
+    val clockId: String = "",
+    val exitCode: Int = 0,
+    val durationMs: Long = 0L,
+    val outputTail: String = "",
+    val command: String = "",
+    val closeAfterWake: Boolean = false,
+    val createdAtMs: Long = 0L,
+) {
+  companion object {
+    fun fromJson(o: JSONObject): BridgeControlEvent =
+        BridgeControlEvent(
+            id = o.optString("id"),
+            action = o.optString("action"),
+            reason = o.optString("reason"),
+            mode = o.optString("mode"),
+            label = o.optString("label"),
+            prompt = o.optString("prompt"),
+            delayMinutes = o.optInt("delayMinutes", 0),
+            jobId = o.optString("jobId"),
+            clockId = o.optString("clockId"),
+            exitCode = o.optInt("exitCode", 0),
+            durationMs = o.optLong("durationMs", 0L),
+            outputTail = o.optString("outputTail"),
+            command = o.optString("command"),
+            closeAfterWake = o.optBoolean("closeAfterWake", false),
+            createdAtMs = o.optLong("createdAtMs", 0L),
+        )
+  }
+}
+
+data class BackgroundJobInfo(
+    val id: String,
+    val command: String,
+    val dir: String,
+    val status: String,
+    val exitCode: Int,
+    val startedAtMs: Long,
+    val endedAtMs: Long,
+    val durationMs: Long,
+    val outputTail: String,
+    val wakePrompt: String,
+    val wakeLabel: String,
+) {
+  val isRunning: Boolean
+    get() = status == "running"
+
+  companion object {
+    fun fromJson(o: JSONObject): BackgroundJobInfo =
+        BackgroundJobInfo(
+            id = o.optString("id"),
+            command = o.optString("command"),
+            dir = o.optString("dir"),
+            status = o.optString("status"),
+            exitCode = o.optInt("exitCode", 0),
+            startedAtMs = o.optLong("startedAtMs", 0L),
+            endedAtMs = o.optLong("endedAtMs", 0L),
+            durationMs = o.optLong("durationMs", 0L),
+            outputTail = o.optString("outputTail"),
+            wakePrompt = o.optString("wakePrompt"),
+            wakeLabel = o.optString("wakeLabel"),
+        )
+  }
+}
 
 /**
  * Native client for the Go Bridge's workspace tool endpoints (`/api/bridge/...`):
@@ -216,6 +291,153 @@ class BridgeWorkspaceClient(
           readTimeoutMs = 60_000,
       )
       Unit
+    }
+  }
+
+  /** v4.7.0: streams a single workspace file from `/api/bridge/fs/raw` into [output]. */
+  suspend fun downloadFileTo(path: String, output: OutputStream): Long =
+      withContext(Dispatchers.IO) {
+        streamDownload(endpoint("/api/bridge/fs/raw", "path" to path), output)
+      }
+
+  /** v4.7.0: streams a folder or entire workspace as a ZIP from `/api/bridge/fs/zip`. */
+  suspend fun downloadZipTo(
+      dir: String,
+      output: OutputStream,
+      includeJunk: Boolean = false,
+  ): Long =
+      withContext(Dispatchers.IO) {
+        val url =
+            endpoint(
+                "/api/bridge/fs/zip",
+                "path" to dir,
+                "includeJunk" to if (includeJunk) "1" else "0",
+            )
+        streamDownload(url, output, readTimeoutMs = 120_000)
+      }
+
+  /** v4.7.0: starts a detached local background job for Light Sleep watching. */
+  suspend fun startBackgroundJob(
+      command: String,
+      dir: String,
+      wakePrompt: String = "",
+      wakeLabel: String = "",
+      maxMinutes: Int = 60,
+  ): BackgroundJobInfo =
+      withContext(Dispatchers.IO) {
+        val payload =
+            JSONObject()
+                .put("command", command)
+                .put("dir", dir)
+                .put("wakePrompt", wakePrompt)
+                .put("wakeLabel", wakeLabel)
+                .put("maxMinutes", maxMinutes)
+        val body = request("POST", endpoint("/api/bridge/jobs/start"), payload.toString(), readTimeoutMs = 20_000)
+        val obj = JSONObject(body)
+        BackgroundJobInfo.fromJson(obj.getJSONObject("job"))
+      }
+
+  suspend fun listBackgroundJobs(): List<BackgroundJobInfo> =
+      withContext(Dispatchers.IO) {
+        val body = request("GET", endpoint("/api/bridge/jobs"))
+        val arr = JSONObject(body).optJSONArray("jobs") ?: JSONArray()
+        (0 until arr.length()).mapNotNull { i ->
+          arr.optJSONObject(i)?.let(BackgroundJobInfo::fromJson)
+        }
+      }
+
+  suspend fun killBackgroundJob(id: String) {
+    withContext(Dispatchers.IO) {
+      val payload = JSONObject().put("id", id)
+      request("POST", endpoint("/api/bridge/jobs/kill"), payload.toString())
+      Unit
+    }
+  }
+
+  /**
+   * v4.7.0: connects to `/api/bridge/control/events` (SSE) and delivers every
+   * control event (AI close request, Agent Clock schedule, local job completion)
+   * until cancelled or the bridge closes.
+   */
+  suspend fun streamControlEvents(onEvent: (BridgeControlEvent) -> Unit) =
+      withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+          conn =
+              (URL(endpoint("/api/bridge/control/events")).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 0
+                useCaches = false
+                setRequestProperty("Accept", "text/event-stream")
+                val token = authTokenProvider()?.trim().orEmpty()
+                if (token.isNotEmpty()) {
+                  setRequestProperty("Authorization", "Bearer $token")
+                }
+              }
+          if (conn.responseCode !in 200..299) {
+            throw OpenCodeApiException(conn.responseCode, "control stream HTTP ${conn.responseCode}")
+          }
+          BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+            while (isActive) {
+              val raw = reader.readLine() ?: break
+              val trimmed = raw.trim()
+              if (!trimmed.startsWith("data:")) continue
+              val payload = trimmed.removePrefix("data:").trim()
+              if (payload.isEmpty()) continue
+              val obj = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+              onEvent(BridgeControlEvent.fromJson(obj))
+            }
+          }
+        } finally {
+          conn?.disconnect()
+        }
+      }
+
+  private fun streamDownload(
+      urlStr: String,
+      output: OutputStream,
+      readTimeoutMs: Int = 60_000,
+  ): Long {
+    var conn: HttpURLConnection? = null
+    try {
+      conn =
+          (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8_000
+            readTimeout = readTimeoutMs
+            useCaches = false
+            val token = authTokenProvider()?.trim().orEmpty()
+            if (token.isNotEmpty()) {
+              setRequestProperty("Authorization", "Bearer $token")
+            }
+          }
+      val status = conn.responseCode
+      if (status !in 200..299) {
+        val errBody =
+            conn.errorStream?.let { s ->
+              BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() }
+            }.orEmpty()
+        val detail =
+            runCatching { JSONObject(errBody.trim()).optString("error") }
+                .getOrDefault("")
+                .ifBlank { "HTTP $status" }
+        throw OpenCodeApiException(status, detail)
+      }
+      var total = 0L
+      val buf = ByteArray(16 * 1024)
+      conn.inputStream.use { input ->
+        while (true) {
+          val n = input.read(buf)
+          if (n <= 0) break
+          output.write(buf, 0, n)
+          total += n
+        }
+      }
+      output.flush()
+      return total
+    } finally {
+      conn?.disconnect()
     }
   }
 

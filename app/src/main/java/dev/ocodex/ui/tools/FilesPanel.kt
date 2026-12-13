@@ -1,5 +1,7 @@
 package dev.ocodex.ui.tools
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.MoreVert
@@ -33,6 +36,8 @@ import androidx.compose.material.icons.outlined.PostAdd
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -60,8 +65,10 @@ import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ocodex.engine.WorkspaceExporter
 import dev.ocodex.opencode.FsEntry
 import dev.ocodex.opencode.FsSearchHit
 import dev.ocodex.ui.FilesPanelState
@@ -93,6 +100,7 @@ private fun iconColorFor(name: String, palette: dev.ocodex.ui.theme.OpencodePale
 fun FilesPanel(
     state: FilesPanelState,
     workspaceRoot: String,
+    isExportingFile: Boolean = false,
     viewModel: OpencodeXViewModel,
     onClose: () -> Unit,
 ) {
@@ -102,13 +110,65 @@ fun FilesPanel(
   var renameTarget by remember { mutableStateOf<FsEntry?>(null) }
   var deleteTarget by remember { mutableStateOf<FsEntry?>(null) }
   var menuForPath by remember { mutableStateOf<String?>(null) }
+  var pendingExportTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+  val zipExportLauncher =
+      rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val target = pendingExportTarget
+        pendingExportTarget = null
+        if (uri != null && target != null) {
+          viewModel.exportWorkspaceEntry(sourcePath = target.first, isDir = true, destUri = uri)
+        }
+      }
+
+  val fileExportLauncher =
+      rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val target = pendingExportTarget
+        pendingExportTarget = null
+        if (uri != null && target != null) {
+          viewModel.exportWorkspaceEntry(sourcePath = target.first, isDir = false, destUri = uri)
+        }
+      }
+
+  fun requestDownload(sourcePath: String, isDir: Boolean) {
+    if (sourcePath.isBlank()) return
+    pendingExportTarget = sourcePath to isDir
+    val suggested = WorkspaceExporter.suggestedExportName(sourcePath, isDir)
+    if (isDir) {
+      zipExportLauncher.launch(suggested)
+    } else {
+      fileExportLauncher.launch(suggested)
+    }
+  }
 
   ToolPanelScaffold(
       title = "Files",
       subtitle = relativeLabel(workspaceRoot, state.currentDir),
       onClose = onClose,
       headerActions = {
-        Row {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          IconButton(
+              onClick = {
+                val targetDir = state.currentDir.ifBlank { workspaceRoot }
+                requestDownload(targetDir, isDir = true)
+              },
+              enabled = !isExportingFile && (state.currentDir.isNotBlank() || workspaceRoot.isNotBlank()),
+              modifier = Modifier.testTag("files_download_zip_button"),
+          ) {
+            if (isExportingFile) {
+              CircularProgressIndicator(
+                  color = palette.accent,
+                  strokeWidth = 2.dp,
+                  modifier = Modifier.size(16.dp),
+              )
+            } else {
+              Icon(
+                  Icons.Outlined.Download,
+                  contentDescription = "Download current folder as ZIP",
+                  tint = palette.accent,
+              )
+            }
+          }
           IconButton(onClick = viewModel::filesUp, enabled = !state.loading) {
             Icon(
                 Icons.Outlined.ArrowUpward,
@@ -144,8 +204,10 @@ fun FilesPanel(
     if (open != null) {
       FileEditorView(
           open = open,
+          isExportingFile = isExportingFile,
           onContentChange = viewModel::updateOpenFileContent,
           onSave = viewModel::saveOpenFile,
+          onDownload = { requestDownload(open.path, isDir = false) },
           onClose = viewModel::closeFileEditor,
       )
       return@ToolPanelScaffold
@@ -261,6 +323,10 @@ fun FilesPanel(
                       menuForPath = null
                       if (entry.isDir) viewModel.browseFiles(entry.path) else viewModel.openFileInEditor(entry.path)
                     },
+                    onDownload = {
+                      menuForPath = null
+                      requestDownload(entry.path, isDir = entry.isDir)
+                    },
                     onRename = {
                       menuForPath = null
                       renameTarget = entry
@@ -345,6 +411,7 @@ private fun FileEntryRow(
     menuOpen: Boolean,
     onMenuToggle: (Boolean) -> Unit,
     onOpen: () -> Unit,
+    onDownload: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -395,6 +462,11 @@ private fun FileEntryRow(
         )
       }
       DropdownMenu(expanded = menuOpen, onDismissRequest = { onMenuToggle(false) }) {
+        DropdownMenuItem(
+            text = { Text(if (entry.isDir) "Download as ZIP" else "Download", color = palette.text) },
+            leadingIcon = { Icon(Icons.Outlined.Download, null, tint = palette.accent) },
+            onClick = onDownload,
+        )
         DropdownMenuItem(
             text = { Text("Rename", color = palette.text) },
             leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = palette.textDim) },
@@ -460,8 +532,10 @@ private fun SearchHitRow(hit: FsSearchHit, onOpen: () -> Unit) {
 @Composable
 private fun FileEditorView(
     open: OpenFileState,
+    isExportingFile: Boolean,
     onContentChange: (String) -> Unit,
     onSave: () -> Unit,
+    onDownload: () -> Unit,
     onClose: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
@@ -498,6 +572,25 @@ private fun FileEditorView(
             style = MonoCaptionStyle,
             color = palette.faint,
         )
+      }
+      IconButton(
+          onClick = onDownload,
+          enabled = !open.loading && !isExportingFile,
+          modifier = Modifier.testTag("file_editor_download_button"),
+      ) {
+        if (isExportingFile) {
+          CircularProgressIndicator(
+              color = palette.accent,
+              strokeWidth = 2.dp,
+              modifier = Modifier.size(16.dp),
+          )
+        } else {
+          Icon(
+              Icons.Outlined.Download,
+              contentDescription = "Download ${open.name}",
+              tint = palette.accent,
+          )
+        }
       }
       if (open.editable) {
         TextButton(onClick = onSave, enabled = open.isDirty && !open.saving) {
@@ -546,11 +639,21 @@ private fun FileEditorView(
             color = palette.muted,
         )
         Text(
-            "OpenCode can still edit it for you — just ask in the chat.",
+            "You can download it straight to your phone or ask the AI to process it.",
             style = MaterialTheme.typography.bodySmall,
             color = palette.faint,
             modifier = Modifier.padding(top = 4.dp),
         )
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = onDownload,
+            enabled = !isExportingFile,
+            colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
+        ) {
+          Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(Modifier.width(8.dp))
+          Text(if (isExportingFile) "Saving…" else "Download file to device")
+        }
       }
     } else {
       BasicTextField(

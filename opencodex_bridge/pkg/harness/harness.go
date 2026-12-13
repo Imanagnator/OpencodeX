@@ -42,6 +42,7 @@ const (
 // the native tools operate inside — identical jail to the Files/Git panels.
 type Service struct {
 	Workspace *workspace.Service
+	Control   *workspace.ControlHub
 }
 
 // Block is one content block of the canonical (Anthropic-shaped) conversation.
@@ -98,9 +99,10 @@ type event struct {
 	FromKey   int    `json:"fromKey,omitempty"` // key rotation: 1-based index used before
 	ToKey     int    `json:"toKey,omitempty"`   // key rotation: 1-based index used next
 	Reason    string `json:"reason,omitempty"`  // key rotation reason: rate_limit | auth
-	Detail    string `json:"detail,omitempty"`  // short HTTP/body detail for diagnostics
-	ToolCalls int    `json:"toolCalls,omitempty"`
-	Message   string `json:"message,omitempty"` // error payload
+	Detail    string                  `json:"detail,omitempty"`  // short HTTP/body detail for diagnostics
+	ToolCalls int                     `json:"toolCalls,omitempty"`
+	Message   string                  `json:"message,omitempty"` // error payload
+	Control   *workspace.ControlEvent `json:"control,omitempty"` // app_control payload (close_app / schedule_clock)
 }
 
 // writeSSE frames one event and flushes it immediately.

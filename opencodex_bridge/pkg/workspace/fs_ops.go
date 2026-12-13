@@ -1,6 +1,7 @@
 package workspace
 
 import (
+        "archive/zip"
         "bytes"
         "encoding/base64"
         "encoding/json"
@@ -21,6 +22,15 @@ const maxEditorFileBytes = 4 << 20 // 4 MiB
 
 // maxUploadFileBytes caps the attachment ingest endpoint.
 const maxUploadFileBytes = 20 << 20 // 20 MiB
+
+// maxDownloadFileBytes caps single-file workspace downloads (/api/bridge/fs/raw).
+const maxDownloadFileBytes = 100 << 20 // 100 MiB
+
+// Limits for streaming folder/workspace ZIP exports (/api/bridge/fs/zip).
+const (
+        maxZipFiles      = 2500
+        maxZipTotalBytes = 150 << 20 // 150 MiB uncompressed
+)
 
 // skippedDirNames are never walked during search.
 var skippedDirNames = map[string]bool{
@@ -460,8 +470,8 @@ func (s *Service) HandleRawFile(w http.ResponseWriter, r *http.Request) {
                 writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
                 return
         }
-        if fi.Size() > maxUploadFileBytes {
-                writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "file too large to export"})
+        if fi.Size() > maxDownloadFileBytes {
+                writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "file exceeds 100 MB export limit"})
                 return
         }
         f, err := os.Open(path)
@@ -473,6 +483,109 @@ func (s *Service) HandleRawFile(w http.ResponseWriter, r *http.Request) {
         w.Header().Set("Content-Type", mimeFor(path))
         w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(path)))
         http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
+}
+
+// HandleZipDownload streams a directory (or the active workspace when path is
+// empty) as a standard ZIP archive. Symlinks are skipped to guarantee nothing
+// outside the jail can ever be exported. By default build/VCS junk directories
+// (.git, node_modules, build, ...) are skipped unless includeJunk=1|true.
+func (s *Service) HandleZipDownload(w http.ResponseWriter, r *http.Request) {
+        if r.Method != http.MethodGet {
+                writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+                return
+        }
+        root, err := s.jailResolve(r.URL.Query().Get("path"))
+        if err != nil {
+                writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+                return
+        }
+        fi, err := os.Stat(root)
+        if err != nil || !fi.IsDir() {
+                writeJSON(w, http.StatusNotFound, map[string]string{"error": "directory not found"})
+                return
+        }
+        inc := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("includeJunk")))
+        includeJunk := inc == "1" || inc == "true"
+
+        type zipEntry struct {
+                abs string
+                rel string
+                fi  os.FileInfo
+        }
+        entries := make([]zipEntry, 0, 64)
+        var totalBytes int64
+        walkErr := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+                if err != nil {
+                        return nil
+                }
+                if p == root {
+                        return nil
+                }
+                if IsSymlinkEntry(d) {
+                        if d.IsDir() {
+                                return filepath.SkipDir
+                        }
+                        return nil
+                }
+                if d.IsDir() {
+                        if !includeJunk && skippedDirNames[d.Name()] {
+                                return filepath.SkipDir
+                        }
+                        return nil
+                }
+                if !d.Type().IsRegular() {
+                        return nil
+                }
+                info, infoErr := d.Info()
+                if infoErr != nil {
+                        return nil
+                }
+                if len(entries) >= maxZipFiles {
+                        return fmt.Errorf("directory exceeds %d-file archive limit", maxZipFiles)
+                }
+                totalBytes += info.Size()
+                if totalBytes > maxZipTotalBytes {
+                        return fmt.Errorf("directory exceeds %d MB uncompressed archive limit", maxZipTotalBytes/(1<<20))
+                }
+                rel, relErr := filepath.Rel(root, p)
+                if relErr != nil {
+                        return nil
+                }
+                entries = append(entries, zipEntry{abs: p, rel: filepath.ToSlash(rel), fi: info})
+                return nil
+        })
+        if walkErr != nil {
+                writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": walkErr.Error()})
+                return
+        }
+
+        zipName := filepath.Base(root)
+        if zipName == "" || zipName == "." || zipName == "/" {
+                zipName = "workspace"
+        }
+        w.Header().Set("Content-Type", "application/zip")
+        w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipName+".zip"))
+        zw := zip.NewWriter(w)
+        defer zw.Close()
+
+        for _, item := range entries {
+                hdr, err := zip.FileInfoHeader(item.fi)
+                if err != nil {
+                        continue
+                }
+                hdr.Name = item.rel
+                hdr.Method = zip.Deflate
+                entryWriter, err := zw.CreateHeader(hdr)
+                if err != nil {
+                        return
+                }
+                f, err := os.Open(item.abs)
+                if err != nil {
+                        continue
+                }
+                _, _ = io.Copy(entryWriter, f)
+                _ = f.Close()
+        }
 }
 
 func mimeFor(path string) string {

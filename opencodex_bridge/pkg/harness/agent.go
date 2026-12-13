@@ -183,13 +183,16 @@ func (s *Service) HandleRun(w http.ResponseWriter, r *http.Request) {
 			}
 			h.emit(event{Type: "tool_call", ID: tu.ID, Name: tu.Name, Input: input})
 			toolStart := time.Now()
-			output := s.runTool(ctx, s.workspaceRoot(req), tu.Name, input, &h.todos)
+			output, ctlEvent := s.runToolWithControl(ctx, s.workspaceRoot(req), tu.Name, input, &h.todos)
 			isErr := strings.HasPrefix(output, "Error:")
 			if ctx.Err() != nil {
 				h.emit(event{Type: "error", Message: "Stopped by user"})
 				return
 			}
 			h.emit(event{Type: "tool_result", ID: tu.ID, Name: tu.Name, Output: truncateToolOutput(output), IsError: isErr, DeltaMs: time.Since(toolStart).Milliseconds()})
+			if ctlEvent != nil {
+				h.emit(event{Type: "app_control", Control: ctlEvent})
+			}
 			results = append(results, Block{Type: "tool_result", ToolUseID: tu.ID, Content: output, IsError: isErr})
 		}
 		msgs = append(msgs, CanonicalMessage{Role: "user", Content: results})
