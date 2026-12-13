@@ -23,8 +23,11 @@ import dev.ocodex.engine.AppThemeMode
 import dev.ocodex.engine.ByoakDirectConfig
 import dev.ocodex.engine.ByoakHarnessLogger
 import dev.ocodex.engine.ByoakHarnessProfile
+import dev.ocodex.engine.ChatExportEngine
+import dev.ocodex.engine.ChatExportFormat
 import dev.ocodex.engine.EdgeTtsEngine
 import dev.ocodex.engine.EdgeVoiceInfo
+import dev.ocodex.engine.PreparedExportFile
 import dev.ocodex.engine.EngineLogEntry
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
@@ -971,6 +974,90 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  private fun activeExportTitle(): String {
+    val state = _uiState.value
+    return when (state.providerConfig.agentMode) {
+      AgentMode.BYOAK_HARNESS -> state.activeHarnessProfile?.displayName ?: "BYOAK Harness"
+      AgentMode.BYOAK_DIRECT -> state.byoakConfig?.displayName ?: "BYOAK Chat"
+      AgentMode.OPENCODE -> state.activeSession?.title?.ifBlank { "OpenCode Chat" } ?: "OpenCode Chat"
+    }
+  }
+
+  fun shareAssistantMessage(message: OpenCodeMessage.AssistantMessage) {
+    val body = ChatExportEngine.extractMessageBody(message)
+    if (body.isBlank()) {
+      showToast("Nothing to share in this reply", isError = true)
+      return
+    }
+    runCatching {
+      ChatExportEngine.sharePlainText(
+          context = getApplication(),
+          subject = activeExportTitle(),
+          text = body,
+      )
+    }.onFailure { err ->
+      showToast("Could not open share sheet: ${err.message ?: "error"}", isError = true)
+    }
+  }
+
+  fun prepareAssistantExport(
+      message: OpenCodeMessage.AssistantMessage,
+      format: ChatExportFormat,
+      onReady: (PreparedExportFile) -> Unit,
+  ) {
+    val body = ChatExportEngine.extractMessageBody(message)
+    if (body.isBlank()) {
+      showToast("Nothing to export in this reply", isError = true)
+      return
+    }
+    val title = activeExportTitle()
+    viewModelScope.launch {
+      val result =
+          withContext(Dispatchers.IO) {
+            runCatching {
+              ChatExportEngine.prepareExportFile(
+                  context = getApplication(),
+                  title = title,
+                  message = message,
+                  format = format,
+              )
+            }
+          }
+      result
+          .onSuccess { prepared -> onReady(prepared) }
+          .onFailure { err ->
+            showToast(
+                "Export ${format.displayLabel} failed: ${err.message ?: "unknown error"}",
+                isError = true,
+            )
+          }
+    }
+  }
+
+  fun savePreparedExportToUri(prepared: PreparedExportFile, destUri: Uri) {
+    viewModelScope.launch {
+      val result =
+          withContext(Dispatchers.IO) {
+            runCatching { ChatExportEngine.copyExportToUri(getApplication(), prepared, destUri) }
+          }
+      result
+          .onSuccess { bytes ->
+            val kb = (bytes / 1024L).coerceAtLeast(1L)
+            showToast("Saved ${prepared.fileName} (${kb} KB)")
+          }
+          .onFailure { err ->
+            showToast("Save failed: ${err.message ?: "could not write file"}", isError = true)
+          }
+    }
+  }
+
+  fun sharePreparedExport(prepared: PreparedExportFile) {
+    runCatching { ChatExportEngine.sharePreparedFile(getApplication(), prepared) }
+        .onFailure { err ->
+          showToast("Could not share file: ${err.message ?: "error"}", isError = true)
+        }
+  }
+
   // ---- Server Connection & Sync ----
 
   fun reconnectNow() {
@@ -1460,6 +1547,69 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
             showToast("Forked — now working on the copy")
           }
           .onFailure { showToast("Fork failed: ${it.message}", isError = true) }
+    }
+  }
+
+  fun branchFromMessage(message: OpenCodeMessage.AssistantMessage) {
+    val state = _uiState.value
+    when (state.providerConfig.agentMode) {
+      AgentMode.OPENCODE -> {
+        val sid = state.activeSessionId
+        if (sid == null || !state.isServerConnected) {
+          showToast("OpenCode engine is not connected", isError = true)
+          return
+        }
+        viewModelScope.launch {
+          runCatching { apiClient.forkSession(sid, message.id) }
+              .onSuccess { created ->
+                _uiState.update {
+                  it.copy(sessions = listOf(created) + it.sessions, activeSessionId = created.id)
+                }
+                reloadMessages(created.id)
+                showToast("Branched into new chat")
+              }
+              .onFailure { err ->
+                showToast("Branch failed: ${err.message ?: "error"}", isError = true)
+              }
+        }
+      }
+      AgentMode.BYOAK_HARNESS -> {
+        val pid = state.activeHarnessProfileId
+        if (pid.isBlank()) {
+          showToast("No active BYOAK Harness profile", isError = true)
+          return
+        }
+        val current = state.harnessThreads[pid].orEmpty()
+        val cutIndex = current.indexOfFirst { it.id == message.id }
+        val sliced = if (cutIndex >= 0) current.subList(0, cutIndex + 1) else current
+        val marker =
+            OpenCodeMessage.LedgerNote(
+                id = "branch_${System.currentTimeMillis()}",
+                sessionID = pid,
+                kind = "branch",
+                summary = "Branched in new thread from this reply",
+                createdAtMs = System.currentTimeMillis(),
+            )
+        val updated = state.harnessThreads + (pid to (sliced + marker))
+        _uiState.update { it.copy(harnessThreads = updated) }
+        harnessThreadStore.save(updated)
+        showToast("Branched from this reply")
+      }
+      AgentMode.BYOAK_DIRECT -> {
+        val current = state.byoakMessages
+        val cutIndex = current.indexOfFirst { it.id == message.id }
+        val sliced = if (cutIndex >= 0) current.subList(0, cutIndex + 1) else current
+        val marker =
+            OpenCodeMessage.LedgerNote(
+                id = "branch_${System.currentTimeMillis()}",
+                sessionID = "byoak_direct",
+                kind = "branch",
+                summary = "Branched in new chat from this reply",
+                createdAtMs = System.currentTimeMillis(),
+            )
+        _uiState.update { it.copy(byoakMessages = sliced + marker) }
+        showToast("Branched from this reply")
+      }
     }
   }
 

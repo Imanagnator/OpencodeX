@@ -261,10 +261,25 @@ class OpenCodeApiClient(
         Unit
       }
 
-  /** Forks a session: POST /api/session/:id/fork with {} (full history). */
-  suspend fun forkSession(sessionID: String): OpenCodeSession =
+  /** Forks a session: POST /api/session/:id/fork with optional messageID or {} (full history). */
+  suspend fun forkSession(sessionID: String, messageID: String? = null): OpenCodeSession =
       withContext(Dispatchers.IO) {
-        val body = request("POST", buildUrl("/api/session/$sessionID/fork"), "{}")
+        val payload =
+            if (!messageID.isNullOrBlank()) {
+              JSONObject().put("messageID", messageID).toString()
+            } else {
+              "{}"
+            }
+        val body =
+            try {
+              request("POST", buildUrl("/api/session/$sessionID/fork"), payload)
+            } catch (e: Exception) {
+              if (!messageID.isNullOrBlank()) {
+                request("POST", buildUrl("/api/session/$sessionID/fork"), "{}")
+              } else {
+                throw e
+              }
+            }
         OpenCodeJsonParser.parseSingleSession(body)
       }
 

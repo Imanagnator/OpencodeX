@@ -11,6 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [4.9.0] - 2026-12-13
+
+Full Message Action Bar & Popup Menu (Share, Copy, Branch in new chat, Export to Docs / MD / PDF, See thinking steps, Read Aloud) + Strong GNU AGPL-3.0 Licensing & Attribution Protection.
+
+### Added
+- **Redesigned Assistant Message Action Bar & Popup Menu:**
+  - Clean footer under every AI reply: **Share**, **Copy** (with checkmark flash), **More menu (`⋮`)**, and **Microsoft Neural TTS Speaker** anchored on the right (no thumbs up/down clutter).
+  - Rounded dark popup menu featuring:
+    - **Branch in new chat**: forks the conversation from that reply into a new session/thread across OpenCode (`POST /api/session/:id/fork` with `messageID`), BYOAK Harness, and BYOAK Direct.
+    - **Export to Docs (`.docx`)**: pure-Kotlin OOXML document generator with headings, bold/code spans, shaded monospace code blocks, and attribution footer — opens cleanly in Google Docs, Microsoft Word, and LibreOffice.
+    - **Export as MD (`.md`)**: clean Markdown export including agent/model metadata and collapsible thinking steps.
+    - **See thinking steps**: dedicated modal viewer displaying all reasoning steps and tool execution traces for that reply, with one-tap copy.
+    - **Export as PDF (`.pdf`)**: native Android `PdfDocument` multi-page A4 renderer with margins, pagination, styled headings, bullets, and shaded code boxes.
+    - **Active Model Footer**: displays `Used <provider/model>` at the bottom of the popup menu.
+  - **Save to Phone or Share/Open Sheet**: every Docs/MD/PDF export lets you either save directly to device storage (zero-permission Android Storage Access Framework) or open/share immediately via `FileProvider`.
+- **Strong Copyright, Copyleft License & Attribution Notice (Tamal Mitra):**
+  - Upgraded repository license from MIT to the official verbatim **GNU Affero General Public License v3.0 (AGPL-3.0-or-later)** (`LICENSE`), requiring source disclosure and mandatory credit for all copies, forks, derivative APKs, and network/cloud deployments.
+  - Added formal **`NOTICE`** file covering mandatory attribution (`Copyright © 2026 Tamal Mitra`), trademark/brand protection for **OpencodeX** / `dev.ocodex`, and third-party acknowledgments.
+  - Added an in-app **Copyright & License** card and full scrollable **License & Attribution Notice** viewer inside **App Settings**.
+
 ## [4.8.0] - 2026-12-12
 
 Copy Chat & Per-Message Actions, Microsoft Free Neural Voice TTS (300+ voices), Silent-by-Default Agent Clock Alarms, and Fixed Agent Clock Session Resume with Autonomous Same/New Session Targeting.

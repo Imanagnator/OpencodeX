@@ -59,8 +59,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -91,6 +93,8 @@ import dev.ocodex.ui.theme.LocalOpencodePalette
 import dev.ocodex.ui.theme.MonoPillStyle
 import dev.ocodex.ui.theme.PlusJakartaFamily
 import dev.ocodex.engine.AgentClockStatus
+import dev.ocodex.engine.ChatExportFormat
+import dev.ocodex.engine.PreparedExportFile
 import dev.ocodex.ui.PendingAppCloseState
 import dev.ocodex.ui.settings.SettingsCategory
 import dev.ocodex.ui.settings.SettingsScreen
@@ -109,9 +113,45 @@ fun OpencodeChatScreen(
   val listState = rememberLazyListState()
   val scope = rememberCoroutineScope()
 
+  var thinkingPreviewMessage by remember { mutableStateOf<OpenCodeMessage.AssistantMessage?>(null) }
+  var pendingExportFile by remember { mutableStateOf<PreparedExportFile?>(null) }
+
   val attachFileLauncher =
       rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.attachDocumentUri(uri)
+      }
+
+  val saveExportDocxLauncher =
+      rememberLauncherForActivityResult(
+          ActivityResultContracts.CreateDocument(ChatExportFormat.DOCX.mimeType),
+      ) { uri ->
+        val file = pendingExportFile
+        if (uri != null && file != null) {
+          viewModel.savePreparedExportToUri(file, uri)
+          pendingExportFile = null
+        }
+      }
+
+  val saveExportMdLauncher =
+      rememberLauncherForActivityResult(
+          ActivityResultContracts.CreateDocument(ChatExportFormat.MARKDOWN.mimeType),
+      ) { uri ->
+        val file = pendingExportFile
+        if (uri != null && file != null) {
+          viewModel.savePreparedExportToUri(file, uri)
+          pendingExportFile = null
+        }
+      }
+
+  val saveExportPdfLauncher =
+      rememberLauncherForActivityResult(
+          ActivityResultContracts.CreateDocument(ChatExportFormat.PDF.mimeType),
+      ) { uri ->
+        val file = pendingExportFile
+        if (uri != null && file != null) {
+          viewModel.savePreparedExportToUri(file, uri)
+          pendingExportFile = null
+        }
       }
 
   BackHandler(enabled = state.drawerOpen || state.activeOverlay != ActiveOverlay.NONE || state.activePanel != ActivePanel.NONE) {
@@ -321,6 +361,14 @@ fun OpencodeChatScreen(
                   ttsSpeakingMessageId = state.ttsSpeakingMessageId,
                   ttsLoadingMessageId = state.ttsLoadingMessageId,
                   onToggleSpeak = viewModel::toggleSpeakMessage,
+                  onShareMessage = viewModel::shareAssistantMessage,
+                  onBranchMessage = viewModel::branchFromMessage,
+                  onExportMessage = { targetMsg, format ->
+                    viewModel.prepareAssistantExport(targetMsg, format) { prepared ->
+                      pendingExportFile = prepared
+                    }
+                  },
+                  onShowThinkingSteps = { targetMsg -> thinkingPreviewMessage = targetMsg },
               )
             }
 
@@ -677,6 +725,32 @@ fun OpencodeChatScreen(
       )
     }
     ActiveOverlay.NONE -> Unit
+  }
+
+  thinkingPreviewMessage?.let { targetMsg ->
+    ThinkingStepsDialog(
+        message = targetMsg,
+        onCopyText = { text -> viewModel.copyToClipboard("Thinking steps", text, "Thinking steps copied") },
+        onDismiss = { thinkingPreviewMessage = null },
+    )
+  }
+
+  pendingExportFile?.let { prepared ->
+    ExportReadyDialog(
+        prepared = prepared,
+        onSaveToDevice = {
+          when (prepared.format) {
+            ChatExportFormat.DOCX -> saveExportDocxLauncher.launch(prepared.fileName)
+            ChatExportFormat.MARKDOWN -> saveExportMdLauncher.launch(prepared.fileName)
+            ChatExportFormat.PDF -> saveExportPdfLauncher.launch(prepared.fileName)
+          }
+        },
+        onShareOrOpen = {
+          viewModel.sharePreparedExport(prepared)
+          pendingExportFile = null
+        },
+        onDismiss = { pendingExportFile = null },
+    )
   }
 }
 

@@ -2,9 +2,9 @@
 
 [![Android CI](https://github.com/Imanagnator/OpencodeX/actions/workflows/android-ci.yml/badge.svg)](https://github.com/Imanagnator/OpencodeX/actions/workflows/android-ci.yml)
 [![Release Build](https://github.com/Imanagnator/OpencodeX/actions/workflows/release.yml/badge.svg)](https://github.com/Imanagnator/OpencodeX/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 
-**OpencodeX** (`dev.ocodex`) is an independent, unofficial Pure Native Android app that runs **native Android Bionic OpenCode v2.4.6** behind a local **Go Bridge (`libbridge.so` on `127.0.0.1:1244`)** inside a relocated Termux Linux userspace — **zero PC, zero Termux app, zero PRoot, zero root, and zero WebView required**. Built with Kotlin, Jetpack Compose, Go, and Material Design 3, maintained by **Tamal Mitra**.
+**OpencodeX** (`dev.ocodex`) is an independent, unofficial Pure Native Android app that runs **native Android Bionic OpenCode v2.4.6** behind a local **Go Bridge (`libbridge.so` on `127.0.0.1:1244`)** inside a relocated Termux Linux userspace — **zero PC, zero Termux app, zero PRoot, zero root, and zero WebView required**. Built with Kotlin, Jetpack Compose, Go, and Material Design 3, created and maintained by **Tamal Mitra**.
 
 ---
 
@@ -45,7 +45,8 @@ OpencodeX/
 │   ├── KEYSTORE_SETUP.md       # First-time persistent release keystore setup guide
 │   └── VERSIONING.md           # Semantic versioning & release workflow guide
 ├── version.properties          # Single source of truth for versionName & versionCode
-└── LICENSE                     # MIT License (Tamal Mitra)
+├── NOTICE                      # Copyright, mandatory attribution & trademark notice (Tamal Mitra)
+└── LICENSE                     # GNU AGPL-3.0-or-later License (Tamal Mitra)
 ```
 
 ---
@@ -118,7 +119,12 @@ To publish a formal GitHub Release with attached Debug & Release APKs and SHA-25
 
 ---
 
-## Author & License
+## Author, Copyright & License
 
-Created and maintained by **Tamal Mitra**.
-Licensed under the [MIT License](LICENSE).
+Created and maintained by **Tamal Mitra**.  
+Copyright © 2026 **Tamal Mitra**. All rights reserved.
+
+OpencodeX is licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0-or-later)](LICENSE)** with mandatory attribution and trademark terms documented in **[NOTICE](NOTICE)**:
+- **Attribution Required:** You must keep all copyright notices (`Copyright © 2026 Tamal Mitra`), `LICENSE`, and `NOTICE` intact in every copy, fork, APK, or deployment.
+- **Strong Copyleft:** Modified versions and derivative works (including network/cloud deployments) must remain open-source under GNU AGPL-3.0 with full corresponding source code.
+- **Brand Protection:** The **OpencodeX** name, `dev.ocodex` package ID, and custom icons remain the property of Tamal Mitra; forks must rebrand and credit the original project.

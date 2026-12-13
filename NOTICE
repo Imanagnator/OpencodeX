@@ -1,0 +1,51 @@
+OpencodeX — Copyright, Attribution & Trademark Notice
+=====================================================
+
+Copyright (c) 2026 Tamal Mitra. All rights reserved.
+Official Repository: https://github.com/Imanagnator/OpencodeX
+Android Package ID:  dev.ocodex
+
+------------------------------------------------------------------------
+1. LICENSE & MANDATORY ATTRIBUTION (GNU AGPL-3.0-or-later)
+------------------------------------------------------------------------
+OpencodeX is licensed under the GNU Affero General Public License,
+Version 3.0 or (at your option) any later version (see LICENSE).
+
+In accordance with Sections 4, 5, 7(b), and 13 of the GNU AGPL-3.0:
+  a) You MUST preserve this NOTICE file, the LICENSE file, and all
+     "Copyright (c) 2026 Tamal Mitra" notices in every copy, fork,
+     binary build, APK, or derivative work.
+  b) You MUST display clear attribution to Tamal Mitra and a link to
+     the original OpencodeX repository in any modified distribution or
+     network/server deployment.
+  c) Any modified version you distribute — or make accessible over a
+     network (including cloud-hosted bridges or modified servers) —
+     MUST be licensed under GNU AGPL-3.0 and provide full corresponding
+     source code.
+  d) You may NOT relicense OpencodeX into proprietary/closed-source
+     software without a separate written commercial license from
+     Tamal Mitra.
+
+------------------------------------------------------------------------
+2. TRADEMARK & BRANDING NOTICE
+------------------------------------------------------------------------
+The GNU AGPL-3.0 license grants rights to the source code only. It does
+NOT grant permission to use the "OpencodeX" name, the "dev.ocodex"
+application ID, or custom OpencodeX logos, icons, and brand artwork to
+impersonate official releases or imply endorsement by Tamal Mitra.
+
+If you publish a modified fork or derivative APK, you MUST:
+  - Change the application display name and Android package ID,
+  - Replace custom OpencodeX brand icons, and
+  - Clearly state: "Based on OpencodeX by Tamal Mitra (AGPL-3.0)".
+
+------------------------------------------------------------------------
+3. THIRD-PARTY OPEN-SOURCE ACKNOWLEDGMENTS
+------------------------------------------------------------------------
+OpencodeX integrates or interacts with independent open-source software,
+each governed by its own respective license:
+  - OpenCode CLI / Bionic Android build (anomalyco/opencode, bd-loser)
+  - Termux bootstrap packages (GPL-3.0 / Apache-2.0 / MIT)
+  - AndroidX, Jetpack Compose & Material Components (Apache-2.0)
+  - OkHttp & Kotlinx Coroutines (Apache-2.0)
+  - Go Standard Library (BSD-3-Clause)

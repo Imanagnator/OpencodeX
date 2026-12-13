@@ -25,8 +25,11 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
@@ -116,6 +119,7 @@ fun AppSettingsPane(
   val cfg = state.providerConfig
   val perms = state.clockPermissions
   var showVoicePicker by rememberSaveable { mutableStateOf(false) }
+  var showLicenseDialog by rememberSaveable { mutableStateOf(false) }
 
   // ── Appearance / Theme ──
   SettingsSection("Theme & appearance")
@@ -490,6 +494,50 @@ fun AppSettingsPane(
     )
   }
 
+  // ── Copyright & License ──
+  SettingsSection("Copyright & license")
+  Column(
+      modifier =
+          Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(11.dp))
+              .background(palette.surface2)
+              .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+              .padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Icon(
+          Icons.Outlined.Gavel,
+          contentDescription = null,
+          tint = palette.accent,
+          modifier = Modifier.size(16.dp),
+      )
+      Spacer(Modifier.width(7.dp))
+      Text(
+          text = "Copyright © 2026 Tamal Mitra",
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.SemiBold,
+          color = palette.text,
+      )
+    }
+    Text(
+        text = "Licensed under GNU AGPL-3.0-or-later. Source disclosure & author attribution required for all forks, derivatives, and hosted deployments.",
+        style = MonoPillStyle,
+        color = palette.muted,
+    )
+    TextButton(
+        onClick = { showLicenseDialog = true },
+        modifier = Modifier.testTag("open_license_dialog_btn"),
+    ) {
+      Text(
+          text = "View License & Attribution Notice →",
+          style = MonoPillStyle,
+          color = palette.accent,
+          fontWeight = FontWeight.SemiBold,
+      )
+    }
+  }
+
   // ── App Actions ──
   SettingsSection("System & exit")
   TextButton(onClick = onReplayIntro) {
@@ -503,6 +551,10 @@ fun AppSettingsPane(
   TextButton(onClick = onRequestExit) {
     Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, tint = palette.red, modifier = Modifier.size(15.dp))
     Text("  Exit OpencodeX (close everything)", color = palette.red)
+  }
+
+  if (showLicenseDialog) {
+    LicenseNoticeDialog(onDismiss = { showLicenseDialog = false })
   }
 }
 
@@ -884,6 +936,76 @@ private fun EdgeVoicePickerDialog(
             }
           }
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun LicenseNoticeDialog(onDismiss: () -> Unit) {
+  val palette = LocalOpencodePalette.current
+  Dialog(
+      onDismissRequest = onDismiss,
+      properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Column(
+        modifier =
+            Modifier.fillMaxWidth(0.92f)
+                .fillMaxHeight(0.76f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.borderStrong, RoundedCornerShape(16.dp))
+                .padding(16.dp),
+    ) {
+      Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(Icons.Outlined.Gavel, contentDescription = null, tint = palette.accent, modifier = Modifier.size(19.dp))
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+              text = "License & Copyright",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = palette.text,
+          )
+          Text(
+              text = "OpencodeX v${BuildConfig.VERSION_NAME} · GNU AGPL-3.0-or-later",
+              style = MonoPillStyle,
+              color = palette.muted,
+          )
+        }
+        Box(
+            modifier = Modifier.size(34.dp).clip(CircleShape).clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+          Icon(Icons.Outlined.Close, contentDescription = "Close license dialog", tint = palette.textDim, modifier = Modifier.size(18.dp))
+        }
+      }
+      Spacer(Modifier.height(12.dp))
+      Column(
+          modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Text(
+            text = "Copyright © 2026 Tamal Mitra. All rights reserved.\nOfficial Repository: https://github.com/Imanagnator/OpencodeX",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.text,
+        )
+        Text(
+            text =
+                "OpencodeX is free software licensed under the GNU Affero General Public License, Version 3.0 or later (AGPL-3.0-or-later).\n\n" +
+                    "Key Legal Conditions (Sections 4, 5, 7(b), and 13):\n" +
+                    "• Mandatory Credit: All copyright notices (Copyright © 2026 Tamal Mitra), LICENSE, and NOTICE attributions must be preserved intact in every copy, fork, or binary APK.\n" +
+                    "• Strong Copyleft (No Closed-Source Clones): Any modified version or derivative work must also be distributed under GNU AGPL-3.0 with complete corresponding source code.\n" +
+                    "• Network / Cloud Disclosure: Hosting a modified bridge or server over a network requires publishing the modified source code under AGPL-3.0.\n" +
+                    "• Trademark & Brand Protection: The OpencodeX name, dev.ocodex package ID, and custom logos remain the property of Tamal Mitra. Unofficial forks must rebrand and clearly state \"Based on OpencodeX by Tamal Mitra\".\n\n" +
+                    "Full verbatim license text is included in the LICENSE and NOTICE files of the repository.",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.textDim,
+        )
       }
     }
   }

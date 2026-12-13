@@ -24,14 +24,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DataObject
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandLess
@@ -39,16 +42,29 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.verticalScroll
+import dev.ocodex.engine.ChatExportEngine
+import dev.ocodex.engine.ChatExportFormat
+import dev.ocodex.engine.PreparedExportFile
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -474,6 +490,10 @@ fun ChatMessageBubble(
     ttsSpeakingMessageId: String? = null,
     ttsLoadingMessageId: String? = null,
     onToggleSpeak: (messageId: String, text: String) -> Unit = { _, _ -> },
+    onShareMessage: (OpenCodeMessage.AssistantMessage) -> Unit = {},
+    onBranchMessage: (OpenCodeMessage.AssistantMessage) -> Unit = {},
+    onExportMessage: (OpenCodeMessage.AssistantMessage, ChatExportFormat) -> Unit = { _, _ -> },
+    onShowThinkingSteps: (OpenCodeMessage.AssistantMessage) -> Unit = {},
 ) {
   when (message) {
     is OpenCodeMessage.UserMessage ->
@@ -493,6 +513,10 @@ fun ChatMessageBubble(
             isSpeaking = ttsSpeakingMessageId == message.id,
             isLoadingTts = ttsLoadingMessageId == message.id,
             onToggleSpeak = { fullText -> onToggleSpeak(message.id, fullText) },
+            onShareMessage = { onShareMessage(message) },
+            onBranchMessage = { onBranchMessage(message) },
+            onExportMessage = { format -> onExportMessage(message, format) },
+            onShowThinkingSteps = { onShowThinkingSteps(message) },
         )
     is OpenCodeMessage.LedgerNote -> LedgerNoteRow(message.summary)
   }
@@ -584,6 +608,10 @@ private fun AssistantBubble(
     isSpeaking: Boolean,
     isLoadingTts: Boolean,
     onToggleSpeak: (String) -> Unit,
+    onShareMessage: () -> Unit,
+    onBranchMessage: () -> Unit,
+    onExportMessage: (ChatExportFormat) -> Unit,
+    onShowThinkingSteps: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   Column(
@@ -684,15 +712,16 @@ private fun AssistantBubble(
       }
     }
 
-    // Footer action bar (Copy + Microsoft Neural TTS Read Aloud + stats)
+    // Footer action bar matching user design:
+    // Left: Share, Copy, More popup menu (Branch, Export to Docs, Export as MD,
+    // See thinking steps, Export as PDF, Used <model>) — Right: Microsoft Neural TTS Speaker
     val plainAssistantText =
-        remember(message.parts) {
-          message.parts
-              .filterIsInstance<OpenCodeAssistantPart.TextPart>()
-              .joinToString("\n\n") { it.text.trim() }
-              .trim()
+        remember(message.parts, message.errorMessage) {
+          ChatExportEngine.extractMessageBody(message)
         }
+    val modelFooterLabel = remember(message.modelRef, message.agentId) { ChatExportEngine.formatModelLabel(message) }
     var copiedFlash by remember(message.id) { mutableStateOf(false) }
+    var menuExpanded by remember(message.id) { mutableStateOf(false) }
     LaunchedEffect(copiedFlash) {
       if (copiedFlash) {
         delay(1_400L)
@@ -717,6 +746,13 @@ private fun AssistantBubble(
       ) {
         if (plainAssistantText.isNotEmpty()) {
           MessageActionIcon(
+              icon = Icons.Outlined.Share,
+              contentDescription = "Share response",
+              tint = palette.muted,
+              onClick = onShareMessage,
+              testTag = "share_assistant_msg_${message.id}",
+          )
+          MessageActionIcon(
               icon = if (copiedFlash) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
               contentDescription = "Copy response",
               tint = if (copiedFlash) palette.green else palette.muted,
@@ -726,12 +762,83 @@ private fun AssistantBubble(
               },
               testTag = "copy_assistant_msg_${message.id}",
           )
-          MessageTtsActionIcon(
-              isSpeaking = isSpeaking,
-              isLoading = isLoadingTts,
-              onClick = { onToggleSpeak(plainAssistantText) },
-              testTag = "tts_assistant_msg_${message.id}",
-          )
+          Box {
+            MessageActionIcon(
+                icon = Icons.Outlined.MoreVert,
+                contentDescription = "More message actions",
+                tint = if (menuExpanded) palette.accent else palette.muted,
+                onClick = { menuExpanded = true },
+                testTag = "more_assistant_msg_${message.id}",
+            )
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                modifier =
+                    Modifier.widthIn(min = 228.dp, max = 264.dp)
+                        .background(palette.surface2)
+                        .border(1.dp, palette.borderStrong, RoundedCornerShape(16.dp)),
+                shape = RoundedCornerShape(16.dp),
+                containerColor = palette.surface2,
+            ) {
+              AssistantPopupMenuItem(
+                  icon = Icons.AutoMirrored.Outlined.CallSplit,
+                  label = "Branch in new chat",
+                  testTag = "menu_branch_${message.id}",
+                  onClick = {
+                    menuExpanded = false
+                    onBranchMessage()
+                  },
+              )
+              HorizontalDivider(color = palette.border, thickness = 0.6.dp)
+              AssistantPopupMenuItem(
+                  icon = Icons.Outlined.Description,
+                  label = "Export to Docs",
+                  testTag = "menu_export_docx_${message.id}",
+                  onClick = {
+                    menuExpanded = false
+                    onExportMessage(ChatExportFormat.DOCX)
+                  },
+              )
+              AssistantPopupMenuItem(
+                  icon = Icons.Outlined.Code,
+                  label = "Export as MD",
+                  testTag = "menu_export_md_${message.id}",
+                  onClick = {
+                    menuExpanded = false
+                    onExportMessage(ChatExportFormat.MARKDOWN)
+                  },
+              )
+              HorizontalDivider(color = palette.border, thickness = 0.6.dp)
+              AssistantPopupMenuItem(
+                  icon = Icons.Outlined.Psychology,
+                  label = "See thinking steps",
+                  testTag = "menu_thinking_${message.id}",
+                  onClick = {
+                    menuExpanded = false
+                    onShowThinkingSteps()
+                  },
+              )
+              HorizontalDivider(color = palette.border, thickness = 0.6.dp)
+              AssistantPopupMenuItem(
+                  icon = Icons.Outlined.PictureAsPdf,
+                  label = "Export as PDF",
+                  testTag = "menu_export_pdf_${message.id}",
+                  onClick = {
+                    menuExpanded = false
+                    onExportMessage(ChatExportFormat.PDF)
+                  },
+              )
+              HorizontalDivider(color = palette.border, thickness = 0.6.dp)
+              Text(
+                  text = "Used $modelFooterLabel",
+                  style = MonoPillStyle,
+                  color = palette.faint,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+              )
+            }
+          }
         }
         Spacer(Modifier.weight(1f))
         if (footerBits.isNotEmpty()) {
@@ -739,6 +846,337 @@ private fun AssistantBubble(
               text = footerBits.joinToString("  ·  "),
               style = MonoPillStyle,
               color = palette.faint,
+              modifier = Modifier.padding(end = 6.dp),
+          )
+        }
+        if (plainAssistantText.isNotEmpty()) {
+          MessageTtsActionIcon(
+              isSpeaking = isSpeaking,
+              isLoading = isLoadingTts,
+              onClick = { onToggleSpeak(plainAssistantText) },
+              testTag = "tts_assistant_msg_${message.id}",
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AssistantPopupMenuItem(
+    icon: ImageVector,
+    label: String,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  Row(
+      modifier =
+          Modifier.fillMaxWidth()
+              .clickable(onClick = onClick)
+              .padding(horizontal = 16.dp, vertical = 12.dp)
+              .testTag(testTag),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    Icon(
+        imageVector = icon,
+        contentDescription = null,
+        tint = palette.textDim,
+        modifier = Modifier.size(18.dp),
+    )
+    Text(
+        text = label,
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.Medium,
+        color = palette.text,
+    )
+  }
+}
+
+@Composable
+fun ThinkingStepsDialog(
+    message: OpenCodeMessage.AssistantMessage,
+    onCopyText: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  val thinkingBlocks = remember(message.parts) { ChatExportEngine.extractThinkingSteps(message) }
+  val toolSteps =
+      remember(message.parts) {
+        message.parts.filterIsInstance<OpenCodeAssistantPart.ToolPart>()
+      }
+  val combinedCopy =
+      remember(thinkingBlocks, toolSteps) {
+        buildString {
+          if (thinkingBlocks.isNotEmpty()) {
+            append("## Thinking steps\n\n")
+            append(thinkingBlocks.joinToString("\n\n---\n\n"))
+          }
+          if (toolSteps.isNotEmpty()) {
+            if (isNotEmpty()) append("\n\n")
+            append("## Tool actions\n\n")
+            toolSteps.forEach { t ->
+              append("- ${t.name}: ${t.inputSummary.ifBlank { t.status.name }}\n")
+            }
+          }
+        }.trim()
+      }
+
+  Dialog(
+      onDismissRequest = onDismiss,
+      properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Column(
+        modifier =
+            Modifier.fillMaxWidth(0.92f)
+                .fillMaxHeight(0.76f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.borderStrong, RoundedCornerShape(18.dp))
+                .padding(16.dp),
+    ) {
+      Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(
+            Icons.Outlined.Psychology,
+            contentDescription = null,
+            tint = palette.accent,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+              text = "Thinking steps",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = palette.text,
+          )
+          Text(
+              text = "Used ${ChatExportEngine.formatModelLabel(message)}",
+              style = MonoPillStyle,
+              color = palette.muted,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+          )
+        }
+        if (combinedCopy.isNotEmpty()) {
+          MessageActionIcon(
+              icon = Icons.Outlined.ContentCopy,
+              contentDescription = "Copy thinking steps",
+              tint = palette.textDim,
+              onClick = { onCopyText(combinedCopy) },
+              testTag = "copy_thinking_steps_btn",
+          )
+        }
+        MessageActionIcon(
+            icon = Icons.Outlined.Close,
+            contentDescription = "Close thinking steps",
+            tint = palette.textDim,
+            onClick = onDismiss,
+            testTag = "close_thinking_steps_btn",
+        )
+      }
+
+      Spacer(Modifier.height(12.dp))
+      HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+      Spacer(Modifier.height(10.dp))
+
+      Column(
+          modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        if (thinkingBlocks.isEmpty() && toolSteps.isEmpty()) {
+          Text(
+              text = "This model did not expose separate reasoning or tool steps for this reply.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = palette.muted,
+          )
+        } else {
+          thinkingBlocks.forEachIndexed { idx, step ->
+            Column(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.surface2)
+                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+            ) {
+              Text(
+                  text = "STEP ${idx + 1}",
+                  style = MonoPillStyle,
+                  color = palette.accent,
+                  fontWeight = FontWeight.SemiBold,
+              )
+              Spacer(Modifier.height(6.dp))
+              Text(
+                  text = step,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = palette.textDim,
+              )
+            }
+          }
+          if (toolSteps.isNotEmpty()) {
+            Text(
+                text = "TOOL EXECUTION TRACE (${toolSteps.size})",
+                style = MonoPillStyle,
+                color = palette.muted,
+                fontWeight = FontWeight.SemiBold,
+            )
+            toolSteps.forEach { t ->
+              Row(
+                  modifier =
+                      Modifier.fillMaxWidth()
+                          .clip(RoundedCornerShape(10.dp))
+                          .background(palette.toolSurface)
+                          .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                          .padding(horizontal = 10.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                    toolIcon(t.name),
+                    contentDescription = null,
+                    tint = palette.textDim,
+                    modifier = Modifier.size(14.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                      text = t.inputSummary.ifBlank { t.name },
+                      style = MaterialTheme.typography.bodySmall,
+                      fontWeight = FontWeight.Medium,
+                      color = palette.text,
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis,
+                  )
+                  val detail = (t.errorMessage ?: t.outputSummary).trim().take(180)
+                  if (detail.isNotEmpty()) {
+                    Text(
+                        text = detail,
+                        style = MonoPillStyle,
+                        color = if (t.errorMessage != null) palette.red else palette.faint,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+fun ExportReadyDialog(
+    prepared: PreparedExportFile,
+    onSaveToDevice: () -> Unit,
+    onShareOrOpen: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  val kb = (prepared.byteSize / 1024L).coerceAtLeast(1L)
+  val icon =
+      when (prepared.format) {
+        ChatExportFormat.DOCX -> Icons.Outlined.Description
+        ChatExportFormat.MARKDOWN -> Icons.Outlined.Code
+        ChatExportFormat.PDF -> Icons.Outlined.PictureAsPdf
+      }
+  Dialog(onDismissRequest = onDismiss) {
+    Column(
+        modifier =
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.borderStrong, RoundedCornerShape(18.dp))
+                .padding(16.dp),
+    ) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier =
+                Modifier.size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.accentSoft)
+                    .border(1.dp, palette.accentSoftStrong, RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+          Icon(icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(19.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+              text = "Export ${prepared.format.displayLabel}",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+              color = palette.text,
+          )
+          Text(
+              text = "${prepared.fileName} · $kb KB",
+              style = MonoPillStyle,
+              color = palette.muted,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+          )
+        }
+        MessageActionIcon(
+            icon = Icons.Outlined.Close,
+            contentDescription = "Close export dialog",
+            tint = palette.muted,
+            onClick = onDismiss,
+            testTag = "export_dialog_close",
+        )
+      }
+
+      Spacer(Modifier.height(14.dp))
+
+      Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Row(
+            modifier =
+                Modifier.weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surface2)
+                    .border(1.dp, palette.borderStrong, RoundedCornerShape(12.dp))
+                    .clickable(onClick = onSaveToDevice)
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                    .testTag("export_save_device_btn"),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Outlined.Download, contentDescription = null, tint = palette.text, modifier = Modifier.size(16.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(
+              text = "Save to phone",
+              style = MaterialTheme.typography.labelLarge,
+              color = palette.text,
+              fontWeight = FontWeight.SemiBold,
+          )
+        }
+
+        Row(
+            modifier =
+                Modifier.weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.accent)
+                    .clickable(onClick = onShareOrOpen)
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                    .testTag("export_open_share_btn"),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Outlined.Share, contentDescription = null, tint = palette.onAccent, modifier = Modifier.size(16.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(
+              text = if (prepared.format == ChatExportFormat.DOCX) "Open / Docs" else "Share / Open",
+              style = MaterialTheme.typography.labelLarge,
+              color = palette.onAccent,
+              fontWeight = FontWeight.SemiBold,
           )
         }
       }
