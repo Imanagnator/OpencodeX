@@ -412,41 +412,92 @@ type scoredPattern struct {
 	score   float64
 }
 
-// semanticSimilarity computes weighted overlap + Jaccard score between two
-// synonym-expanded token maps so action-verb equivalents match reliably.
-func semanticSimilarity(goalVec, candVec map[string]float64) float64 {
-	if len(goalVec) == 0 || len(candVec) == 0 {
-		return 0
+type tokenIndex struct {
+	tokens    []string
+	exact     map[string]struct{}
+	stems     map[string]struct{}
+	canonical map[string]struct{}
+}
+
+func buildTokenIndex(tokens []string) tokenIndex {
+	idx := tokenIndex{
+		tokens:    make([]string, 0, len(tokens)),
+		exact:     make(map[string]struct{}, len(tokens)),
+		stems:     make(map[string]struct{}, len(tokens)),
+		canonical: make(map[string]struct{}, len(tokens)),
 	}
-	var overlapW, goalTotalW, unionW float64
-	for k, gw := range goalVec {
-		goalTotalW += gw
-		if cw, ok := candVec[k]; ok {
-			m := gw
-			if cw < m {
-				m = cw
+	seen := make(map[string]struct{}, len(tokens))
+	for _, raw := range tokens {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if len(t) < 2 {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		idx.tokens = append(idx.tokens, t)
+		idx.exact[t] = struct{}{}
+		stem := stemWord(t)
+		if len(stem) >= 2 {
+			idx.stems[stem] = struct{}{}
+		}
+		for _, c := range tokenToCanonical[t] {
+			idx.canonical[c] = struct{}{}
+		}
+		if stem != t {
+			for _, c := range tokenToCanonical[stem] {
+				idx.canonical[c] = struct{}{}
 			}
-			overlapW += m
-			if gw > cw {
-				unionW += gw
-			} else {
-				unionW += cw
-			}
-		} else {
-			unionW += gw
 		}
 	}
-	for k, cw := range candVec {
-		if _, ok := goalVec[k]; !ok {
-			unionW += cw
+	return idx
+}
+
+func tokenMatchScore(tok string, target tokenIndex) float64 {
+	if _, ok := target.exact[tok]; ok {
+		return 1.0
+	}
+	stem := stemWord(tok)
+	if _, ok := target.stems[stem]; ok {
+		return 0.92
+	}
+	for _, c := range tokenToCanonical[tok] {
+		if _, ok := target.canonical[c]; ok {
+			return 0.85
 		}
 	}
-	if overlapW <= 0 || goalTotalW <= 0 || unionW <= 0 {
+	if stem != tok {
+		for _, c := range tokenToCanonical[stem] {
+			if _, ok := target.canonical[c]; ok {
+				return 0.85
+			}
+		}
+	}
+	return 0
+}
+
+// semanticSimilarity scores two token lists by computing per-token best matches
+// (exact=1.0, stem=0.92, canonical action-verb synonym=0.85) in both directions
+// so multi-synonym plain-English prompts never dilute their own match score.
+func semanticSimilarity(goalIdx, candIdx tokenIndex) float64 {
+	if len(goalIdx.tokens) == 0 || len(candIdx.tokens) == 0 {
 		return 0
 	}
-	coverage := overlapW / goalTotalW
-	jaccard := overlapW / unionW
-	return 0.58*coverage + 0.42*jaccard
+	var goalSum float64
+	for _, t := range goalIdx.tokens {
+		goalSum += tokenMatchScore(t, candIdx)
+	}
+	if goalSum <= 0 {
+		return 0
+	}
+	var candSum float64
+	for _, t := range candIdx.tokens {
+		candSum += tokenMatchScore(t, goalIdx)
+	}
+	goalCov := goalSum / float64(len(goalIdx.tokens))
+	candCov := candSum / float64(len(candIdx.tokens))
+	return 0.65*goalCov + 0.35*candCov
 }
 
 // MatchPlaybook ranks learned Playbook patterns against a plain-English goal
@@ -456,7 +507,7 @@ func MatchPlaybook(goal string, playbook []PlaybookPattern, avoidRules []AvoidRu
 	if len(goalTokens) == 0 || len(playbook) == 0 {
 		return nil
 	}
-	goalVec := ExpandSemanticTokens(goalTokens)
+	goalIdx := buildTokenIndex(goalTokens)
 
 	scored := make([]scoredPattern, 0, len(playbook))
 	for _, p := range playbook {
@@ -476,14 +527,14 @@ func MatchPlaybook(goal string, playbook []PlaybookPattern, avoidRules []AvoidRu
 		if len(rawCand) == 0 {
 			continue
 		}
-		candVec := ExpandSemanticTokens(rawCand)
-		sim := semanticSimilarity(goalVec, candVec)
+		candIdx := buildTokenIndex(rawCand)
+		sim := semanticSimilarity(goalIdx, candIdx)
 		if sim <= 0 {
 			continue
 		}
 		reliability := float64(p.SuccessCount+1) / float64(p.SuccessCount+p.FailCount+2)
 		score := sim * (0.5 + 0.5*reliability)
-		if score >= 0.16 {
+		if score >= 0.22 {
 			scored = append(scored, scoredPattern{pattern: p, score: score})
 		}
 	}
@@ -517,19 +568,19 @@ func MatchTechRecipes(goal, errSig string, recipes []TechRecipe, limit int) []Te
 	if len(recipes) == 0 {
 		return nil
 	}
-	goalVec := ExpandSemanticTokens(ExtractKeywords(goal))
+	goalIdx := buildTokenIndex(ExtractKeywords(goal))
 	scored := make([]scoredRecipe, 0, len(recipes))
 	for _, r := range recipes {
 		var score float64
 		if errSig != "" && strings.EqualFold(strings.TrimSpace(r.ErrorSignature), strings.TrimSpace(errSig)) {
 			score += 0.9
 		}
-		if len(goalVec) > 0 {
+		if len(goalIdx.tokens) > 0 {
 			candTokens := append([]string{}, r.Triggers...)
 			candTokens = append(candTokens, ExtractKeywords(r.Title+" "+r.FilePath+" "+r.Command+" "+r.VerifyCommand)...)
-			score += semanticSimilarity(goalVec, ExpandSemanticTokens(candTokens))
+			score += semanticSimilarity(goalIdx, buildTokenIndex(candTokens))
 		}
-		if score >= 0.22 {
+		if score >= 0.25 {
 			scored = append(scored, scoredRecipe{recipe: r, score: score})
 		}
 	}
