@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [5.0.1] - 2026-12-13
+
+Agent Swarm Engine Hardening: Structured Technical Memory (Zero Chat Bloat + 256 KB Cap), Synonym & Action-Verb Plain-English Matcher, 4 GB RAM Concurrency Guard, and Passive Background Job Monitoring + Auto-Recovery.
+
+### Added
+- **Structured Technical Memory (`TechRecipe`, No Chat Prose Bloat):**
+  - Captures compact, reusable technical recipes across **BYOAK Harness** (`opencodex_bridge/pkg/harness/agent.go`), **OpenCode**, and **BYOAK Direct** (`OpenCodeSwarmObserver.extractStructuredRecipes`): file edits (`filePath` + `oldSnippet` + `newSnippet` paired with the next passing `bash` `verifyCommand`), compact writes (`<= 500 B`), and clean single-line fenced shell commands (automatically stripping comments, placeholders, and secrets — never storing conversational prose).
+  - Enforces a hard **256 KB** size cap on `swarm_state_v1.json` with deterministic pruning so memory stays small and fast to parse on mobile.
+  - Added a dedicated **Recipes** tab to `AgentSwarmPanel` showing diff snippets, file paths, verify commands, 1-tap **Run Recipe / Run Verify**, and deletion, plus `kind="recipe"` support in the `swarm_learn` tool.
+- **Synonym & Action-Verb Expansion (Zero-Token Local Matching):**
+  - Added canonical action-verb/synonym groups (`build/compile/assemble/apk`, `test/verify/check/pytest`, `fix/repair/patch/heal`, `install/deps/tidy/sync`, `push/publish/deploy`, etc.) plus lightweight suffix stemming to `MatchPlaybook` and `MatchTechRecipes` so plain-English prompts hit learned patterns reliably at $0 AI token cost.
+- **4 GB RAM Android Device Safety Guard:**
+  - Reads `/proc/meminfo` (`DetectMemoryProfile`) to cap parallel Swarm workers safely (`<= 4.5 GB RAM` → max 2 bots; `<= 6.5 GB` → 3; `<= 9.5 GB` → 4; `> 9.5 GB` → 6) and serializes subprocess launches through a 1-slot `lowMemGate` whenever live `MemAvailable < 450 MB` during Light Sleep.
+  - Updated `AgentSwarmPanel` to respect `maxSafeWorkers` and display live RAM guard status, JSON memory footprint (`KB/256KB`), and background-job watcher counters.
+- **Background Process Monitoring Linked into Agent Swarm:**
+  - Added `ControlHub.OnJobFinished` callback wired into `swarmEng.OnBackgroundJobFinished` so Swarm passively watches every local background job, records successful jobs into the DO Playbook and failures into Avoid/Notes, and (when `autoRecoverBgJobs` is ON, default) intercepts failed background jobs to auto-retry/recover them with Swarm bots before waking the AI.
+
 ## [5.0.0] - 2026-12-13
 
 Agent Swarm Engine: Local Multi-Bot Autonomous Execution, Self-Healing Pattern Recovery, Always-Learning DO Playbook & DON'T Avoid Rules, Passive AI Technical Recording, and Dead-End AI Escalation.

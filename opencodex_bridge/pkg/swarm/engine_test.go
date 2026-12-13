@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,7 @@ func newTestSwarm(t *testing.T) (*Engine, *workspace.ControlHub, string) {
 	}
 	ctrl := workspace.NewControlHub(ws)
 	eng := NewEngine(ws, ctrl)
+	ctrl.OnJobFinished = eng.OnBackgroundJobFinished
 	eng.Start()
 	t.Cleanup(eng.Stop)
 	return eng, ctrl, wsDir
@@ -48,7 +50,6 @@ func waitForTaskStatus(t *testing.T, eng *Engine, taskID string, want string, ti
 func TestSwarmSelfHealingAndPlaybookPlainEnglishReuse(t *testing.T) {
 	eng, _, wsDir := newTestSwarm(t)
 
-	// 1. Dispatch a task whose first command fails, forcing bot self-adjustment to fallback #1
 	task, err := eng.DispatchTask(DispatchTaskRequest{
 		Title:    "Build marker file",
 		Goal:     "generate release marker artifact",
@@ -75,7 +76,6 @@ func TestSwarmSelfHealingAndPlaybookPlainEnglishReuse(t *testing.T) {
 		t.Fatalf("expected winning pattern to be self-learned into Playbook")
 	}
 
-	// 2. Now send ONLY a plain-English goal with NO commands — Swarm must match its Playbook!
 	plainTask, err := eng.DispatchTask(DispatchTaskRequest{
 		Title: "Plain English reuse",
 		Goal:  "generate release marker artifact",
@@ -87,6 +87,144 @@ func TestSwarmSelfHealingAndPlaybookPlainEnglishReuse(t *testing.T) {
 	plainDone := waitForTaskStatus(t, eng, plainTask.ID, "completed", 5*time.Second)
 	if plainDone.WinningCommand != "echo built_ok > marker.txt" {
 		t.Fatalf("expected plain-English task to reuse learned Playbook command, got %q", plainDone.WinningCommand)
+	}
+}
+
+func TestSwarmSynonymActionVerbMatching(t *testing.T) {
+	playbook := []PlaybookPattern{
+		{
+			ID:           "pat_build",
+			Title:        "Assemble Android APK",
+			Triggers:     []string{"assemble", "android", "apk"},
+			Commands:     []string{"./gradlew assembleDebug"},
+			SuccessCount: 3,
+		},
+		{
+			ID:           "pat_test",
+			Title:        "Run unit pytest suite",
+			Triggers:     []string{"pytest", "unit", "suite"},
+			Commands:     []string{"pytest -q"},
+			SuccessCount: 2,
+		},
+	}
+
+	// "compile the gradle package" shares zero exact words with "assemble android apk",
+	// yet synonym expansion (compile/package/gradle -> act_build) matches pat_build!
+	buildHits := MatchPlaybook("compile the gradle package", playbook, nil, 2)
+	if len(buildHits) == 0 || buildHits[0].ID != "pat_build" {
+		t.Fatalf("expected synonym match for pat_build, got %+v", buildHits)
+	}
+
+	// "verify checks" -> act_test matches pat_test!
+	testHits := MatchPlaybook("verify checks", playbook, nil, 2)
+	if len(testHits) == 0 || testHits[0].ID != "pat_test" {
+		t.Fatalf("expected synonym match for pat_test, got %+v", testHits)
+	}
+}
+
+func TestSwarmMemoryGuardFor4GBDevice(t *testing.T) {
+	prof4GB := computeMemoryProfile(3850, 390)
+	if prof4GB.MaxSafeWorkers != 2 {
+		t.Fatalf("expected 4GB phone cap of 2 workers, got %d", prof4GB.MaxSafeWorkers)
+	}
+	if !prof4GB.LowMemoryNow {
+		t.Fatalf("expected LowMemoryNow=true when available RAM is 390MB")
+	}
+
+	prof8GB := computeMemoryProfile(7900, 2100)
+	if prof8GB.MaxSafeWorkers != 4 || prof8GB.LowMemoryNow {
+		t.Fatalf("unexpected 8GB profile: %+v", prof8GB)
+	}
+}
+
+func TestSwarmStructuredTechRecipesAndHardSizeCap(t *testing.T) {
+	eng, _, _ := newTestSwarm(t)
+
+	// Record structured edit recipe paired with verification check
+	ok := eng.ObserveTechRecipe(
+		"file_edit",
+		"Fix TTS header",
+		"repair edge tts header",
+		"build_or_syntax_error",
+		"app/src/EdgeTtsEngine.kt",
+		"val old = true",
+		"val fixed = true",
+		"",
+		"./gradlew testDebugUnitTest",
+		"ai_recorded",
+	)
+	if !ok {
+		t.Fatalf("expected structured edit recipe to be stored")
+	}
+
+	// Extract ONLY fenced shell recipes from AI reply (must ignore conversational prose & placeholders)
+	reply := "Here is an explanation in conversational prose that must NEVER be saved.\n\n```bash\n# comment\ncurl -H 'Authorization: Bearer <your-token>' https://example.com\n./gradlew :app:testDebugUnitTest\n```\nHope this helps!"
+	saved := eng.ObserveReplyRecipes("verify android tests", reply, "ai_recorded")
+	if saved != 1 {
+		t.Fatalf("expected exactly 1 clean shell recipe from reply, got %d", saved)
+	}
+
+	// Verify state file stays strictly under 256 KB even under heavy recipe/note ingestion
+	for i := 0; i < 80; i++ {
+		eng.ObserveTechRecipe(
+			"file_edit",
+			fmt.Sprintf("Recipe %d", i),
+			fmt.Sprintf("patch module %d", i),
+			"build_or_syntax_error",
+			fmt.Sprintf("src/file_%d.kt", i),
+			strings.Repeat("a", 350),
+			strings.Repeat("b", 450),
+			"",
+			"./gradlew test",
+			"ai_recorded",
+		)
+	}
+	snap := eng.Snapshot()
+	if len(snap.Recipes) > maxTechRecipes {
+		t.Fatalf("expected recipes capped at %d, got %d", maxTechRecipes, len(snap.Recipes))
+	}
+	if snap.StateSizeBytes > maxStateFileBytes {
+		t.Fatalf("expected state file <= %d bytes, got %d", maxStateFileBytes, snap.StateSizeBytes)
+	}
+}
+
+func TestSwarmBackgroundJobMonitoringAndAutoRecovery(t *testing.T) {
+	eng, ctrl, wsDir := newTestSwarm(t)
+
+	// Teach an Error-to-Fix pattern for exit_42 so Swarm can auto-recover a failing background job!
+	if err := eng.Learn(LearnRequest{
+		Kind:                "do",
+		Title:               "Recover exit 42",
+		Command:             "echo recovered_bg_ok > bg_recovered.txt",
+		FixesErrorSignature: "exit_42",
+		Source:              "manual",
+	}); err != nil {
+		t.Fatalf("Learn failed: %v", err)
+	}
+
+	job, err := ctrl.StartJob("exit 42", wsDir, "Check bg recovery", "BG Build Check", 1)
+	if err != nil {
+		t.Fatalf("StartJob failed: %v", err)
+	}
+
+	// Wait until Swarm intercepts the failed background job and completes the recovery task!
+	deadline := time.Now().Add(5 * time.Second)
+	recovered := false
+	for time.Now().Before(deadline) {
+		snap := eng.Snapshot()
+		if snap.Metrics.BackgroundJobsWatched >= 1 && snap.Metrics.BackgroundJobsAutoFixed >= 1 {
+			recovered = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatalf("expected Swarm to watch and auto-recover failed background job %s", job.ID)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(wsDir, "bg_recovered.txt"))
+	if err != nil || !strings.Contains(string(raw), "recovered_bg_ok") {
+		t.Fatalf("expected recovery file bg_recovered.txt to be created, err=%v", err)
 	}
 }
 
@@ -136,7 +274,6 @@ func TestSwarmAvoidRuleSkipsBlockedCommandAndScrubsSecrets(t *testing.T) {
 		t.Fatalf("Learn dont failed: %v", err)
 	}
 
-	// Secret scrubbing verification on AI observation
 	eng.ObserveAIExecution(
 		"push release with bearer",
 		"curl -H 'Authorization: Bearer sk-secret1234567890abcd' https://example.com",

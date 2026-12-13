@@ -41,7 +41,7 @@ data class AttemptLog(
     val attempt: Int,
     val botId: String,
     val command: String,
-    val strategy: String, // explicit | playbook | error_fix | auto_adjust
+    val strategy: String, // explicit | playbook | error_fix | auto_adjust | bg_recovery
     val exitCode: Int,
     val durationMs: Long,
     val errorSignature: String = "",
@@ -80,6 +80,7 @@ data class SwarmTask(
     val wakeOnComplete: Boolean = false,
     val sessionTarget: String = "same_session",
     val sessionTitle: String = "",
+    val originJobId: String = "",
     val attempts: List<AttemptLog> = emptyList(),
     val winningCommand: String = "",
     val finalNote: String = "",
@@ -159,6 +160,7 @@ data class SwarmTask(
             wakeOnComplete = o.optBoolean("wakeOnComplete", false),
             sessionTarget = o.optString("sessionTarget", "same_session"),
             sessionTitle = o.optString("sessionTitle"),
+            originJobId = o.optString("originJobId"),
             attempts = jsonObjectList(o.optJSONArray("attempts"), AttemptLog::fromJson),
             winningCommand = o.optString("winningCommand"),
             finalNote = o.optString("finalNote"),
@@ -208,6 +210,50 @@ data class PlaybookPattern(
   }
 }
 
+/**
+ * Compact, strictly structured technical memory entry (file diff, small write,
+ * or verified shell recipe — never raw chat prose).
+ */
+data class TechRecipe(
+    val id: String,
+    val kind: String, // file_edit | file_write | shell_recipe
+    val title: String,
+    val triggers: List<String> = emptyList(),
+    val errorSignature: String = "",
+    val filePath: String = "",
+    val oldSnippet: String = "",
+    val newSnippet: String = "",
+    val command: String = "",
+    val verifyCommand: String = "",
+    val source: String = "ai_recorded",
+    val successCount: Int = 1,
+    val createdAtMs: Long = 0L,
+    val lastUsedMs: Long = 0L,
+) {
+  val runnableCommand: String
+    get() = command.ifBlank { verifyCommand }
+
+  companion object {
+    fun fromJson(o: JSONObject): TechRecipe =
+        TechRecipe(
+            id = o.optString("id"),
+            kind = o.optString("kind", "shell_recipe"),
+            title = o.optString("title"),
+            triggers = jsonStringList(o.optJSONArray("triggers")),
+            errorSignature = o.optString("errorSignature"),
+            filePath = o.optString("filePath"),
+            oldSnippet = o.optString("oldSnippet"),
+            newSnippet = o.optString("newSnippet"),
+            command = o.optString("command"),
+            verifyCommand = o.optString("verifyCommand"),
+            source = o.optString("source", "ai_recorded"),
+            successCount = o.optInt("successCount", 1),
+            createdAtMs = o.optLong("createdAtMs", 0L),
+            lastUsedMs = o.optLong("lastUsedMs", 0L),
+        )
+  }
+}
+
 data class AvoidRule(
     val id: String,
     val commandPattern: String,
@@ -236,7 +282,7 @@ data class AvoidRule(
 data class SwarmNote(
     val id: String,
     val source: String = "bot", // bot | ai | user
-    val kind: String = "learned", // success | failure | recovery | dead_end | learned | avoid
+    val kind: String = "learned", // success | failure | recovery | dead_end | learned | avoid | bg_job
     val taskId: String = "",
     val title: String = "",
     val body: String = "",
@@ -262,6 +308,9 @@ data class SwarmMetrics(
     val totalAutoRecoveries: Int = 0,
     val totalPatternsLearned: Int = 0,
     val totalAvoidRules: Int = 0,
+    val totalTechRecipes: Int = 0,
+    val backgroundJobsWatched: Int = 0,
+    val backgroundJobsAutoFixed: Int = 0,
     val estimatedAiCallsSaved: Int = 0,
 ) {
   companion object {
@@ -273,6 +322,9 @@ data class SwarmMetrics(
           totalAutoRecoveries = o.optInt("totalAutoRecoveries", 0),
           totalPatternsLearned = o.optInt("totalPatternsLearned", 0),
           totalAvoidRules = o.optInt("totalAvoidRules", 0),
+          totalTechRecipes = o.optInt("totalTechRecipes", 0),
+          backgroundJobsWatched = o.optInt("backgroundJobsWatched", 0),
+          backgroundJobsAutoFixed = o.optInt("backgroundJobsAutoFixed", 0),
           estimatedAiCallsSaved = o.optInt("estimatedAiCallsSaved", 0),
       )
     }
@@ -280,11 +332,17 @@ data class SwarmMetrics(
 }
 
 data class SwarmSnapshot(
-    val workerCount: Int = 3,
+    val workerCount: Int = 2,
+    val maxSafeWorkers: Int = 2,
+    val deviceRamMb: Int = 0,
+    val ramGuardActive: Boolean = false,
     val autoLearnEnabled: Boolean = true,
+    val autoRecoverBgJobs: Boolean = true,
+    val stateSizeBytes: Int = 0,
     val workers: List<BotWorker> = emptyList(),
     val tasks: List<SwarmTask> = emptyList(),
     val playbook: List<PlaybookPattern> = emptyList(),
+    val recipes: List<TechRecipe> = emptyList(),
     val avoidRules: List<AvoidRule> = emptyList(),
     val notes: List<SwarmNote> = emptyList(),
     val metrics: SwarmMetrics = SwarmMetrics(),
@@ -301,11 +359,17 @@ data class SwarmSnapshot(
   companion object {
     fun fromJson(o: JSONObject): SwarmSnapshot =
         SwarmSnapshot(
-            workerCount = o.optInt("workerCount", 3),
+            workerCount = o.optInt("workerCount", 2),
+            maxSafeWorkers = o.optInt("maxSafeWorkers", 4).coerceIn(1, 6),
+            deviceRamMb = o.optInt("deviceRamMb", 0),
+            ramGuardActive = o.optBoolean("ramGuardActive", false),
             autoLearnEnabled = o.optBoolean("autoLearnEnabled", true),
+            autoRecoverBgJobs = o.optBoolean("autoRecoverBgJobs", true),
+            stateSizeBytes = o.optInt("stateSizeBytes", 0),
             workers = jsonObjectList(o.optJSONArray("workers"), BotWorker::fromJson),
             tasks = jsonObjectList(o.optJSONArray("tasks"), SwarmTask::fromJson),
             playbook = jsonObjectList(o.optJSONArray("playbook"), PlaybookPattern::fromJson),
+            recipes = jsonObjectList(o.optJSONArray("recipes"), TechRecipe::fromJson),
             avoidRules = jsonObjectList(o.optJSONArray("avoidRules"), AvoidRule::fromJson),
             notes = jsonObjectList(o.optJSONArray("notes"), SwarmNote::fromJson),
             metrics = SwarmMetrics.fromJson(o.optJSONObject("metrics")),
@@ -334,9 +398,11 @@ private fun <T> jsonObjectList(arr: JSONArray?, mapper: (JSONObject) -> T): List
 }
 
 /**
- * Passively observes completed OpenCode assistant turns and extracts safe,
- * secret-scrubbed shell tool executions so the Agent Swarm continuously learns
- * from OpenCode (in addition to BYOAK Harness which observes directly on the Go bridge).
+ * Passively observes completed OpenCode & BYOAK Direct turns and extracts:
+ * 1. Shell tool executions (`bash`/`shell`) -> DO Playbook / DON'T Avoid rules.
+ * 2. Structured technical recipes (`edit`/`write` file diffs paired with passing
+ *    verification commands, plus ONLY single-line fenced shell blocks from replies —
+ *    NEVER raw conversational prose!).
  */
 object OpenCodeSwarmObserver {
 
@@ -349,7 +415,22 @@ object OpenCodeSwarmObserver {
       val durationMs: Long,
   )
 
+  data class StructuredRecipeObservation(
+      val observationKey: String,
+      val recipeKind: String, // file_edit | file_write | shell_recipe
+      val title: String,
+      val goal: String,
+      val filePath: String = "",
+      val oldSnippet: String = "",
+      val newSnippet: String = "",
+      val command: String = "",
+      val verifyCommand: String = "",
+  )
+
   private val shellToolNames = setOf("bash", "shell", "sh", "terminal", "execute", "run_command", "exec")
+  private val editToolNames = setOf("edit", "replace", "patch", "str_replace", "edit_file")
+  private val writeToolNames = setOf("write", "write_file", "create_file")
+  private val fencedShellRegex = Regex("""```(?:bash|sh|shell|zsh)\s*\n([\s\S]*?)```""")
 
   private val secretPatterns =
       listOf(
@@ -391,7 +472,6 @@ object OpenCodeSwarmObserver {
     if (clean.length < 3 || clean.length > 600) return false
     val lower = clean.lowercase(Locale.US)
     if (unsafeFragments.any { lower.contains(it) }) return false
-    // Skip pure read-only trivial navigation/listing that aren't useful reusable tasks
     if (lower == "pwd" || lower == "ls" || lower == "ls -la" || lower == "ls -l") return false
     return true
   }
@@ -463,5 +543,135 @@ object OpenCodeSwarmObserver {
       }
     }
     return results
+  }
+
+  /**
+   * Extracts strictly structured technical recipes from OpenCode tool calls
+   * (`edit`/`write` paired with the next passing `bash` verify check) and ONLY
+   * safe, single-line fenced shell blocks from assistant replies (works for
+   * OpenCode AND BYOAK Direct; NEVER captures conversational prose).
+   */
+  fun extractStructuredRecipes(messages: List<OpenCodeMessage>): List<StructuredRecipeObservation> {
+    if (messages.isEmpty()) return emptyList()
+    val results = mutableListOf<StructuredRecipeObservation>()
+    var latestUserGoal = ""
+
+    for (msg in messages) {
+      when (msg) {
+        is OpenCodeMessage.UserMessage -> {
+          val text = msg.text.trim()
+          if (text.isNotEmpty() && !text.startsWith("[Agent Swarm")) {
+            latestUserGoal = scrubSecrets(text).take(160)
+          }
+        }
+        is OpenCodeMessage.AssistantMessage -> {
+          val toolParts = msg.parts.filterIsInstance<OpenCodeAssistantPart.ToolPart>()
+          for ((idx, part) in toolParts.withIndex()) {
+            if (part.status != ToolRunStatus.COMPLETED) continue
+            val toolName = part.name.lowercase(Locale.US)
+            val raw = part.rawInputJson.trim()
+            if (!raw.startsWith("{")) continue
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: continue
+
+            // Find the nearest subsequent passing bash tool in this message as verification check
+            val verifyCmd =
+                toolParts
+                    .drop(idx + 1)
+                    .firstOrNull { next ->
+                      next.status == ToolRunStatus.COMPLETED &&
+                          shellToolNames.any {
+                            val n = next.name.lowercase(Locale.US)
+                            n == it || n.endsWith("_$it")
+                          }
+                    }
+                    ?.let { scrubSecrets(extractShellCommand(it)).trim() }
+                    ?.takeIf { isSafeToAutoLearn(it) }
+                    .orEmpty()
+
+            if (editToolNames.any { toolName == it || toolName.endsWith("_$it") }) {
+              val path = obj.optString("path").ifBlank { obj.optString("filePath") }.trim()
+              val oldStr =
+                  obj.optString("old_string")
+                      .ifBlank { obj.optString("oldString") }
+                      .ifBlank { obj.optString("oldText") }
+              val newStr =
+                  obj.optString("new_string")
+                      .ifBlank { obj.optString("newString") }
+                      .ifBlank { obj.optString("newText") }
+              if (path.isNotEmpty() && oldStr.isNotBlank() && newStr.isNotBlank() && oldStr != newStr) {
+                results +=
+                    StructuredRecipeObservation(
+                        observationKey = "rcp:${msg.id}:${part.id}",
+                        recipeKind = "file_edit",
+                        title = "Edit ${path.substringAfterLast('/')}",
+                        goal = latestUserGoal.ifBlank { "Edit $path" },
+                        filePath = path,
+                        oldSnippet = scrubSecrets(oldStr).take(400),
+                        newSnippet = scrubSecrets(newStr).take(500),
+                        verifyCommand = verifyCmd,
+                    )
+              }
+            } else if (writeToolNames.any { toolName == it || toolName.endsWith("_$it") }) {
+              val path = obj.optString("path").ifBlank { obj.optString("filePath") }.trim()
+              val content = obj.optString("content")
+              // Strictly cap compact writes (<= 500 bytes) to prevent JSON bloat
+              if (path.isNotEmpty() && content.isNotBlank() && content.length <= 500) {
+                results +=
+                    StructuredRecipeObservation(
+                        observationKey = "rcp:${msg.id}:${part.id}",
+                        recipeKind = "file_write",
+                        title = "Write ${path.substringAfterLast('/')}",
+                        goal = latestUserGoal.ifBlank { "Write $path" },
+                        filePath = path,
+                        newSnippet = scrubSecrets(content).take(500),
+                        verifyCommand = verifyCmd,
+                    )
+              }
+            }
+          }
+
+          // Also extract ONLY clean fenced ```bash/sh commands from assistant text (zero prose!)
+          val combinedText =
+              msg.parts.filterIsInstance<OpenCodeAssistantPart.TextPart>().joinToString("\n") { it.text }
+          if (combinedText.isNotBlank()) {
+            val cmds = extractShellRecipesFromText(combinedText)
+            cmds.forEachIndexed { cIdx, cmd ->
+              results +=
+                  StructuredRecipeObservation(
+                      observationKey = "rcp_txt:${msg.id}:$cIdx:${cmd.hashCode()}",
+                      recipeKind = "shell_recipe",
+                      title = latestUserGoal.ifBlank { cmd.take(56) }.take(64),
+                      goal = latestUserGoal.ifBlank { cmd },
+                      command = cmd,
+                  )
+            }
+          }
+        }
+        is OpenCodeMessage.LedgerNote -> Unit
+      }
+    }
+    return results
+  }
+
+  fun extractShellRecipesFromText(replyText: String): List<String> {
+    val out = mutableListOf<String>()
+    val seen = hashSetOf<String>()
+    for (match in fencedShellRegex.findAll(replyText)) {
+      val block = match.groupValues.getOrNull(1).orEmpty()
+      for (rawLine in block.lines()) {
+        var line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith("#")) continue
+        if (line.startsWith("$ ")) line = line.removePrefix("$ ").trim()
+        if (line.contains("<") && line.contains(">")) continue
+        if (line.contains("YOUR_") || line.contains("REPLACE_ME")) continue
+        val scrubbed = scrubSecrets(line).replace(Regex("\\s+"), " ").trim()
+        if (scrubbed.length > 260 || !isSafeToAutoLearn(scrubbed)) continue
+        if (seen.add(scrubbed)) {
+          out += scrubbed
+          if (out.size >= 3) return out
+        }
+      }
+    }
+    return out
   }
 }

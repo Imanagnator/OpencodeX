@@ -68,6 +68,7 @@ import dev.ocodex.engine.BotWorker
 import dev.ocodex.engine.PlaybookPattern
 import dev.ocodex.engine.SwarmNote
 import dev.ocodex.engine.SwarmTask
+import dev.ocodex.engine.TechRecipe
 import dev.ocodex.ui.ChatUiState
 import dev.ocodex.ui.theme.JetBrainsMonoFamily
 import dev.ocodex.ui.theme.LocalOpencodePalette
@@ -80,6 +81,7 @@ import kotlinx.coroutines.delay
 private enum class SwarmTab(val label: String) {
   SWARM("Swarm"),
   PLAYBOOK("DO Playbook"),
+  RECIPES("Recipes"),
   AVOID("DON'T Avoid"),
   NOTES("Notes"),
 }
@@ -120,7 +122,7 @@ fun AgentSwarmPanel(
     onLearnAvoidRule: (commandPattern: String, errorSignature: String, reason: String) -> Unit,
     onDeletePlaybookEntry: (String) -> Unit,
     onClearNotes: () -> Unit,
-    onSetConfig: (workerCount: Int?, autoLearnEnabled: Boolean?) -> Unit,
+    onSetConfig: (workerCount: Int?, autoLearnEnabled: Boolean?, autoRecoverBgJobs: Boolean?) -> Unit,
     onClose: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
@@ -139,9 +141,9 @@ fun AgentSwarmPanel(
   ToolPanelScaffold(
       title = "Agent Swarm",
       subtitle =
-          "${swarm.busyWorkerCount}/${swarm.workerCount} bots active · " +
-              "${swarm.playbook.size} DO · ${swarm.avoidRules.size} DON'T · " +
-              "${swarm.metrics.estimatedAiCallsSaved} AI calls saved",
+          "${swarm.busyWorkerCount}/${swarm.workerCount} bots · " +
+              "${swarm.playbook.size} DO · ${swarm.recipes.size} recipes · " +
+              "${swarm.avoidRules.size} DON'T · ${swarm.metrics.estimatedAiCallsSaved} saved",
       onClose = onClose,
       headerActions = {
         IconButton(
@@ -157,7 +159,7 @@ fun AgentSwarmPanel(
       },
   ) {
     Column(modifier = Modifier.fillMaxSize()) {
-      // 4-tab switcher strip
+      // 5-tab switcher strip
       Row(
           modifier =
               Modifier.fillMaxWidth()
@@ -171,6 +173,7 @@ fun AgentSwarmPanel(
               when (tab) {
                 SwarmTab.SWARM -> swarm.tasks.size
                 SwarmTab.PLAYBOOK -> swarm.playbook.size
+                SwarmTab.RECIPES -> swarm.recipes.size
                 SwarmTab.AVOID -> swarm.avoidRules.size
                 SwarmTab.NOTES -> swarm.notes.size
               }
@@ -239,6 +242,29 @@ fun AgentSwarmPanel(
                 onDeletePattern = onDeletePlaybookEntry,
             )
           }
+          SwarmTab.RECIPES -> {
+            SwarmRecipesTab(
+                recipes = swarm.recipes,
+                onRunRecipe = { rcp ->
+                  val cmd = rcp.runnableCommand
+                  if (cmd.isNotBlank()) {
+                    onDispatchTask(
+                        rcp.title,
+                        rcp.title,
+                        listOf(cmd),
+                        true,
+                        4,
+                        true,
+                        false,
+                        AgentClockSessionTarget.SAME_SESSION,
+                        "",
+                    )
+                    selectedTabName = SwarmTab.SWARM.name
+                  }
+                },
+                onDeleteRecipe = onDeletePlaybookEntry,
+            )
+          }
           SwarmTab.AVOID -> {
             SwarmAvoidTab(
                 rules = swarm.avoidRules,
@@ -281,7 +307,7 @@ private fun SwarmOverviewTab(
     onRetryTask: (String) -> Unit,
     onDeleteTask: (String) -> Unit,
     onWakeAiWithTask: (SwarmTask) -> Unit,
-    onSetConfig: (workerCount: Int?, autoLearnEnabled: Boolean?) -> Unit,
+    onSetConfig: (workerCount: Int?, autoLearnEnabled: Boolean?, autoRecoverBgJobs: Boolean?) -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   val swarm = state.swarm
@@ -345,6 +371,7 @@ private fun SwarmOverviewTab(
       )
     }
 
+    val safeCap = swarm.maxSafeWorkers.coerceIn(1, 6)
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -352,14 +379,14 @@ private fun SwarmOverviewTab(
     ) {
       Text("Parallel bots:", style = MonoCaptionStyle, color = palette.textDim)
       Spacer(Modifier.width(2.dp))
-      (1..6).forEach { count ->
+      (1..safeCap).forEach { count ->
         val picked = swarm.workerCount == count
         Box(
             modifier =
                 Modifier.clip(RoundedCornerShape(7.dp))
                     .background(if (picked) palette.accentSoft else palette.bg)
                     .border(1.dp, if (picked) palette.accent else palette.border, RoundedCornerShape(7.dp))
-                    .clickable { onSetConfig(count, null) }
+                    .clickable { onSetConfig(count, null, null) }
                     .padding(horizontal = 9.dp, vertical = 5.dp)
                     .testTag("swarm_workers_$count"),
         ) {
@@ -373,27 +400,82 @@ private fun SwarmOverviewTab(
       }
     }
 
+    // 4 GB RAM safety guard + JSON storage budget + Background job watcher telemetry
+    val stateKb = ((swarm.stateSizeBytes + 512) / 1024).coerceAtLeast(if (swarm.stateSizeBytes > 0) 1 else 0)
+    val ramLabel =
+        if (swarm.deviceRamMb > 0) {
+          val gb = String.format(Locale.US, "%.1f GB", swarm.deviceRamMb / 1024f)
+          if (swarm.ramGuardActive) "RAM Guard ON ($gb · max $safeCap bots)" else "RAM $gb · cap $safeCap bots"
+        } else {
+          "Safe bot cap: $safeCap"
+        }
+    Row(
+        modifier =
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(palette.bg)
+                .border(
+                    1.dp,
+                    if (swarm.ramGuardActive) palette.amber.copy(alpha = 0.45f) else palette.border,
+                    RoundedCornerShape(8.dp),
+                )
+                .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+          text = "$ramLabel · Memory ${stateKb}KB/256KB · BG ${metrics.backgroundJobsWatched} watched/${metrics.backgroundJobsAutoFixed} fixed",
+          style = MonoCaptionStyle,
+          color = if (swarm.ramGuardActive) palette.amber else palette.muted,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+      )
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
       Column(modifier = Modifier.weight(1f)) {
         Text(
-            text = "Auto-record AI technical executions",
+            text = "Auto-record AI technical memory",
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.Medium,
             color = palette.text,
         )
         Text(
-            text = "Saves winning AI commands to DO Playbook and repeated errors to DON'T rules",
+            text = "Captures DO commands, compact code edit recipes & DON'T rules (no chat prose)",
             style = MonoCaptionStyle,
             color = palette.muted,
         )
       }
       Switch(
           checked = swarm.autoLearnEnabled,
-          onCheckedChange = { enabled -> onSetConfig(null, enabled) },
+          onCheckedChange = { enabled -> onSetConfig(null, enabled, null) },
           modifier = Modifier.testTag("swarm_autolearn_switch"),
+      )
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+            text = "Auto-recover failed background jobs",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = palette.text,
+        )
+        Text(
+            text = "Bots passively watch all background jobs and retry/heal failures before waking AI",
+            style = MonoCaptionStyle,
+            color = palette.muted,
+        )
+      }
+      Switch(
+          checked = swarm.autoRecoverBgJobs,
+          onCheckedChange = { enabled -> onSetConfig(null, null, enabled) },
+          modifier = Modifier.testTag("swarm_autorecover_bg_switch"),
       )
     }
 
@@ -650,6 +732,7 @@ private fun SwarmTaskCard(
             text =
                 buildString {
                   append(task.status.replace('_', ' ').uppercase(Locale.US))
+                  if (task.originJobId.isNotBlank()) append(" · BG ${task.originJobId}")
                   if (task.assignedBotId.isNotBlank()) append(" · ${task.assignedBotId}")
                   append(" · ${task.attempts.size} attempt(s)")
                 },
@@ -976,7 +1059,154 @@ private fun SwarmPlaybookTab(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tab 3: Learned DON'T Avoid Rules
+// Tab 3: Structured Technical Recipes (Code Edits, Compact Writes, Shell Recipes)
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+private fun SwarmRecipesTab(
+    recipes: List<TechRecipe>,
+    onRunRecipe: (TechRecipe) -> Unit,
+    onDeleteRecipe: (String) -> Unit,
+) {
+  val palette = LocalOpencodePalette.current
+  SwarmSectionLabel("Structured Technical Recipes (${recipes.size})")
+  if (recipes.isEmpty()) {
+    SwarmEmptyCard(
+        "No technical recipes yet. When the AI edits files or outputs verified shell recipes, structured diffs & verify commands are captured here (never conversational chat prose) under a strict 256 KB cap.",
+    )
+  } else {
+    recipes.forEach { rcp ->
+      val kindLabel =
+          when (rcp.kind) {
+            "file_edit" -> "FILE EDIT"
+            "file_write" -> "FILE WRITE"
+            else -> "SHELL RECIPE"
+          }
+      val kindColor =
+          when (rcp.kind) {
+            "file_edit" -> palette.accent
+            "file_write" -> palette.amber
+            else -> palette.green
+          }
+      Column(
+          modifier =
+              Modifier.fillMaxWidth()
+                  .clip(RoundedCornerShape(11.dp))
+                  .background(palette.surface2)
+                  .border(1.dp, palette.border, RoundedCornerShape(11.dp))
+                  .padding(11.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Text(
+              text = kindLabel,
+              style = MonoCaptionStyle,
+              fontWeight = FontWeight.Bold,
+              color = kindColor,
+          )
+          Spacer(Modifier.width(7.dp))
+          Text(
+              text = rcp.title,
+              style = MaterialTheme.typography.bodyMedium,
+              fontWeight = FontWeight.SemiBold,
+              color = palette.text,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+          )
+          Text(
+              text = "${rcp.successCount}×",
+              style = MonoCaptionStyle,
+              color = palette.muted,
+          )
+        }
+        if (rcp.filePath.isNotBlank()) {
+          Text(
+              text = "File: ${rcp.filePath}",
+              style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp),
+              color = palette.textDim,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+          )
+        }
+        if (rcp.errorSignature.isNotBlank()) {
+          Text(
+              text = "Fixes error: ${rcp.errorSignature}",
+              style = MonoCaptionStyle,
+              color = palette.amber,
+          )
+        }
+        if (rcp.oldSnippet.isNotBlank() || rcp.newSnippet.isNotBlank()) {
+          Column(
+              modifier =
+                  Modifier.fillMaxWidth()
+                      .clip(RoundedCornerShape(7.dp))
+                      .background(palette.codeBg)
+                      .padding(8.dp),
+              verticalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            if (rcp.oldSnippet.isNotBlank()) {
+              Text(
+                  text = "- ${rcp.oldSnippet.take(180)}",
+                  style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, lineHeight = 14.sp),
+                  color = palette.red,
+                  maxLines = 4,
+                  overflow = TextOverflow.Ellipsis,
+              )
+            }
+            if (rcp.newSnippet.isNotBlank()) {
+              Text(
+                  text = "+ ${rcp.newSnippet.take(220)}",
+                  style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, lineHeight = 14.sp),
+                  color = palette.green,
+                  maxLines = 5,
+                  overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+        }
+        if (rcp.command.isNotBlank()) {
+          Text(
+              text = "$ ${rcp.command}",
+              style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 11.sp, lineHeight = 15.sp),
+              color = palette.text,
+              modifier =
+                  Modifier.fillMaxWidth()
+                      .clip(RoundedCornerShape(7.dp))
+                      .background(palette.codeBg)
+                      .padding(8.dp),
+          )
+        }
+        if (rcp.verifyCommand.isNotBlank()) {
+          Text(
+              text = "Verify: ${rcp.verifyCommand}",
+              style = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp),
+              color = palette.green,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+          if (rcp.runnableCommand.isNotBlank()) {
+            TextButton(onClick = { onRunRecipe(rcp) }) {
+              Icon(Icons.Outlined.PlayArrow, contentDescription = null, tint = palette.green, modifier = Modifier.size(14.dp))
+              Spacer(Modifier.width(3.dp))
+              Text(if (rcp.command.isNotBlank()) "Run Recipe" else "Run Verify", style = MonoCaptionStyle, color = palette.green)
+            }
+          }
+          TextButton(onClick = { onDeleteRecipe(rcp.id) }) {
+            Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = palette.red, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(3.dp))
+            Text("Delete", style = MonoCaptionStyle, color = palette.red)
+          }
+        }
+      }
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tab 4: Learned DON'T Avoid Rules
 // ─────────────────────────────────────────────────────────────────────────────
 
 @Composable
@@ -1145,7 +1375,7 @@ private fun SwarmNotesTab(
       val kindColor =
           when (note.kind) {
             "success" -> palette.green
-            "recovery" -> palette.amber
+            "recovery", "bg_job" -> palette.amber
             "dead_end", "failure", "avoid" -> palette.red
             else -> palette.accent
           }

@@ -182,4 +182,142 @@ class V500SwarmEngineTest {
     assertEquals("Swarm Escalation", ev.sessionTitle)
     assertTrue(ev.prompt.contains("Dead-End Escalation"))
   }
+
+  @Test
+  fun swarmSnapshot_parsesV501RecipesRamGuardAndBackgroundJobMetrics() {
+    val raw =
+        """
+        {
+          "workerCount": 2,
+          "maxSafeWorkers": 2,
+          "deviceRamMb": 3890,
+          "ramGuardActive": true,
+          "autoLearnEnabled": true,
+          "autoRecoverBgJobs": true,
+          "stateSizeBytes": 18432,
+          "tasks": [
+            {
+              "id": "swm_bg_1",
+              "title": "Auto-recover BG job · Build",
+              "goal": "Recover failed background job Build",
+              "dir": "/workspace/demo",
+              "originJobId": "job_99",
+              "status": "completed"
+            }
+          ],
+          "recipes": [
+            {
+              "id": "rcp_1",
+              "kind": "file_edit",
+              "title": "Edit main.go",
+              "triggers": ["fix", "port", "main.go"],
+              "errorSignature": "port_in_use",
+              "filePath": "cmd/main.go",
+              "oldSnippet": "port := 8080",
+              "newSnippet": "port := 1244",
+              "verifyCommand": "go test ./...",
+              "source": "ai_recorded",
+              "successCount": 2
+            }
+          ],
+          "metrics": {
+            "totalTasksCompleted": 4,
+            "totalTechRecipes": 1,
+            "backgroundJobsWatched": 7,
+            "backgroundJobsAutoFixed": 2,
+            "estimatedAiCallsSaved": 11
+          }
+        }
+        """.trimIndent()
+
+    val snap = SwarmSnapshot.fromJson(JSONObject(raw))
+    assertEquals(2, snap.maxSafeWorkers)
+    assertEquals(3890, snap.deviceRamMb)
+    assertTrue(snap.ramGuardActive)
+    assertTrue(snap.autoRecoverBgJobs)
+    assertEquals(18432, snap.stateSizeBytes)
+    assertEquals("job_99", snap.tasks.first().originJobId)
+    assertEquals(1, snap.recipes.size)
+    assertEquals("file_edit", snap.recipes.first().kind)
+    assertEquals("cmd/main.go", snap.recipes.first().filePath)
+    assertEquals("go test ./...", snap.recipes.first().runnableCommand)
+    assertEquals(1, snap.metrics.totalTechRecipes)
+    assertEquals(7, snap.metrics.backgroundJobsWatched)
+    assertEquals(2, snap.metrics.backgroundJobsAutoFixed)
+  }
+
+  @Test
+  fun openCodeSwarmObserver_extractsStructuredRecipesAndRejectsProseOrOversizedWrites() {
+    val bigContent = "x".repeat(650)
+    val messages =
+        listOf(
+            OpenCodeMessage.UserMessage(
+                id = "u1",
+                sessionID = "s1",
+                text = "Fix Gradle build flag and verify",
+            ),
+            OpenCodeMessage.AssistantMessage(
+                id = "a1",
+                sessionID = "s1",
+                agentId = "build",
+                modelRef = null,
+                parts =
+                    listOf(
+                        OpenCodeAssistantPart.ToolPart(
+                            id = "t_edit",
+                            name = "edit",
+                            status = ToolRunStatus.COMPLETED,
+                            rawInputJson =
+                                """{"path":"gradle.properties","old_string":"org.gradle.daemon=true","new_string":"org.gradle.daemon=false"}""",
+                            outputSummary = "edited",
+                        ),
+                        OpenCodeAssistantPart.ToolPart(
+                            id = "t_bigwrite",
+                            name = "write",
+                            status = ToolRunStatus.COMPLETED,
+                            rawInputJson = JSONObject().put("path", "dump.txt").put("content", bigContent).toString(),
+                            outputSummary = "wrote",
+                        ),
+                        OpenCodeAssistantPart.ToolPart(
+                            id = "t_verify",
+                            name = "bash",
+                            status = ToolRunStatus.COMPLETED,
+                            rawInputJson = """{"command":"./gradlew assembleDebug --no-daemon"}""",
+                            outputSummary = "BUILD SUCCESSFUL",
+                        ),
+                        OpenCodeAssistantPart.TextPart(
+                            ordinal = 3,
+                            text =
+                                """
+                                Sure! I updated gradle.properties and verified everything works cleanly.
+                                Here is lots of conversational prose that must NEVER be stored in swarm_state_v1.json!
+
+                                ```bash
+                                # Run checks anytime
+                                $ ./gradlew testDebugUnitTest --no-daemon
+                                git push <YOUR_REMOTE> main
+                                ```
+                                """.trimIndent(),
+                        ),
+                    ),
+            ),
+        )
+
+    val recipes = OpenCodeSwarmObserver.extractStructuredRecipes(messages)
+    assertEquals(2, recipes.size)
+
+    val editRecipe = recipes[0]
+    assertEquals("file_edit", editRecipe.recipeKind)
+    assertEquals("gradle.properties", editRecipe.filePath)
+    assertEquals("org.gradle.daemon=true", editRecipe.oldSnippet)
+    assertEquals("org.gradle.daemon=false", editRecipe.newSnippet)
+    assertEquals("./gradlew assembleDebug --no-daemon", editRecipe.verifyCommand)
+
+    val shellRecipe = recipes[1]
+    assertEquals("shell_recipe", shellRecipe.recipeKind)
+    assertEquals("./gradlew testDebugUnitTest --no-daemon", shellRecipe.command)
+    // Conversational prose and <placeholder> lines must never leak into extracted recipes
+    assertFalse(recipes.any { it.command.contains("conversational prose") || it.command.contains("<YOUR_REMOTE>") })
+    assertFalse(recipes.any { it.filePath == "dump.txt" })
+  }
 }

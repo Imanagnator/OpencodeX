@@ -112,6 +112,12 @@ const (
 type ControlHub struct {
 	ws *Service
 
+	// OnJobFinished, when set (e.g. by Agent Swarm), is called whenever a
+	// background job completes BEFORE `job_completed` is broadcast. Returning
+	// true indicates the Swarm has taken over recovery for a failed job and
+	// suppresses premature AI wakeup until recovery finishes or hits a dead end.
+	OnJobFinished func(job BackgroundJob) (suppressWake bool)
+
 	mu          sync.Mutex
 	subscribers map[chan ControlEvent]struct{}
 	pending     []ControlEvent
@@ -288,7 +294,17 @@ func (h *ControlHub) runJobProcess(ctx context.Context, job *BackgroundJob) {
 	wakeLabel := job.WakeLabel
 	cmdCopy := job.Command
 	jobID := job.ID
+	jobSnapshot := *job
+	jobSnapshot.cancel = nil
+	jobSnapshot.buf = nil
+	hook := h.OnJobFinished
 	h.mu.Unlock()
+
+	if hook != nil {
+		if suppressWake := hook(jobSnapshot); suppressWake {
+			return
+		}
+	}
 
 	h.Publish(ControlEvent{
 		Action:      "job_completed",

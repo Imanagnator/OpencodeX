@@ -32,7 +32,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "5.0.0"
+var bridgeVersion = "5.0.1"
 
 func main() {
         if len(os.Args) > 1 {
@@ -85,6 +85,7 @@ func runServer(args []string) int {
         }
         controlHub := workspace.NewControlHub(wsSvc)
         swarmEng := swarm.NewEngine(wsSvc, controlHub)
+        controlHub.OnJobFinished = swarmEng.OnBackgroundJobFinished
         swarmEng.Start()
         harnessSvc := &harness.Service{Workspace: wsSvc, Control: controlHub, Swarm: swarmEng}
 

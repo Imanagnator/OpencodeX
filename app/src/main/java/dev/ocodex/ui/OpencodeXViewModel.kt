@@ -2338,7 +2338,10 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       byoakClient = null
       _uiState.update { it.copy(isSending = false, isSessionBusy = false) }
       result
-          .onSuccess { /* deltas already painted the reply into the thread */ }
+          .onSuccess {
+            /* deltas already painted the reply into the thread */
+            viewModelScope.launch { observeByoakDirectMessagesForSwarm() }
+          }
           .onFailure { e ->
             val stoppedByUser = e.message?.contains("Stopped by user") == true
             val assistantBlank =
@@ -4414,19 +4417,31 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun setSwarmConfig(workerCount: Int? = null, autoLearnEnabled: Boolean? = null) {
+  fun setSwarmConfig(
+      workerCount: Int? = null,
+      autoLearnEnabled: Boolean? = null,
+      autoRecoverBgJobs: Boolean? = null,
+  ) {
     viewModelScope.launch {
       if (!ensureBridgeReadyForSwarm()) return@launch
-      runCatching { bridgeClient.setSwarmConfig(workerCount = workerCount, autoLearnEnabled = autoLearnEnabled) }
-          .onSuccess { snap ->
-            _uiState.update { it.copy(swarm = snap) }
-            if (workerCount != null) {
-              showToast("Swarm pool set to ${snap.workerCount} bot(s)")
-            }
+      runCatching {
+        bridgeClient.setSwarmConfig(
+            workerCount = workerCount,
+            autoLearnEnabled = autoLearnEnabled,
+            autoRecoverBgJobs = autoRecoverBgJobs,
+        )
+      }.onSuccess { snap ->
+        _uiState.update { it.copy(swarm = snap) }
+        if (workerCount != null) {
+          if (snap.workerCount < workerCount) {
+            showToast("RAM guard capped Swarm at ${snap.workerCount} parallel bot(s)")
+          } else {
+            showToast("Swarm pool set to ${snap.workerCount} bot(s)")
           }
-          .onFailure { err ->
-            showToast("Swarm config update failed: ${err.message ?: "unknown"}", isError = true)
-          }
+        }
+      }.onFailure { err ->
+        showToast("Swarm config update failed: ${err.message ?: "unknown"}", isError = true)
+      }
     }
   }
 
@@ -4439,7 +4454,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private suspend fun observeOpenCodeMessagesForSwarm() {
     if (!_uiState.value.isUsingLocalBridge || !OpenCodeEngineManager.isEngineAlive()) return
     if (!_uiState.value.swarm.autoLearnEnabled) return
-    val observations = OpenCodeSwarmObserver.extractFromMessages(_uiState.value.messages)
+    val currentMessages = _uiState.value.messages
+    val observations = OpenCodeSwarmObserver.extractFromMessages(currentMessages)
     var learnedAny = false
     for (obs in observations) {
       if (!observedSwarmKeys.add(obs.observationKey)) continue
@@ -4456,9 +4472,44 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         learnedAny = true
       }
     }
+    if (submitStructuredRecipesToSwarm(currentMessages)) {
+      learnedAny = true
+    }
     if (learnedAny) {
       refreshSwarmState(silent = true)
     }
+  }
+
+  private suspend fun observeByoakDirectMessagesForSwarm() {
+    if (!_uiState.value.isUsingLocalBridge || !OpenCodeEngineManager.isEngineAlive()) return
+    if (!_uiState.value.swarm.autoLearnEnabled) return
+    if (submitStructuredRecipesToSwarm(_uiState.value.byoakMessages)) {
+      refreshSwarmState(silent = true)
+    }
+  }
+
+  private suspend fun submitStructuredRecipesToSwarm(messages: List<OpenCodeMessage>): Boolean {
+    val recipes = OpenCodeSwarmObserver.extractStructuredRecipes(messages)
+    var learnedAny = false
+    for (rcp in recipes) {
+      if (!observedSwarmKeys.add(rcp.observationKey)) continue
+      runCatching {
+        bridgeClient.learnSwarm(
+            kind = "recipe",
+            recipeKind = rcp.recipeKind,
+            title = rcp.title,
+            goal = rcp.goal,
+            filePath = rcp.filePath,
+            oldSnippet = rcp.oldSnippet,
+            newSnippet = rcp.newSnippet,
+            command = rcp.command,
+            verifyCommand = rcp.verifyCommand,
+            source = "ai_recorded",
+        )
+        learnedAny = true
+      }
+    }
+    return learnedAny
   }
 
   override fun onCleared() {

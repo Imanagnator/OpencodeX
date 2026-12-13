@@ -143,6 +143,35 @@ func (s *Service) HandleRun(w http.ResponseWriter, r *http.Request) {
 		tools = toolDefinitions()
 	}
 
+	type pendingCodeEdit struct {
+		kind       string
+		filePath   string
+		oldSnippet string
+		newSnippet string
+	}
+	userGoal := latestUserGoal(req.Messages)
+	var pendingEdits []pendingCodeEdit
+	flushPendingEdits := func(verifyCmd string) {
+		if s.Swarm == nil || len(pendingEdits) == 0 {
+			return
+		}
+		for _, pe := range pendingEdits {
+			s.Swarm.ObserveTechRecipe(
+				pe.kind,
+				"",
+				userGoal,
+				"",
+				pe.filePath,
+				pe.oldSnippet,
+				pe.newSnippet,
+				"",
+				verifyCmd,
+				"ai_recorded",
+			)
+		}
+		pendingEdits = nil
+	}
+
 	started := time.Now()
 	for turn := 1; turn <= maxTurns; turn++ {
 		h.emit(event{Type: "turn", Turn: turn, MaxTurns: maxTurns})
@@ -168,8 +197,13 @@ func (s *Service) HandleRun(w http.ResponseWriter, r *http.Request) {
 		msgs = append(msgs, assistant)
 
 		if len(reply.ToolUses) == 0 {
-			// Final answer — stream the run summary and stop.
-			h.emit(event{Type: "done", Text: reply.replyText(), Turn: turn, ToolCalls: h.toolCalls, DeltaMs: time.Since(started).Milliseconds()})
+			// Final answer — flush any remaining structured edits & extract ONLY fenced shell recipes (never prose).
+			replyText := reply.replyText()
+			flushPendingEdits("")
+			if s.Swarm != nil {
+				s.Swarm.ObserveReplyRecipes(userGoal, replyText, "ai_recorded")
+			}
+			h.emit(event{Type: "done", Text: replyText, Turn: turn, ToolCalls: h.toolCalls, DeltaMs: time.Since(started).Milliseconds()})
 			return
 		}
 
@@ -186,9 +220,42 @@ func (s *Service) HandleRun(w http.ResponseWriter, r *http.Request) {
 			output, ctlEvent := s.runToolWithControl(ctx, s.workspaceRoot(req), tu.Name, input, &h.todos)
 			toolDurMs := time.Since(toolStart).Milliseconds()
 			isErr := strings.HasPrefix(output, "Error:")
-			if s.Swarm != nil && tu.Name == "bash" {
-				if cmdStr, ok := input["command"].(string); ok && strings.TrimSpace(cmdStr) != "" {
-					s.Swarm.ObserveAIExecution(latestUserGoal(req.Messages), cmdStr, output, isErr, toolDurMs)
+			if s.Swarm != nil {
+				switch tu.Name {
+				case "bash":
+					if cmdStr, ok := input["command"].(string); ok && strings.TrimSpace(cmdStr) != "" {
+						s.Swarm.ObserveAIExecution(userGoal, cmdStr, output, isErr, toolDurMs)
+						if !isErr && len(pendingEdits) > 0 {
+							flushPendingEdits(cmdStr)
+						}
+					}
+				case "edit":
+					if !isErr {
+						p, _ := input["path"].(string)
+						oldS, _ := input["old_string"].(string)
+						newS, _ := input["new_string"].(string)
+						if strings.TrimSpace(p) != "" && strings.TrimSpace(oldS) != "" && strings.TrimSpace(newS) != "" {
+							pendingEdits = append(pendingEdits, pendingCodeEdit{
+								kind:       "file_edit",
+								filePath:   strings.TrimSpace(p),
+								oldSnippet: oldS,
+								newSnippet: newS,
+							})
+						}
+					}
+				case "write":
+					if !isErr {
+						p, _ := input["path"].(string)
+						c, _ := input["content"].(string)
+						// Only record compact config/script writes (<= 500 bytes) to prevent JSON bloat.
+						if strings.TrimSpace(p) != "" && len(c) > 0 && len(c) <= 500 {
+							pendingEdits = append(pendingEdits, pendingCodeEdit{
+								kind:       "file_write",
+								filePath:   strings.TrimSpace(p),
+								newSnippet: c,
+							})
+						}
+					}
 				}
 			}
 			if ctx.Err() != nil {

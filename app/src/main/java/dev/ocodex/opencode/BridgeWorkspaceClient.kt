@@ -420,12 +420,17 @@ class BridgeWorkspaceClient(
   }
 
   suspend fun learnSwarm(
-      kind: String, // do | dont | observe | note
+      kind: String, // do | dont | observe | recipe | note
+      recipeKind: String = "",
       title: String = "",
       goal: String = "",
       triggers: List<String> = emptyList(),
       command: String = "",
       commands: List<String> = emptyList(),
+      filePath: String = "",
+      oldSnippet: String = "",
+      newSnippet: String = "",
+      verifyCommand: String = "",
       fixesErrorSignature: String = "",
       errorSignature: String = "",
       reason: String = "",
@@ -438,9 +443,14 @@ class BridgeWorkspaceClient(
       val payload =
           JSONObject()
               .put("kind", kind)
+              .put("recipeKind", recipeKind)
               .put("title", title)
               .put("goal", goal)
               .put("command", command)
+              .put("filePath", filePath)
+              .put("oldSnippet", oldSnippet)
+              .put("newSnippet", newSnippet)
+              .put("verifyCommand", verifyCommand)
               .put("fixesErrorSignature", fixesErrorSignature)
               .put("errorSignature", errorSignature)
               .put("reason", reason)
@@ -477,11 +487,16 @@ class BridgeWorkspaceClient(
     }
   }
 
-  suspend fun setSwarmConfig(workerCount: Int? = null, autoLearnEnabled: Boolean? = null): dev.ocodex.engine.SwarmSnapshot =
+  suspend fun setSwarmConfig(
+      workerCount: Int? = null,
+      autoLearnEnabled: Boolean? = null,
+      autoRecoverBgJobs: Boolean? = null,
+  ): dev.ocodex.engine.SwarmSnapshot =
       withContext(Dispatchers.IO) {
         val payload = JSONObject()
         if (workerCount != null) payload.put("workerCount", workerCount)
         if (autoLearnEnabled != null) payload.put("autoLearnEnabled", autoLearnEnabled)
+        if (autoRecoverBgJobs != null) payload.put("autoRecoverBgJobs", autoRecoverBgJobs)
         val body = request("POST", endpoint("/api/bridge/swarm/config"), payload.toString())
         val obj = JSONObject(body)
         dev.ocodex.engine.SwarmSnapshot.fromJson(obj.optJSONObject("swarm") ?: obj)

@@ -1,9 +1,12 @@
 package swarm
 
 import (
+	"bufio"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +16,7 @@ var (
 	secretParamRe  = regexp.MustCompile(`(?i)((?:api[_-]?key|token|secret|password)\s*[:=]\s*["']?)[^\s"'&;]{8,}`)
 	tokenSplitRe   = regexp.MustCompile(`[^a-z0-9_./+-]+`)
 	execScriptRe   = regexp.MustCompile(`^\./([^\s;&|]+)`)
+	fencedShellRe  = regexp.MustCompile("(?s)```(?:bash|sh|shell|zsh)\\s*\\n(.*?)```")
 )
 
 var stopWords = map[string]struct{}{
@@ -23,8 +27,189 @@ var stopWords = map[string]struct{}{
 	"now": {}, "just": {}, "then": {}, "when": {}, "after": {}, "before": {},
 }
 
+// synonymGroups maps common developer action verbs and domain terms to a single
+// canonical concept token so plain-English instructions ("compile the apk",
+// "verify project checks", "repair broken deps") hit Playbook entries reliably
+// at $0 AI token cost.
+var synonymGroups = map[string][]string{
+	"act_build":   {"build", "compile", "assemble", "bundle", "package", "apk", "aab", "gradle", "gradlew", "make", "dist", "binary"},
+	"act_test":    {"test", "verify", "check", "validate", "spec", "unit", "pytest", "junit", "jest", "robolectric", "lint", "audit", "assert"},
+	"act_fix":     {"fix", "repair", "patch", "heal", "resolve", "debug", "troubleshoot", "recover", "restore", "remediate", "workaround"},
+	"act_clean":   {"clean", "clear", "purge", "prune", "wipe", "reset", "flush"},
+	"act_install": {"install", "setup", "init", "bootstrap", "deps", "dependency", "dependencies", "package", "packages", "modules", "tidy", "sync", "download", "fetch"},
+	"act_push":    {"push", "publish", "upload", "deploy", "release", "ship", "tag"},
+	"act_pull":    {"pull", "update", "rebase", "merge", "refresh", "checkout", "clone"},
+	"act_status":  {"status", "diff", "changes", "log", "commit", "commits", "history", "branch", "branches"},
+	"act_format":  {"format", "fmt", "prettify", "beautify", "style", "gofmt", "ktfmt"},
+	"act_start":   {"start", "launch", "serve", "boot", "restart", "reload", "watch", "daemon"},
+	"act_stop":    {"stop", "kill", "halt", "terminate", "abort", "cancel"},
+	"act_search":  {"search", "find", "grep", "locate", "scan", "inspect"},
+}
+
+var tokenToCanonical map[string][]string
+
+func init() {
+	tokenToCanonical = make(map[string][]string, 96)
+	for canonical, words := range synonymGroups {
+		for _, w := range words {
+			tokenToCanonical[w] = append(tokenToCanonical[w], canonical)
+		}
+	}
+}
+
+// stemWord performs fast, allocation-light suffix stripping for English dev verbs/nouns
+// ("building"->"build", "tests"->"test", "compiled"->"compile", "fixes"->"fix", "verified"->"verify").
+func stemWord(w string) string {
+	if len(w) <= 3 {
+		return w
+	}
+	switch {
+	case strings.HasSuffix(w, "ies") && len(w) > 4:
+		return w[:len(w)-3] + "y"
+	case strings.HasSuffix(w, "ied") && len(w) > 4:
+		return w[:len(w)-3] + "y"
+	case strings.HasSuffix(w, "ing") && len(w) > 5:
+		base := w[:len(w)-3]
+		if _, ok := tokenToCanonical[base+"e"]; ok {
+			return base + "e"
+		}
+		return base
+	case strings.HasSuffix(w, "es") && len(w) > 4:
+		base := w[:len(w)-2]
+		if _, ok := tokenToCanonical[base]; ok {
+			return base
+		}
+		if _, ok := tokenToCanonical[w[:len(w)-1]]; ok {
+			return w[:len(w)-1]
+		}
+	case strings.HasSuffix(w, "ed") && len(w) > 4:
+		base := w[:len(w)-2]
+		if _, ok := tokenToCanonical[base+"e"]; ok {
+			return base + "e"
+		}
+		return base
+	case strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") && len(w) > 3:
+		return w[:len(w)-1]
+	}
+	return w
+}
+
+// ExpandSemanticTokens expands exact tokens with stems and canonical action-verb
+// synonym groups. Exact terms get weight 1.0; canonical action-group terms get 0.85.
+func ExpandSemanticTokens(tokens []string) map[string]float64 {
+	weights := make(map[string]float64, len(tokens)*2)
+	add := func(k string, w float64) {
+		if k == "" {
+			return
+		}
+		if prev, ok := weights[k]; !ok || w > prev {
+			weights[k] = w
+		}
+	}
+	for _, raw := range tokens {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if len(t) < 2 {
+			continue
+		}
+		add(t, 1.0)
+		stem := stemWord(t)
+		if stem != t && len(stem) >= 2 {
+			add(stem, 0.92)
+		}
+		for _, c := range tokenToCanonical[t] {
+			add(c, 0.85)
+		}
+		if stem != t {
+			for _, c := range tokenToCanonical[stem] {
+				add(c, 0.85)
+			}
+		}
+	}
+	return weights
+}
+
+// MemoryProfile reports live Linux/Android RAM headroom so worker concurrency
+// stays safe on 4 GB RAM phones running in Light Sleep.
+type MemoryProfile struct {
+	TotalMB        int
+	AvailableMB    int
+	MaxSafeWorkers int
+	LowMemoryNow   bool
+}
+
+// DetectMemoryProfile reads /proc/meminfo on Linux/Android and computes a safe
+// worker-bot cap for the device's physical RAM class:
+//   - <= 4.5 GB RAM (4 GB phones): max 2 concurrent bots
+//   - <= 6.5 GB RAM (6 GB phones): max 3 concurrent bots
+//   - <= 9.5 GB RAM (8 GB phones): max 4 concurrent bots
+//   - > 9.5 GB RAM (12+ GB devices): max 6 concurrent bots
+// Also flags LowMemoryNow if MemAvailable drops below 450 MB so active bots
+// serialize heavy subprocesses instead of triggering Android's LMK OOM killer.
+func DetectMemoryProfile() MemoryProfile {
+	return parseMemInfoFile("/proc/meminfo")
+}
+
+func parseMemInfoFile(path string) MemoryProfile {
+	f, err := os.Open(path)
+	if err != nil {
+		// Non-Linux or restricted procfs: conservative mobile-safe default.
+		return MemoryProfile{TotalMB: 0, AvailableMB: 0, MaxSafeWorkers: 2, LowMemoryNow: false}
+	}
+	defer f.Close()
+
+	var totalKB, availKB int64
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "MemTotal:") {
+			totalKB = parseMemInfoKB(line)
+		} else if strings.HasPrefix(line, "MemAvailable:") {
+			availKB = parseMemInfoKB(line)
+		}
+		if totalKB > 0 && availKB > 0 {
+			break
+		}
+	}
+	return computeMemoryProfile(int(totalKB/1024), int(availKB/1024))
+}
+
+func parseMemInfoKB(line string) int64 {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return 0
+	}
+	v, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func computeMemoryProfile(totalMB, availMB int) MemoryProfile {
+	maxW := 2
+	switch {
+	case totalMB <= 0:
+		maxW = 2
+	case totalMB <= 4608: // 4 GB Android phone class (typically 3600–4096 MB reported)
+		maxW = 2
+	case totalMB <= 6656: // 6 GB phone class
+		maxW = 3
+	case totalMB <= 9728: // 8 GB phone class
+		maxW = 4
+	default:
+		maxW = maxWorkerCount
+	}
+	lowNow := availMB > 0 && availMB < 450
+	return MemoryProfile{
+		TotalMB:        totalMB,
+		AvailableMB:    availMB,
+		MaxSafeWorkers: maxW,
+		LowMemoryNow:   lowNow,
+	}
+}
+
 // ScrubSecrets redacts common API keys, bearer tokens, and passwords so
-// sensitive credentials are never persisted into the Swarm Playbook or Notes.
+// sensitive credentials are never persisted into the Swarm Playbook, Recipes, or Notes.
 func ScrubSecrets(input string) string {
 	if input == "" {
 		return ""
@@ -36,14 +221,14 @@ func ScrubSecrets(input string) string {
 }
 
 // IsUnsafeToAutoLearn blocks destructive or meaningless commands from being
-// automatically saved into the Playbook.
+// automatically saved into the Playbook or Recipes.
 func IsUnsafeToAutoLearn(cmd string) bool {
 	c := strings.TrimSpace(cmd)
 	if len(c) < 3 || len(c) > 600 {
 		return true
 	}
 	low := strings.ToLower(c)
-	// Never learn bare navigation or trivial echo-only commands unless explicitly taught
+	// Never learn bare navigation or trivial commands unless explicitly taught
 	if low == "ls" || low == "pwd" || low == "clear" || low == "exit" || strings.HasPrefix(low, "cd ") {
 		return true
 	}
@@ -57,17 +242,67 @@ func IsUnsafeToAutoLearn(cmd string) bool {
 		"shutdown",
 		"reboot",
 		"> /dev/sd",
+		"ocodex-ctl ",
 	}
 	for _, bad := range dangerous {
 		if strings.Contains(low, bad) {
 			return true
 		}
 	}
-	// Do not auto-learn commands containing raw secrets even if partially obfuscated
 	if secretTokenRe.MatchString(c) {
 		return true
 	}
 	return false
+}
+
+// ExtractShellRecipesFromReply extracts ONLY structured, single-line executable
+// shell commands from fenced ```bash/sh blocks in an AI reply — never raw
+// conversational prose, placeholders, or multi-line prose explanations.
+func ExtractShellRecipesFromReply(replyText string) []string {
+	if replyText == "" {
+		return nil
+	}
+	matches := fencedShellRe.FindAllStringSubmatch(replyText, 6)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 4)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		for _, rawLine := range strings.Split(m[1], "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			// Strip leading "$ " prompt markers
+			if strings.HasPrefix(line, "$ ") {
+				line = strings.TrimSpace(line[2:])
+			}
+			// Skip lines containing template placeholders like <your-token> or YOUR_API_KEY
+			if strings.Contains(line, "<") && strings.Contains(line, ">") {
+				continue
+			}
+			if strings.Contains(line, "YOUR_") || strings.Contains(line, "REPLACE_ME") {
+				continue
+			}
+			norm := NormalizeCommand(ScrubSecrets(line))
+			if norm == "" || len(norm) > 260 || IsUnsafeToAutoLearn(norm) {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+			if len(out) >= 3 {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 // NormalizeCommand produces a canonical comparison key for deduplicating
@@ -177,17 +412,51 @@ type scoredPattern struct {
 	score   float64
 }
 
+// semanticSimilarity computes weighted overlap + Jaccard score between two
+// synonym-expanded token maps so action-verb equivalents match reliably.
+func semanticSimilarity(goalVec, candVec map[string]float64) float64 {
+	if len(goalVec) == 0 || len(candVec) == 0 {
+		return 0
+	}
+	var overlapW, goalTotalW, unionW float64
+	for k, gw := range goalVec {
+		goalTotalW += gw
+		if cw, ok := candVec[k]; ok {
+			m := gw
+			if cw < m {
+				m = cw
+			}
+			overlapW += m
+			if gw > cw {
+				unionW += gw
+			} else {
+				unionW += cw
+			}
+		} else {
+			unionW += gw
+		}
+	}
+	for k, cw := range candVec {
+		if _, ok := goalVec[k]; !ok {
+			unionW += cw
+		}
+	}
+	if overlapW <= 0 || goalTotalW <= 0 || unionW <= 0 {
+		return 0
+	}
+	coverage := overlapW / goalTotalW
+	jaccard := overlapW / unionW
+	return 0.58*coverage + 0.42*jaccard
+}
+
 // MatchPlaybook ranks learned Playbook patterns against a plain-English goal
-// using keyword overlap + reliability weighting, filtering out AvoidRules.
+// using synonym/action-verb expansion + reliability weighting, filtering out AvoidRules.
 func MatchPlaybook(goal string, playbook []PlaybookPattern, avoidRules []AvoidRule, limit int) []PlaybookPattern {
 	goalTokens := ExtractKeywords(goal)
 	if len(goalTokens) == 0 || len(playbook) == 0 {
 		return nil
 	}
-	goalSet := make(map[string]struct{}, len(goalTokens))
-	for _, t := range goalTokens {
-		goalSet[t] = struct{}{}
-	}
+	goalVec := ExpandSemanticTokens(goalTokens)
 
 	scored := make([]scoredPattern, 0, len(playbook))
 	for _, p := range playbook {
@@ -198,34 +467,23 @@ func MatchPlaybook(goal string, playbook []PlaybookPattern, avoidRules []AvoidRu
 		if IsAvoided(p.Commands[0], avoidRules) != nil {
 			continue
 		}
-		patTokens := make(map[string]struct{})
+		rawCand := make([]string, 0, len(p.Triggers)+8)
 		for _, trig := range p.Triggers {
-			for _, tk := range ExtractKeywords(trig) {
-				patTokens[tk] = struct{}{}
-			}
+			rawCand = append(rawCand, ExtractKeywords(trig)...)
 		}
-		for _, tk := range ExtractKeywords(p.Title) {
-			patTokens[tk] = struct{}{}
-		}
-		if len(patTokens) == 0 {
+		rawCand = append(rawCand, ExtractKeywords(p.Title)...)
+		rawCand = append(rawCand, ExtractKeywords(strings.Join(p.Commands, " "))...)
+		if len(rawCand) == 0 {
 			continue
 		}
-
-		overlap := 0
-		for tk := range goalSet {
-			if _, ok := patTokens[tk]; ok {
-				overlap++
-			}
-		}
-		if overlap == 0 {
+		candVec := ExpandSemanticTokens(rawCand)
+		sim := semanticSimilarity(goalVec, candVec)
+		if sim <= 0 {
 			continue
 		}
-		union := len(goalSet) + len(patTokens) - overlap
-		jaccard := float64(overlap) / float64(union)
-		coverage := float64(overlap) / float64(len(goalSet))
 		reliability := float64(p.SuccessCount+1) / float64(p.SuccessCount+p.FailCount+2)
-		score := (0.55*coverage + 0.45*jaccard) * (0.5 + 0.5*reliability)
-		if score >= 0.18 {
+		score := sim * (0.5 + 0.5*reliability)
+		if score >= 0.16 {
 			scored = append(scored, scoredPattern{pattern: p, score: score})
 		}
 	}
@@ -243,6 +501,50 @@ func MatchPlaybook(goal string, playbook []PlaybookPattern, avoidRules []AvoidRu
 	out := make([]PlaybookPattern, 0, limit)
 	for i := 0; i < limit; i++ {
 		out = append(out, scored[i].pattern)
+	}
+	return out
+}
+
+type scoredRecipe struct {
+	recipe TechRecipe
+	score  float64
+}
+
+// MatchTechRecipes finds the most relevant structured Technical Memory recipes
+// for a goal or error signature (used to enrich Dead-End Field Reports and to
+// suggest verification checks at $0 token cost).
+func MatchTechRecipes(goal, errSig string, recipes []TechRecipe, limit int) []TechRecipe {
+	if len(recipes) == 0 {
+		return nil
+	}
+	goalVec := ExpandSemanticTokens(ExtractKeywords(goal))
+	scored := make([]scoredRecipe, 0, len(recipes))
+	for _, r := range recipes {
+		var score float64
+		if errSig != "" && strings.EqualFold(strings.TrimSpace(r.ErrorSignature), strings.TrimSpace(errSig)) {
+			score += 0.9
+		}
+		if len(goalVec) > 0 {
+			candTokens := append([]string{}, r.Triggers...)
+			candTokens = append(candTokens, ExtractKeywords(r.Title+" "+r.FilePath+" "+r.Command+" "+r.VerifyCommand)...)
+			score += semanticSimilarity(goalVec, ExpandSemanticTokens(candTokens))
+		}
+		if score >= 0.22 {
+			scored = append(scored, scoredRecipe{recipe: r, score: score})
+		}
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].recipe.SuccessCount > scored[j].recipe.SuccessCount
+	})
+	if limit <= 0 || limit > len(scored) {
+		limit = len(scored)
+	}
+	out := make([]TechRecipe, 0, limit)
+	for i := 0; i < limit; i++ {
+		out = append(out, scored[i].recipe)
 	}
 	return out
 }

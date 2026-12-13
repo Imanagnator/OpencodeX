@@ -238,17 +238,22 @@ func toolDefinitions() []toolSpec {
 		},
 		{
 			Name: "swarm_learn",
-			Description: "Teach the Agent Swarm Engine a working DO pattern (for plain-English future reuse or error recovery), a DO-NOT-DO anti-pattern to skip, or a technical field note.",
+			Description: "Teach the Agent Swarm Engine a working DO pattern (for plain-English future reuse or error recovery), a structured code/shell recipe, a DO-NOT-DO anti-pattern to skip, or a brief technical field note.",
 			Schema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"kind":                  map[string]any{"type": "string", "description": "do | dont | note"},
-					"title":                 map[string]any{"type": "string", "description": "Short pattern or note title"},
+					"kind":                  map[string]any{"type": "string", "description": "do | dont | recipe | note"},
+					"recipe_kind":           map[string]any{"type": "string", "description": "file_edit | file_write | shell_recipe (when kind=recipe)"},
+					"title":                 map[string]any{"type": "string", "description": "Short pattern or recipe title"},
 					"triggers":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Plain-English keywords that should trigger this pattern"},
-					"command":               map[string]any{"type": "string", "description": "Shell command to learn (do) or block (dont)"},
-					"fixes_error_signature": map[string]any{"type": "string", "description": "Optional error signature this DO pattern fixes (e.g., permission_denied, missing_dependency)"},
-					"error_signature":       map[string]any{"type": "string", "description": "Optional error signature for a DON'T rule"},
-					"reason":                map[string]any{"type": "string", "description": "Why this works, why to avoid it, or note content"},
+					"command":               map[string]any{"type": "string", "description": "Shell command to learn (do/recipe) or block (dont)"},
+					"file_path":             map[string]any{"type": "string", "description": "Workspace-relative file path (when kind=recipe)"},
+					"old_snippet":           map[string]any{"type": "string", "description": "Exact old code snippet replaced (max 400 bytes, for file_edit recipes)"},
+					"new_snippet":           map[string]any{"type": "string", "description": "Exact new code snippet written (max 500 bytes, for file_edit/file_write recipes)"},
+					"verify_command":        map[string]any{"type": "string", "description": "Verification command proving the recipe works (e.g. ./gradlew testDebugUnitTest)"},
+					"fixes_error_signature": map[string]any{"type": "string", "description": "Optional error signature this DO/recipe pattern fixes"},
+					"error_signature":       map[string]any{"type": "string", "description": "Optional error signature for a DON'T rule or recipe"},
+					"reason":                map[string]any{"type": "string", "description": "Concise technical reason (no prose)"},
 				},
 				"required": []string{"kind"},
 			},
@@ -525,9 +530,11 @@ func (s *Service) toolSwarmStatus() string {
 	}
 	snap := s.Swarm.Snapshot()
 	var b strings.Builder
-	fmt.Fprintf(&b, "Agent Swarm (%d bots, auto_learn=%v) | completed=%d recoveries=%d dead_ends=%d playbook=%d avoid=%d est_ai_calls_saved=%d\n",
-		snap.WorkerCount, snap.AutoLearnEnabled, snap.Metrics.TotalTasksCompleted, snap.Metrics.TotalAutoRecoveries,
-		snap.Metrics.TotalDeadEnds, len(snap.Playbook), len(snap.AvoidRules), snap.Metrics.EstimatedAiCallsSaved)
+	fmt.Fprintf(&b, "Agent Swarm (%d/%d safe bots, auto_learn=%v, bg_auto_recover=%v, state=%dB) | completed=%d recoveries=%d dead_ends=%d bg_watched=%d bg_fixed=%d playbook=%d recipes=%d avoid=%d est_ai_calls_saved=%d\n",
+		snap.WorkerCount, snap.MaxSafeWorkers, snap.AutoLearnEnabled, snap.AutoRecoverBgJobs, snap.StateSizeBytes,
+		snap.Metrics.TotalTasksCompleted, snap.Metrics.TotalAutoRecoveries, snap.Metrics.TotalDeadEnds,
+		snap.Metrics.BackgroundJobsWatched, snap.Metrics.BackgroundJobsAutoFixed,
+		len(snap.Playbook), len(snap.Recipes), len(snap.AvoidRules), snap.Metrics.EstimatedAiCallsSaved)
 	for _, w := range snap.Workers {
 		fmt.Fprintf(&b, "- %s [%s] done=%d fail=%d", w.Name, w.Status, w.CompletedCount, w.FailedCount)
 		if w.CurrentTaskTitle != "" {
@@ -555,9 +562,14 @@ func (s *Service) toolSwarmLearn(in toolInput) string {
 	}
 	err := s.Swarm.Learn(swarm.LearnRequest{
 		Kind:                strings.TrimSpace(in.str("kind")),
+		RecipeKind:          strings.TrimSpace(in.str("recipe_kind")),
 		Title:               strings.TrimSpace(in.str("title")),
 		Triggers:            in.strSlice("triggers"),
 		Command:             strings.TrimSpace(in.str("command")),
+		FilePath:            strings.TrimSpace(in.str("file_path")),
+		OldSnippet:          in.str("old_snippet"),
+		NewSnippet:          in.str("new_snippet"),
+		VerifyCommand:       strings.TrimSpace(in.str("verify_command")),
 		FixesErrorSignature: strings.TrimSpace(in.str("fixes_error_signature")),
 		ErrorSignature:      strings.TrimSpace(in.str("error_signature")),
 		Reason:              strings.TrimSpace(in.str("reason")),
@@ -566,7 +578,7 @@ func (s *Service) toolSwarmLearn(in toolInput) string {
 	if err != nil {
 		return "Error: " + err.Error()
 	}
-	return "Saved learning entry into Agent Swarm Engine Playbook/Notebook."
+	return "Saved structured learning entry into Agent Swarm Engine."
 }
 
 // jsonish is the model-supplied tool input before normalization.

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,10 +24,15 @@ const (
 	maxWorkerCount        = 6
 	defaultMaxRetries     = 5
 	hardMaxRetries        = 10
-	maxTasksRetained      = 40
-	maxPlaybookPatterns   = 120
+	maxTasksRetained      = 36
+	maxPlaybookPatterns   = 100
+	maxTechRecipes        = 60
 	maxAvoidRules         = 80
-	maxSwarmNotes         = 120
+	maxSwarmNotes         = 100
+	maxStateFileBytes     = 256 * 1024 // 256 KB hard ceiling so swarm_state_v1.json stays fast & compact
+	maxOldSnippetBytes    = 400
+	maxNewSnippetBytes    = 500
+	maxRecipeCommandBytes = 300
 	stepTimeout           = 10 * time.Minute
 	stepOutputBufferBytes = 12 << 10
 )
@@ -38,35 +44,40 @@ type recentFailure struct {
 }
 
 // Engine runs the multi-bot concurrent Agent Swarm pool, manages persistent
-// DO Playbook & DON'T AvoidRule learning, records bot & AI technical notes,
-// and escalates only true dead ends to wake up the AI via ControlHub.
+// DO Playbook, Structured Technical Recipes & DON'T AvoidRules, monitors local
+// background jobs, and escalates only true dead ends to wake up the AI.
 type Engine struct {
 	ws        *workspace.Service
 	control   *workspace.ControlHub
 	statePath string
 
-	mu               sync.Mutex
-	workerCount      int
-	autoLearnEnabled bool
-	workers          []*BotWorker
-	tasks            map[string]*SwarmTask
-	taskOrder        []string
-	runningCancels   map[string]context.CancelFunc
-	playbook         []PlaybookPattern
-	avoidRules       []AvoidRule
-	notes            []SwarmNote
-	metrics          SwarmMetrics
-	lastAIFailure    *recentFailure
+	mu                sync.Mutex
+	workerCount       int
+	maxSafeWorkers    int
+	deviceRamMb       int
+	autoLearnEnabled  bool
+	autoRecoverBgJobs bool
+	stateSizeBytes    int
+	workers           []*BotWorker
+	tasks             map[string]*SwarmTask
+	taskOrder         []string
+	runningCancels    map[string]context.CancelFunc
+	playbook          []PlaybookPattern
+	recipes           []TechRecipe
+	avoidRules        []AvoidRule
+	notes             []SwarmNote
+	metrics           SwarmMetrics
+	lastAIFailure     *recentFailure
 
-	queueCh   chan string
-	stopCh    chan struct{}
-	stopOnce  sync.Once
-	started   bool
-	workerSeq int
+	lowMemGate chan struct{}
+	queueCh    chan string
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	started    bool
 }
 
 // NewEngine initializes the Agent Swarm Engine and restores persisted tasks,
-// learned Playbook patterns, AvoidRules, Field Notes, and Metrics from disk.
+// learned Playbook patterns, Technical Recipes, AvoidRules, Field Notes, and Metrics.
 func NewEngine(ws *workspace.Service, control *workspace.ControlHub) *Engine {
 	home := ""
 	if ws != nil {
@@ -75,19 +86,36 @@ func NewEngine(ws *workspace.Service, control *workspace.ControlHub) *Engine {
 	if home == "" {
 		home = os.TempDir()
 	}
+	mem := DetectMemoryProfile()
+	initWorkers := defaultWorkerCount
+	if initWorkers > mem.MaxSafeWorkers {
+		initWorkers = mem.MaxSafeWorkers
+	}
+	if initWorkers < minWorkerCount {
+		initWorkers = minWorkerCount
+	}
+
 	statePath := filepath.Join(home, ".opencodex", "swarm_state_v1.json")
 	e := &Engine{
-		ws:               ws,
-		control:          control,
-		statePath:        statePath,
-		workerCount:      defaultWorkerCount,
-		autoLearnEnabled: true,
-		tasks:            make(map[string]*SwarmTask),
-		runningCancels:   make(map[string]context.CancelFunc),
-		queueCh:          make(chan string, 128),
-		stopCh:           make(chan struct{}),
+		ws:                ws,
+		control:           control,
+		statePath:         statePath,
+		workerCount:       initWorkers,
+		maxSafeWorkers:    mem.MaxSafeWorkers,
+		deviceRamMb:       mem.TotalMB,
+		autoLearnEnabled:  true,
+		autoRecoverBgJobs: true,
+		tasks:             make(map[string]*SwarmTask),
+		runningCancels:    make(map[string]context.CancelFunc),
+		lowMemGate:        make(chan struct{}, 1),
+		queueCh:           make(chan string, 128),
+		stopCh:            make(chan struct{}),
 	}
 	e.loadStateLocked()
+	// Clamp restored worker count to the device's RAM-safe ceiling.
+	if e.workerCount > e.maxSafeWorkers {
+		e.workerCount = e.maxSafeWorkers
+	}
 	e.ensureWorkersLocked()
 	return e
 }
@@ -102,7 +130,6 @@ func (e *Engine) Start() {
 	e.started = true
 	e.ensureWorkersLocked()
 	workers := append([]*BotWorker(nil), e.workers...)
-	// Re-enqueue any tasks that were still queued when the bridge restarted.
 	var requeue []string
 	for _, id := range e.taskOrder {
 		if t := e.tasks[id]; t != nil && t.Status == "queued" {
@@ -139,11 +166,14 @@ func (e *Engine) Stop() {
 }
 
 func (e *Engine) ensureWorkersLocked() {
+	if e.maxSafeWorkers < minWorkerCount {
+		e.maxSafeWorkers = minWorkerCount
+	}
 	if e.workerCount < minWorkerCount {
 		e.workerCount = minWorkerCount
 	}
-	if e.workerCount > maxWorkerCount {
-		e.workerCount = maxWorkerCount
+	if e.workerCount > e.maxSafeWorkers {
+		e.workerCount = e.maxSafeWorkers
 	}
 	for len(e.workers) < e.workerCount {
 		idx := len(e.workers) + 1
@@ -155,8 +185,8 @@ func (e *Engine) ensureWorkersLocked() {
 	}
 }
 
-// SetConfig updates worker pool size (1..6) and automatic AI/bot learning toggle.
-func (e *Engine) SetConfig(workerCount *int, autoLearn *bool) SwarmSnapshot {
+// SetConfig updates RAM-clamped worker pool size, auto-learning, and background job auto-recovery.
+func (e *Engine) SetConfig(workerCount *int, autoLearn *bool, autoRecoverBgJobs *bool) SwarmSnapshot {
 	e.mu.Lock()
 	spawnIDs := []string{}
 	if workerCount != nil {
@@ -164,8 +194,8 @@ func (e *Engine) SetConfig(workerCount *int, autoLearn *bool) SwarmSnapshot {
 		if n < minWorkerCount {
 			n = minWorkerCount
 		}
-		if n > maxWorkerCount {
-			n = maxWorkerCount
+		if n > e.maxSafeWorkers {
+			n = e.maxSafeWorkers
 		}
 		prev := len(e.workers)
 		e.workerCount = n
@@ -179,6 +209,9 @@ func (e *Engine) SetConfig(workerCount *int, autoLearn *bool) SwarmSnapshot {
 	if autoLearn != nil {
 		e.autoLearnEnabled = *autoLearn
 	}
+	if autoRecoverBgJobs != nil {
+		e.autoRecoverBgJobs = *autoRecoverBgJobs
+	}
 	e.saveStateLocked()
 	e.mu.Unlock()
 
@@ -186,6 +219,135 @@ func (e *Engine) SetConfig(workerCount *int, autoLearn *bool) SwarmSnapshot {
 		go e.workerLoop(id)
 	}
 	return e.Snapshot()
+}
+
+// OnBackgroundJobFinished is wired into workspace.ControlHub so Agent Swarm
+// passively monitors EVERY local background job, records its success/failure
+// patterns into the Playbook/Avoid rules, and optionally auto-recovers failed
+// jobs before waking the AI (returning suppressWake=true while recovering).
+func (e *Engine) OnBackgroundJobFinished(job workspace.BackgroundJob) bool {
+	cmd := NormalizeCommand(job.Command)
+	if cmd == "" {
+		return false
+	}
+	scrubbedCmd := ScrubSecrets(cmd)
+
+	e.mu.Lock()
+	e.metrics.BackgroundJobsWatched++
+	autoLearn := e.autoLearnEnabled
+	autoRecover := e.autoRecoverBgJobs
+	playbookSnap := append([]PlaybookPattern(nil), e.playbook...)
+	avoidSnap := append([]AvoidRule(nil), e.avoidRules...)
+	e.mu.Unlock()
+
+	if job.Status == "completed" && job.ExitCode == 0 {
+		if autoLearn && !IsUnsafeToAutoLearn(cmd) {
+			goal := strings.TrimSpace(job.WakeLabel)
+			if goal == "" {
+				goal = scrubbedCmd
+			}
+			e.mu.Lock()
+			e.upsertPlaybookLocked(
+				truncateTitle("BG · "+goal),
+				ExtractKeywords(goal+" "+scrubbedCmd),
+				[]string{scrubbedCmd},
+				"",
+				fmt.Sprintf("Recorded from completed background job %s (%dms)", job.ID, job.DurationMs),
+				"swarm_learned",
+				job.DurationMs,
+			)
+			e.addNoteLocked("bot", "bg_job", job.ID, "Background job succeeded", fmt.Sprintf("Watched %s (`%s`) succeed in %dms and saved to Playbook", job.ID, scrubbedCmd, job.DurationMs))
+			e.saveStateLocked()
+			e.mu.Unlock()
+		}
+		return false
+	}
+
+	// Ignore explicit user cancellations.
+	if job.Status == "killed" {
+		return false
+	}
+
+	errSig := ClassifyErrorSignature(job.ExitCode, job.OutputTail)
+	if autoLearn {
+		e.recordPatternFailure(cmd, errSig, fmt.Sprintf("Background job %s failed (%s)", job.ID, errSig), "swarm_learned")
+	}
+	e.addNote("bot", "bg_job", job.ID, fmt.Sprintf("Background job failed (%s)", errSig), fmt.Sprintf("Job %s (`%s`) exited %d", job.ID, scrubbedCmd, job.ExitCode))
+
+	if !autoRecover {
+		return false
+	}
+
+	// Check whether Swarm has a concrete, non-duplicate recovery strategy before waking AI!
+	tried := map[string]bool{cmd: true}
+	adjustments := SuggestAdjustments(cmd, errSig, job.OutputTail, playbookSnap, avoidSnap, tried)
+	recoveryCmds := make([]string, 0, len(adjustments)+2)
+	seen := map[string]bool{cmd: true}
+	for _, adj := range adjustments {
+		if !seen[adj.Command] {
+			seen[adj.Command] = true
+			recoveryCmds = append(recoveryCmds, adj.Command)
+		}
+	}
+	// Also check if Playbook has an alternative command for the same job label/goal
+	if job.WakeLabel != "" {
+		for _, m := range MatchPlaybook(job.WakeLabel, playbookSnap, avoidSnap, 2) {
+			joined := NormalizeCommand(strings.Join(m.Commands, " && "))
+			if joined != "" && !seen[joined] {
+				seen[joined] = true
+				recoveryCmds = append(recoveryCmds, joined)
+			}
+		}
+	}
+
+	if len(recoveryCmds) == 0 {
+		// No known recovery strategy — let normal job_completed wake the AI immediately.
+		return false
+	}
+
+	wakeDead := true
+	autoMatch := false
+	title := strings.TrimSpace(job.WakeLabel)
+	if title == "" {
+		title = "Recover " + truncateTitle(scrubbedCmd)
+	} else {
+		title = "Recover · " + title
+	}
+	goal := strings.TrimSpace(job.WakePrompt)
+	if goal == "" {
+		goal = fmt.Sprintf("Auto-recover failed background job %s (%s): %s", job.ID, errSig, scrubbedCmd)
+	}
+
+	task, err := e.DispatchTask(DispatchTaskRequest{
+		Title:             title,
+		Goal:              goal,
+		Dir:               job.Dir,
+		Commands:          recoveryCmds,
+		AutoMatchPlaybook: &autoMatch,
+		MaxRetries:        4,
+		WakeOnDeadEnd:     &wakeDead,
+		WakeOnComplete:    strings.TrimSpace(job.WakePrompt) != "",
+		OriginJobID:       job.ID,
+	})
+	if err != nil {
+		return false
+	}
+
+	// Seed attempt #0 with the failed background job context so the woken AI has full history.
+	e.appendAttemptAndNote(task.ID, AttemptLog{
+		Attempt:        0,
+		BotID:          "bg-monitor",
+		Command:        scrubbedCmd,
+		Strategy:       "bg_recovery",
+		ExitCode:       job.ExitCode,
+		DurationMs:     job.DurationMs,
+		ErrorSignature: errSig,
+		OutputTail:     ScrubSecrets(tailText(job.OutputTail, 800)),
+		Note:           fmt.Sprintf("Original background job %s failed (%s); Swarm intercepting to auto-recover before waking AI", job.ID, errSig),
+		TimestampMs:    time.Now().UnixMilli(),
+	}, "recovery", "Intercepted failed background job", fmt.Sprintf("Swarm spawned %s with %d recovery command(s) for failed job %s", task.ID, len(recoveryCmds), job.ID))
+
+	return true
 }
 
 // DispatchTask queues a new autonomous task for the multi-bot swarm pool.
@@ -197,12 +359,9 @@ func (e *Engine) DispatchTask(req DispatchTaskRequest) (*SwarmTask, error) {
 	}
 	if title == "" {
 		if goal != "" {
-			title = goal
+			title = truncateTitle(goal)
 		} else {
-			title = req.Commands[0]
-		}
-		if len(title) > 56 {
-			title = title[:56] + "…"
+			title = truncateTitle(req.Commands[0])
 		}
 	}
 	if goal == "" {
@@ -259,6 +418,7 @@ func (e *Engine) DispatchTask(req DispatchTaskRequest) (*SwarmTask, error) {
 		WakeOnComplete:    req.WakeOnComplete,
 		SessionTarget:     sessionTarget,
 		SessionTitle:      strings.TrimSpace(req.SessionTitle),
+		OriginJobID:       strings.TrimSpace(req.OriginJobID),
 		Attempts:          []AttemptLog{},
 		CreatedAtMs:       time.Now().UnixMilli(),
 	}
@@ -369,7 +529,6 @@ func (e *Engine) DeleteTask(taskID string) bool {
 
 func (e *Engine) workerLoop(botID string) {
 	for {
-		// Respect dynamic workerCount shrinking without losing running tasks.
 		if !e.isWorkerActive(botID) {
 			select {
 			case <-e.stopCh:
@@ -427,6 +586,7 @@ func (e *Engine) executeTask(botID, taskID string) {
 	task.AssignedBotID = botID
 	task.StartedAtMs = time.Now().UnixMilli()
 	playbookSnap := append([]PlaybookPattern(nil), e.playbook...)
+	recipeSnap := append([]TechRecipe(nil), e.recipes...)
 	avoidSnap := append([]AvoidRule(nil), e.avoidRules...)
 	taskTitle := task.Title
 	taskGoal := task.Goal
@@ -448,8 +608,7 @@ func (e *Engine) executeTask(botID, taskID string) {
 		e.mu.Unlock()
 	}()
 
-	// Build candidate strategy queue: explicit commands first, then Playbook matches.
-	queue := make([]candidateStep, 0, len(explicitCmds)+4)
+	queue := make([]candidateStep, 0, len(explicitCmds)+6)
 	queuedNorm := make(map[string]bool)
 	for i, cmd := range explicitCmds {
 		norm := NormalizeCommand(cmd)
@@ -491,10 +650,26 @@ func (e *Engine) executeTask(botID, taskID string) {
 				Note:     fmt.Sprintf("Matched Playbook %q (won %dx)", m.Title, m.SuccessCount),
 			})
 		}
+		// Also match structured shell/verify recipes when goal matches via synonyms!
+		for _, r := range MatchTechRecipes(taskGoal, "", recipeSnap, 2) {
+			candidateCmd := NormalizeCommand(r.Command)
+			if candidateCmd == "" {
+				candidateCmd = NormalizeCommand(r.VerifyCommand)
+			}
+			if candidateCmd == "" || queuedNorm[candidateCmd] || IsAvoided(candidateCmd, avoidSnap) != nil {
+				continue
+			}
+			queuedNorm[candidateCmd] = true
+			queue = append(queue, candidateStep{
+				Command:  candidateCmd,
+				Strategy: "playbook",
+				Note:     fmt.Sprintf("Matched Technical Recipe %q", r.Title),
+			})
+		}
 	}
 
 	if len(queue) == 0 {
-		e.finishDeadEnd(botID, taskID, "No executable command or matching Playbook pattern found for this plain-English goal yet. Wake AI once to solve and teach the Swarm!")
+		e.finishDeadEnd(botID, taskID, "No executable command or matching Playbook/Recipe found for this plain-English goal yet. Wake AI once to solve and teach the Swarm!")
 		return
 	}
 
@@ -546,7 +721,6 @@ func (e *Engine) executeTask(botID, taskID string) {
 			return
 		}
 
-		// Failed — classify error, record notes, update learning signals, and adjust!
 		errSig := ClassifyErrorSignature(exitCode, outTail)
 		if firstErrorSig == "" {
 			firstErrorSig = errSig
@@ -569,7 +743,6 @@ func (e *Engine) executeTask(botID, taskID string) {
 			e.recordPatternFailure(norm, errSig, failNote, "swarm_learned")
 		}
 
-		// Dynamically inject learned Error-to-Fix or deterministic recovery patterns!
 		e.mu.Lock()
 		latestPlaybook := append([]PlaybookPattern(nil), e.playbook...)
 		latestAvoid := append([]AvoidRule(nil), e.avoidRules...)
@@ -579,19 +752,32 @@ func (e *Engine) executeTask(botID, taskID string) {
 		for _, adj := range adjustments {
 			if !queuedNorm[adj.Command] {
 				queuedNorm[adj.Command] = true
-				// Prioritize immediate recovery fix ahead of generic fallback commands
 				queue = append([]candidateStep{adj}, queue...)
 				e.addNote("bot", "recovery", taskID, "Auto-adjusted pattern", fmt.Sprintf("%s queued recovery: %s", botID, adj.Note))
 			}
 		}
 	}
 
-	// All patterns and adjustments exhausted -> Dead End -> Wake AI with full notebook!
 	summary := fmt.Sprintf("Hit dead end after %d attempt(s); last error=%s. Waking AI with full bot notebook.", attemptNum, firstErrorSig)
 	e.finishDeadEnd(botID, taskID, summary)
 }
 
 func (e *Engine) runShellStep(parentCtx context.Context, dir, command string) (int, int64, string) {
+	// On low available RAM (< 450 MB, e.g. 4 GB Android phone in Light Sleep),
+	// serialize subprocess launches through lowMemGate to avoid Android LMK OOM kills.
+	heldMemGate := false
+	if DetectMemoryProfile().LowMemoryNow {
+		select {
+		case e.lowMemGate <- struct{}{}:
+			heldMemGate = true
+		case <-parentCtx.Done():
+			return 137, 0, "cancelled while waiting for RAM headroom"
+		}
+	}
+	if heldMemGate {
+		defer func() { <-e.lowMemGate }()
+	}
+
 	ctx, cancel := context.WithTimeout(parentCtx, stepTimeout)
 	defer cancel()
 
@@ -627,10 +813,7 @@ func (e *Engine) runShellStep(parentCtx context.Context, dir, command string) (i
 			_, _ = buf.WriteString("\n" + err.Error())
 		}
 	}
-	tail := strings.TrimSpace(buf.String())
-	if len(tail) > 2000 {
-		tail = "…\n" + tail[len(tail)-2000:]
-	}
+	tail := tailText(strings.TrimSpace(buf.String()), 1600)
 	return exitCode, durMs, tail
 }
 
@@ -647,14 +830,16 @@ func (e *Engine) finishSuccess(botID, taskID, winningCmd, recoveredFromErrSig st
 	task.Status = "completed"
 	task.EndedAtMs = now
 	task.WinningCommand = ScrubSecrets(winningCmd)
-	if attempts > 1 {
+	if attempts > 1 || task.OriginJobID != "" {
 		task.FinalNote = fmt.Sprintf("Self-healed and completed on attempt #%d using %s", attempts, ScrubSecrets(winningCmd))
 		e.metrics.TotalAutoRecoveries++
+		if task.OriginJobID != "" {
+			e.metrics.BackgroundJobsAutoFixed++
+		}
 	} else {
 		task.FinalNote = fmt.Sprintf("Completed on attempt #1 using %s", ScrubSecrets(winningCmd))
 	}
 	e.metrics.TotalTasksCompleted++
-	// Every autonomous task + each self-recovery retry saves an LLM round-trip.
 	e.metrics.EstimatedAiCallsSaved += attempts
 
 	if autoLearn && !IsUnsafeToAutoLearn(winningCmd) {
@@ -733,8 +918,9 @@ func (e *Engine) finishDeadEnd(botID, taskID, reason string) {
 	}
 }
 
-// BuildTaskReportPrompt formats a concise, high-signal Field Report so the
-// woken-up AI sees every attempt, error signature, and bot note in one glance.
+// BuildTaskReportPrompt formats a concise, high-signal Field Report (including
+// matching Structured Technical Recipes) so the woken-up AI sees every attempt,
+// error signature, prior file fix, and bot note in one glance.
 func (e *Engine) BuildTaskReportPrompt(taskID string, isDeadEnd bool) string {
 	e.mu.Lock()
 	task := e.tasks[taskID]
@@ -743,6 +929,7 @@ func (e *Engine) BuildTaskReportPrompt(taskID string, isDeadEnd bool) string {
 		return ""
 	}
 	cp := cloneTask(task)
+	recipeSnap := append([]TechRecipe(nil), e.recipes...)
 	e.mu.Unlock()
 
 	var b strings.Builder
@@ -755,7 +942,11 @@ func (e *Engine) BuildTaskReportPrompt(taskID string, isDeadEnd bool) string {
 		fmt.Fprintf(&b, "[Agent Swarm Completed · %s]\n", cp.Title)
 		fmt.Fprintf(&b, "Goal: %s\nWinning command: %s\n\n", cp.Goal, cp.WinningCommand)
 	}
+	lastErrSig := ""
 	for _, a := range cp.Attempts {
+		if a.ErrorSignature != "" {
+			lastErrSig = a.ErrorSignature
+		}
 		fmt.Fprintf(&b, "Attempt #%d (%s · %s): `%s` -> exit %d (%dms)", a.Attempt, a.BotID, a.Strategy, a.Command, a.ExitCode, a.DurationMs)
 		if a.ErrorSignature != "" {
 			fmt.Fprintf(&b, " [%s]", a.ErrorSignature)
@@ -765,14 +956,25 @@ func (e *Engine) BuildTaskReportPrompt(taskID string, isDeadEnd bool) string {
 			fmt.Fprintf(&b, "  Note: %s\n", a.Note)
 		}
 		if a.OutputTail != "" {
-			tail := a.OutputTail
-			if len(tail) > 500 {
-				tail = "…" + tail[len(tail)-500:]
-			}
+			tail := tailText(a.OutputTail, 450)
 			fmt.Fprintf(&b, "  Output tail: %s\n", strings.ReplaceAll(tail, "\n", " | "))
 		}
 	}
 	if isDeadEnd {
+		matchedRecipes := MatchTechRecipes(cp.Goal, lastErrSig, recipeSnap, 3)
+		if len(matchedRecipes) > 0 {
+			b.WriteString("\nRelevant Structured Technical Recipes from prior fixes:\n")
+			for _, r := range matchedRecipes {
+				fmt.Fprintf(&b, "- [%s] %s", r.Kind, r.Title)
+				if r.FilePath != "" {
+					fmt.Fprintf(&b, " (%s)", r.FilePath)
+				}
+				if r.VerifyCommand != "" {
+					fmt.Fprintf(&b, " · verify: `%s`", r.VerifyCommand)
+				}
+				b.WriteString("\n")
+			}
+		}
 		b.WriteString("\nPlease diagnose the root cause, fix it, and teach the Swarm the working pattern using swarm_learn (or ocodex-ctl swarm-learn) so bots handle it automatically next time.")
 	}
 	return b.String()
@@ -807,8 +1009,6 @@ func (e *Engine) ObserveAIExecution(goal, command, output string, isError bool, 
 		return
 	}
 
-	// Success! If an AI command failed within the last 5 minutes, link this
-	// successful command as an automatic Error-to-Fix recovery pattern!
 	fixesErr := ""
 	if e.lastAIFailure != nil && now-e.lastAIFailure.timestamp < 5*60*1000 && e.lastAIFailure.command != scrubbedCmd {
 		fixesErr = e.lastAIFailure.errSig
@@ -818,9 +1018,7 @@ func (e *Engine) ObserveAIExecution(goal, command, output string, isError bool, 
 	if title == "" {
 		title = scrubbedCmd
 	}
-	if len(title) > 56 {
-		title = title[:56] + "…"
-	}
+	title = truncateTitle(title)
 	triggers := ExtractKeywords(goal + " " + scrubbedCmd)
 	noteBody := fmt.Sprintf("Auto-recorded working AI command `%s`", scrubbedCmd)
 	if fixesErr != "" {
@@ -832,7 +1030,114 @@ func (e *Engine) ObserveAIExecution(goal, command, output string, isError bool, 
 	e.mu.Unlock()
 }
 
-// Learn processes explicit DO patterns, DON'T avoid rules, AI observations, or notes.
+// ObserveTechRecipe records a strictly structured, bounded technical recipe
+// (file edit diff, small config write, or verified shell command — NEVER raw
+// conversational prose) into persistent Swarm memory.
+func (e *Engine) ObserveTechRecipe(
+	recipeKind, title, goal, errSig, filePath, oldSnippet, newSnippet, command, verifyCmd, source string,
+) bool {
+	kind := strings.ToLower(strings.TrimSpace(recipeKind))
+	if kind == "" {
+		switch {
+		case strings.TrimSpace(oldSnippet) != "" && strings.TrimSpace(filePath) != "":
+			kind = "file_edit"
+		case strings.TrimSpace(newSnippet) != "" && strings.TrimSpace(filePath) != "":
+			kind = "file_write"
+		default:
+			kind = "shell_recipe"
+		}
+	}
+	cleanPath := strings.TrimSpace(filePath)
+	cleanOld := capString(ScrubSecrets(strings.TrimSpace(oldSnippet)), maxOldSnippetBytes)
+	cleanNew := capString(ScrubSecrets(strings.TrimSpace(newSnippet)), maxNewSnippetBytes)
+	cleanCmd := capString(ScrubSecrets(NormalizeCommand(command)), maxRecipeCommandBytes)
+	cleanVerify := capString(ScrubSecrets(NormalizeCommand(verifyCmd)), maxRecipeCommandBytes)
+
+	if cleanCmd != "" && IsUnsafeToAutoLearn(cleanCmd) {
+		return false
+	}
+	if cleanVerify != "" && IsUnsafeToAutoLearn(cleanVerify) {
+		cleanVerify = ""
+	}
+	// Require concrete technical payload (never empty or prose-only records)
+	switch kind {
+	case "file_edit":
+		if cleanPath == "" || cleanOld == "" || cleanNew == "" || cleanOld == cleanNew {
+			return false
+		}
+	case "file_write":
+		if cleanPath == "" || cleanNew == "" {
+			return false
+		}
+	case "shell_recipe":
+		if cleanCmd == "" {
+			return false
+		}
+	default:
+		return false
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if source == "ai_recorded" && !e.autoLearnEnabled {
+		return false
+	}
+	if source == "" {
+		source = "ai_recorded"
+	}
+
+	// Auto-link recent AI failure signature if caller didn't pass one explicitly.
+	resolvedErr := strings.TrimSpace(errSig)
+	now := time.Now().UnixMilli()
+	if resolvedErr == "" && e.lastAIFailure != nil && now-e.lastAIFailure.timestamp < 5*60*1000 {
+		resolvedErr = e.lastAIFailure.errSig
+	}
+
+	cleanTitle := strings.TrimSpace(ScrubSecrets(title))
+	if cleanTitle == "" {
+		if cleanPath != "" {
+			cleanTitle = fmt.Sprintf("%s %s", strings.ReplaceAll(kind, "_", " "), filepath.Base(cleanPath))
+		} else {
+			cleanTitle = cleanCmd
+		}
+	}
+	cleanTitle = truncateTitle(cleanTitle)
+	triggers := ExtractKeywords(goal + " " + cleanTitle + " " + cleanPath + " " + cleanCmd + " " + cleanVerify)
+	if len(triggers) > 12 {
+		triggers = triggers[:12]
+	}
+
+	e.upsertTechRecipeLocked(TechRecipe{
+		Kind:           kind,
+		Title:          cleanTitle,
+		Triggers:       triggers,
+		ErrorSignature: resolvedErr,
+		FilePath:       cleanPath,
+		OldSnippet:     cleanOld,
+		NewSnippet:     cleanNew,
+		Command:        cleanCmd,
+		VerifyCommand:  cleanVerify,
+		Source:         source,
+	})
+	e.addNoteLocked(sourceToNoteActor(source), "learned", "", "Recipe saved · "+cleanTitle, recipeSummaryLine(kind, cleanPath, cleanCmd, cleanVerify, resolvedErr))
+	e.saveStateLocked()
+	return true
+}
+
+// ObserveReplyRecipes extracts ONLY safe, single-line fenced shell recipes from
+// an AI reply (zero conversational prose) and records them as structured recipes.
+func (e *Engine) ObserveReplyRecipes(goal, replyText, source string) int {
+	cmds := ExtractShellRecipesFromReply(replyText)
+	saved := 0
+	for _, cmd := range cmds {
+		if e.ObserveTechRecipe("shell_recipe", truncateTitle(goal), goal, "", "", "", "", cmd, "", source) {
+			saved++
+		}
+	}
+	return saved
+}
+
+// Learn processes explicit DO patterns, DON'T avoid rules, structured Recipes, AI observations, or notes.
 func (e *Engine) Learn(req LearnRequest) error {
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	source := strings.TrimSpace(req.Source)
@@ -842,6 +1147,22 @@ func (e *Engine) Learn(req LearnRequest) error {
 	switch kind {
 	case "observe":
 		e.ObserveAIExecution(req.Goal, req.Command, req.Output, req.IsError, req.DurationMs)
+		return nil
+	case "recipe", "code_recipe":
+		if !e.ObserveTechRecipe(
+			req.RecipeKind,
+			req.Title,
+			req.Goal,
+			firstNonEmpty(req.ErrorSignature, req.FixesErrorSignature),
+			req.FilePath,
+			req.OldSnippet,
+			req.NewSnippet,
+			req.Command,
+			req.VerifyCommand,
+			source,
+		) {
+			return fmt.Errorf("structured recipe requires a valid file diff/write or safe shell command")
+		}
 		return nil
 	case "do", "playbook", "pattern":
 		cmds := make([]string, 0, len(req.Commands)+1)
@@ -858,10 +1179,7 @@ func (e *Engine) Learn(req LearnRequest) error {
 		}
 		title := strings.TrimSpace(req.Title)
 		if title == "" {
-			title = cmds[0]
-			if len(title) > 56 {
-				title = title[:56] + "…"
-			}
+			title = truncateTitle(cmds[0])
 		}
 		triggers := req.Triggers
 		if len(triggers) == 0 {
@@ -900,14 +1218,14 @@ func (e *Engine) Learn(req LearnRequest) error {
 		if title == "" {
 			title = "Technical note"
 		}
-		e.addNote(sourceToNoteActor(source), "learned", "", title, body)
+		e.addNote(sourceToNoteActor(source), "learned", "", title, capString(body, 280))
 		return nil
 	default:
-		return fmt.Errorf("unknown learn kind %q (use do, dont, observe, or note)", req.Kind)
+		return fmt.Errorf("unknown learn kind %q (use do, dont, recipe, observe, or note)", req.Kind)
 	}
 }
 
-// DeletePlaybookEntry deletes either a PlaybookPattern (by ID) or AvoidRule (by ID).
+// DeletePlaybookEntry deletes a PlaybookPattern, TechRecipe, or AvoidRule by ID.
 func (e *Engine) DeletePlaybookEntry(id string) bool {
 	target := strings.TrimSpace(id)
 	e.mu.Lock()
@@ -916,6 +1234,14 @@ func (e *Engine) DeletePlaybookEntry(id string) bool {
 		if p.ID == target {
 			e.playbook = append(e.playbook[:i], e.playbook[i+1:]...)
 			e.metrics.TotalPatternsLearned = len(e.playbook)
+			e.saveStateLocked()
+			return true
+		}
+	}
+	for i, r := range e.recipes {
+		if r.ID == target {
+			e.recipes = append(e.recipes[:i], e.recipes[i+1:]...)
+			e.metrics.TotalTechRecipes = len(e.recipes)
 			e.saveStateLocked()
 			return true
 		}
@@ -941,6 +1267,7 @@ func (e *Engine) ClearNotes() {
 
 // Snapshot returns a thread-safe copy of the full Swarm state for UI & AI tools.
 func (e *Engine) Snapshot() SwarmSnapshot {
+	mem := DetectMemoryProfile()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	workers := make([]BotWorker, 0, e.workerCount)
@@ -954,20 +1281,28 @@ func (e *Engine) Snapshot() SwarmSnapshot {
 		}
 	}
 	playbook := append([]PlaybookPattern(nil), e.playbook...)
+	recipes := append([]TechRecipe(nil), e.recipes...)
 	avoid := append([]AvoidRule(nil), e.avoidRules...)
 	notes := append([]SwarmNote(nil), e.notes...)
 	metrics := e.metrics
 	metrics.TotalPatternsLearned = len(e.playbook)
+	metrics.TotalTechRecipes = len(e.recipes)
 	metrics.TotalAvoidRules = len(e.avoidRules)
 	return SwarmSnapshot{
-		WorkerCount:      e.workerCount,
-		AutoLearnEnabled: e.autoLearnEnabled,
-		Workers:          workers,
-		Tasks:            tasks,
-		Playbook:         playbook,
-		AvoidRules:       avoid,
-		Notes:            notes,
-		Metrics:          metrics,
+		WorkerCount:       e.workerCount,
+		MaxSafeWorkers:    e.maxSafeWorkers,
+		DeviceRamMb:       e.deviceRamMb,
+		RamGuardActive:    e.maxSafeWorkers <= 2 || mem.LowMemoryNow,
+		AutoLearnEnabled:  e.autoLearnEnabled,
+		AutoRecoverBgJobs: e.autoRecoverBgJobs,
+		StateSizeBytes:    e.stateSizeBytes,
+		Workers:           workers,
+		Tasks:             tasks,
+		Playbook:          playbook,
+		Recipes:           recipes,
+		AvoidRules:        avoid,
+		Notes:             notes,
+		Metrics:           metrics,
 	}
 }
 
@@ -994,14 +1329,51 @@ func (e *Engine) addNoteLocked(source, kind, taskID, title, body string) {
 		Source:      source,
 		Kind:        kind,
 		TaskID:      taskID,
-		Title:       ScrubSecrets(title),
-		Body:        ScrubSecrets(body),
+		Title:       truncateTitle(ScrubSecrets(title)),
+		Body:        capString(ScrubSecrets(body), 320),
 		TimestampMs: time.Now().UnixMilli(),
 	}
 	e.notes = append([]SwarmNote{note}, e.notes...)
 	if len(e.notes) > maxSwarmNotes {
 		e.notes = e.notes[:maxSwarmNotes]
 	}
+}
+
+func (e *Engine) upsertTechRecipeLocked(in TechRecipe) {
+	now := time.Now().UnixMilli()
+	sigKey := strings.ToLower(in.Kind + "|" + in.FilePath + "|" + NormalizeCommand(in.OldSnippet) + "|" + NormalizeCommand(in.NewSnippet) + "|" + NormalizeCommand(in.Command))
+	for i := range e.recipes {
+		r := &e.recipes[i]
+		existingKey := strings.ToLower(r.Kind + "|" + r.FilePath + "|" + NormalizeCommand(r.OldSnippet) + "|" + NormalizeCommand(r.NewSnippet) + "|" + NormalizeCommand(r.Command))
+		if existingKey == sigKey {
+			r.SuccessCount++
+			r.LastUsedMs = now
+			if in.VerifyCommand != "" {
+				r.VerifyCommand = in.VerifyCommand
+			}
+			if in.ErrorSignature != "" && r.ErrorSignature == "" {
+				r.ErrorSignature = in.ErrorSignature
+			}
+			r.Triggers = mergeUniqueStrings(r.Triggers, in.Triggers, 12)
+			return
+		}
+	}
+	in.ID = randomID("rcp")
+	in.SuccessCount = 1
+	in.CreatedAtMs = now
+	in.LastUsedMs = now
+	e.recipes = append([]TechRecipe{in}, e.recipes...)
+	if len(e.recipes) > maxTechRecipes {
+		// Keep highest-value recipes (SuccessCount + recency)
+		sort.Slice(e.recipes, func(i, j int) bool {
+			if e.recipes[i].SuccessCount != e.recipes[j].SuccessCount {
+				return e.recipes[i].SuccessCount > e.recipes[j].SuccessCount
+			}
+			return e.recipes[i].LastUsedMs > e.recipes[j].LastUsedMs
+		})
+		e.recipes = e.recipes[:maxTechRecipes]
+	}
+	e.metrics.TotalTechRecipes = len(e.recipes)
 }
 
 func (e *Engine) upsertPlaybookLocked(title string, triggers, commands []string, fixesErr, notes, source string, durMs int64) {
@@ -1024,7 +1396,7 @@ func (e *Engine) upsertPlaybookLocked(title string, triggers, commands []string,
 				p.FixesErrorSignature = fixesErr
 			}
 			if notes != "" {
-				p.Notes = notes
+				p.Notes = capString(ScrubSecrets(notes), 200)
 			}
 			p.Triggers = mergeUniqueStrings(p.Triggers, triggers, 16)
 			return
@@ -1033,11 +1405,11 @@ func (e *Engine) upsertPlaybookLocked(title string, triggers, commands []string,
 
 	p := PlaybookPattern{
 		ID:                  randomID("pat"),
-		Title:               ScrubSecrets(title),
+		Title:               truncateTitle(ScrubSecrets(title)),
 		Triggers:            mergeUniqueStrings(nil, triggers, 16),
 		Commands:            commands,
 		FixesErrorSignature: fixesErr,
-		Notes:               ScrubSecrets(notes),
+		Notes:               capString(ScrubSecrets(notes), 200),
 		Source:              source,
 		SuccessCount:        1,
 		AvgDurationMs:       durMs,
@@ -1061,7 +1433,7 @@ func (e *Engine) recordPatternFailure(cmd, errSig, reason, source string) {
 			e.playbook[i].FailCount++
 		}
 	}
-	e.recordAvoidLocked(ScrubSecrets(cmd), errSig, reason, source)
+	e.recordAvoidLocked(ScrubSecrets(cmd), errSig, capString(reason, 200), source)
 	e.saveStateLocked()
 }
 
@@ -1076,7 +1448,7 @@ func (e *Engine) recordAvoidLocked(cmd, errSig, reason, source string) {
 				e.avoidRules[i].ErrorSignature = errSig
 			}
 			if reason != "" {
-				e.avoidRules[i].Reason = reason
+				e.avoidRules[i].Reason = capString(reason, 200)
 			}
 			if source == "manual" {
 				e.avoidRules[i].Source = "manual"
@@ -1088,7 +1460,7 @@ func (e *Engine) recordAvoidLocked(cmd, errSig, reason, source string) {
 		ID:             randomID("avd"),
 		CommandPattern: cmd,
 		ErrorSignature: errSig,
-		Reason:         reason,
+		Reason:         capString(reason, 200),
 		Source:         source,
 		FailCount:      1,
 		CreatedAtMs:    now,
@@ -1117,6 +1489,7 @@ func (e *Engine) loadStateLocked() {
 	if err != nil {
 		return
 	}
+	e.stateSizeBytes = len(raw)
 	var st persistedState
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return
@@ -1125,7 +1498,11 @@ func (e *Engine) loadStateLocked() {
 		e.workerCount = st.WorkerCount
 	}
 	e.autoLearnEnabled = st.AutoLearnEnabled
+	if st.AutoRecoverBgJobs != nil {
+		e.autoRecoverBgJobs = *st.AutoRecoverBgJobs
+	}
 	e.playbook = st.Playbook
+	e.recipes = st.Recipes
 	e.avoidRules = st.AvoidRules
 	e.notes = st.Notes
 	e.metrics = st.Metrics
@@ -1133,7 +1510,6 @@ func (e *Engine) loadStateLocked() {
 		if t == nil || t.ID == "" {
 			continue
 		}
-		// Any task that was mid-flight when the process exited is re-queued cleanly.
 		if t.Status == "running" {
 			t.Status = "queued"
 			t.AssignedBotID = ""
@@ -1143,31 +1519,94 @@ func (e *Engine) loadStateLocked() {
 	}
 }
 
-func (e *Engine) saveStateLocked() {
-	dir := filepath.Dir(e.statePath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
+func (e *Engine) buildPersistedStateLocked() persistedState {
 	tasks := make([]*SwarmTask, 0, len(e.taskOrder))
 	for _, id := range e.taskOrder {
 		if t := e.tasks[id]; t != nil {
 			tasks = append(tasks, cloneTask(t))
 		}
 	}
-	st := persistedState{
-		Version:          1,
-		WorkerCount:      e.workerCount,
-		AutoLearnEnabled: e.autoLearnEnabled,
-		Tasks:            tasks,
-		Playbook:         e.playbook,
-		AvoidRules:       e.avoidRules,
-		Notes:            e.notes,
-		Metrics:          e.metrics,
+	autoRec := e.autoRecoverBgJobs
+	return persistedState{
+		Version:           2,
+		WorkerCount:       e.workerCount,
+		AutoLearnEnabled:  e.autoLearnEnabled,
+		AutoRecoverBgJobs: &autoRec,
+		Tasks:             tasks,
+		Playbook:          e.playbook,
+		Recipes:           e.recipes,
+		AvoidRules:        e.avoidRules,
+		Notes:             e.notes,
+		Metrics:           e.metrics,
 	}
-	raw, err := json.MarshalIndent(st, "", "  ")
+}
+
+// saveStateLocked persists swarm_state_v1.json atomically and enforces the
+// 256 KB hard size cap by pruning lowest-priority entries if the JSON grows large.
+func (e *Engine) saveStateLocked() {
+	dir := filepath.Dir(e.statePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	raw, err := json.Marshal(e.buildPersistedStateLocked())
 	if err != nil {
 		return
 	}
+	// Hard-cap pruning loop: keep swarm_state_v1.json strictly <= 256 KB.
+	for pass := 0; len(raw) > maxStateFileBytes && pass < 8; pass++ {
+		pruned := false
+		// 1. Trim verbose attempt OutputTails from older finished tasks
+		for _, id := range e.taskOrder {
+			if t := e.tasks[id]; t != nil && t.Status != "running" && t.Status != "queued" {
+				for i := range t.Attempts {
+					if len(t.Attempts[i].OutputTail) > 200 {
+						t.Attempts[i].OutputTail = tailText(t.Attempts[i].OutputTail, 200)
+						pruned = true
+					}
+				}
+			}
+		}
+		// 2. Drop oldest notes in halves
+		if len(e.notes) > 20 {
+			e.notes = e.notes[:len(e.notes)/2]
+			pruned = true
+		}
+		// 3. Drop oldest finished tasks
+		if len(e.taskOrder) > 10 {
+			removed := 0
+			nextOrder := make([]string, 0, len(e.taskOrder))
+			for _, id := range e.taskOrder {
+				t := e.tasks[id]
+				if removed < 6 && t != nil && t.Status != "running" && t.Status != "queued" {
+					delete(e.tasks, id)
+					removed++
+					pruned = true
+					continue
+				}
+				nextOrder = append(nextOrder, id)
+			}
+			e.taskOrder = nextOrder
+		}
+		// 4. Trim lowest-value recipes & playbook patterns if still above 256 KB
+		if len(raw) > maxStateFileBytes && len(e.recipes) > 15 {
+			e.recipes = e.recipes[:len(e.recipes)-10]
+			e.metrics.TotalTechRecipes = len(e.recipes)
+			pruned = true
+		}
+		if len(raw) > maxStateFileBytes && len(e.playbook) > 25 {
+			e.playbook = e.playbook[:len(e.playbook)-10]
+			e.metrics.TotalPatternsLearned = len(e.playbook)
+			pruned = true
+		}
+		if !pruned {
+			break
+		}
+		raw, err = json.Marshal(e.buildPersistedStateLocked())
+		if err != nil {
+			return
+		}
+	}
+	e.stateSizeBytes = len(raw)
 	tmp := e.statePath + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
 		_ = os.Rename(tmp, e.statePath)
@@ -1311,14 +1750,15 @@ func (e *Engine) HandleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkerCount      *int  `json:"workerCount,omitempty"`
-		AutoLearnEnabled *bool `json:"autoLearnEnabled,omitempty"`
+		WorkerCount       *int  `json:"workerCount,omitempty"`
+		AutoLearnEnabled  *bool `json:"autoLearnEnabled,omitempty"`
+		AutoRecoverBgJobs *bool `json:"autoRecoverBgJobs,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeSwarmJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	snap := e.SetConfig(req.WorkerCount, req.AutoLearnEnabled)
+	snap := e.SetConfig(req.WorkerCount, req.AutoLearnEnabled, req.AutoRecoverBgJobs)
 	writeSwarmJSON(w, http.StatusOK, map[string]any{"ok": true, "swarm": snap})
 }
 
@@ -1372,4 +1812,50 @@ func sourceToNoteActor(source string) string {
 	default:
 		return "user"
 	}
+}
+
+func truncateTitle(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 64 {
+		return s[:64] + "…"
+	}
+	return s
+}
+
+func capString(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes]
+}
+
+func tailText(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return "…\n" + s[len(s)-maxBytes:]
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
+}
+
+func recipeSummaryLine(kind, filePath, cmd, verifyCmd, errSig string) string {
+	parts := []string{kind}
+	if filePath != "" {
+		parts = append(parts, filePath)
+	}
+	if cmd != "" {
+		parts = append(parts, "`"+cmd+"`")
+	}
+	if verifyCmd != "" {
+		parts = append(parts, "verify:`"+verifyCmd+"`")
+	}
+	if errSig != "" {
+		parts = append(parts, "fixes:"+errSig)
+	}
+	return strings.Join(parts, " · ")
 }
