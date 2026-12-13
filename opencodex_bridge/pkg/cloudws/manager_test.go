@@ -72,8 +72,8 @@ func TestScopedProxyEnforcesKeyAndAllowlist(t *testing.T) {
 		t.Fatalf("expected 401 for wrong key, got %d", resp.StatusCode)
 	}
 
-	// 2. Disallowed path (e.g. trying to delete repo or access settings/hooks) -> 403
-	for _, bad := range []string{"hooks", "collaborators", "../../user", "keys", "settings"} {
+	// 2. Disallowed path (e.g. trying to delete repo, access settings/hooks, or encoded traversal) -> 403
+	for _, bad := range []string{"hooks", "collaborators", "%2e%2e/%2e%2e/user", "keys", "settings"} {
 		badReq, _ := http.NewRequest(http.MethodGet, proxy.BaseURL()+"/gh/workspace/"+bad, nil)
 		badReq.Header.Set("Authorization", "Bearer "+proxy.ScopedKey())
 		badResp, err := http.DefaultClient.Do(badReq)
@@ -84,6 +84,17 @@ func TestScopedProxyEnforcesKeyAndAllowlist(t *testing.T) {
 		if badResp.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for disallowed path %q, got %d", bad, badResp.StatusCode)
 		}
+	}
+	// Raw dot-segment traversal is rejected either by ServeMux (404) or by the proxy guard (403).
+	rawTravReq, _ := http.NewRequest(http.MethodGet, proxy.BaseURL()+"/gh/workspace/../../user", nil)
+	rawTravReq.Header.Set("Authorization", "Bearer "+proxy.ScopedKey())
+	rawTravResp, err := http.DefaultClient.Do(rawTravReq)
+	if err != nil {
+		t.Fatalf("raw traversal req failed: %v", err)
+	}
+	_ = rawTravResp.Body.Close()
+	if rawTravResp.StatusCode != http.StatusForbidden && rawTravResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 403 or 404 for raw traversal, got %d", rawTravResp.StatusCode)
 	}
 
 	// 3. Allowed path with valid local scoped key -> forwards with real PAT to bound repo ONLY, scrubs PAT from response
