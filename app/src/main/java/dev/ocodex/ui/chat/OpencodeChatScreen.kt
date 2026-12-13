@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -99,6 +100,7 @@ import dev.ocodex.ui.PendingAppCloseState
 import dev.ocodex.ui.settings.SettingsCategory
 import dev.ocodex.ui.settings.SettingsScreen
 import dev.ocodex.ui.tools.AgentClockPanel
+import dev.ocodex.ui.tools.AgentSwarmPanel
 import dev.ocodex.ui.tools.FilesPanel
 import dev.ocodex.ui.tools.GitPanel
 import kotlinx.coroutines.launch
@@ -246,6 +248,7 @@ fun OpencodeChatScreen(
           onOpenFiles = { viewModel.openPanel(ActivePanel.FILES) },
           onOpenGit = { viewModel.openPanel(ActivePanel.GIT) },
           onOpenClock = { viewModel.openPanel(ActivePanel.CLOCK) },
+          onOpenSwarm = { viewModel.openPanel(ActivePanel.SWARM) },
       )
 
       // ── AI App-Close Cancellable Countdown / Blocked Banner ──
@@ -619,6 +622,42 @@ fun OpencodeChatScreen(
           onClose = viewModel::closePanel,
       )
     }
+
+    // ── Agent Swarm panel ──
+    AnimatedVisibility(
+        visible = state.activePanel == ActivePanel.SWARM,
+        enter = slideInHorizontally(initialOffsetX = { it }),
+        exit = slideOutHorizontally(targetOffsetX = { it }),
+        modifier = Modifier.align(Alignment.CenterEnd),
+    ) {
+      AgentSwarmPanel(
+          state = state,
+          onRefresh = { viewModel.refreshSwarmState(silent = true) },
+          onDispatchTask = { title, goal, commands, autoMatch, maxRetries, wakeDeadEnd, wakeComplete, sessionTarget, sessionTitle ->
+            viewModel.dispatchSwarmTask(
+                title = title,
+                goal = goal,
+                commands = commands,
+                autoMatchPlaybook = autoMatch,
+                maxRetries = maxRetries,
+                wakeOnDeadEnd = wakeDeadEnd,
+                wakeOnComplete = wakeComplete,
+                sessionTarget = sessionTarget,
+                sessionTitle = sessionTitle,
+            )
+          },
+          onCancelTask = viewModel::cancelSwarmTask,
+          onRetryTask = viewModel::retrySwarmTask,
+          onDeleteTask = viewModel::deleteSwarmTask,
+          onWakeAiWithTask = viewModel::wakeAiWithSwarmTask,
+          onLearnPattern = viewModel::learnSwarmPattern,
+          onLearnAvoidRule = viewModel::learnSwarmAvoidRule,
+          onDeletePlaybookEntry = viewModel::deleteSwarmPlaybookEntry,
+          onClearNotes = viewModel::clearSwarmNotes,
+          onSetConfig = viewModel::setSwarmConfig,
+          onClose = viewModel::closePanel,
+      )
+    }
   }
 
   // ── Modal sheets ──
@@ -769,6 +808,7 @@ private fun StudioTopBar(
     onOpenFiles: () -> Unit,
     onOpenGit: () -> Unit,
     onOpenClock: () -> Unit,
+    onOpenSwarm: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
   val connInfo = resolveConnectionIndicator(state)
@@ -777,6 +817,8 @@ private fun StudioTopBar(
   val hasActiveClock =
       state.agentClocks.any { it.status == AgentClockStatus.SCHEDULED } ||
           state.backgroundJobs.any { it.isRunning }
+  val swarmActive = state.swarm.busyWorkerCount > 0 || state.swarm.activeTaskCount > 0
+  val swarmDeadEnd = state.swarm.deadEndTaskCount > 0
 
   Column(
       modifier =
@@ -821,6 +863,23 @@ private fun StudioTopBar(
         }
       }
 
+      Box(modifier = Modifier.testTag("topbar_swarm_button")) {
+        IconAction(
+            icon = Icons.Outlined.Hub,
+            contentDescription = "Open Agent Swarm panel",
+            onClick = onOpenSwarm,
+            active = state.activePanel == ActivePanel.SWARM,
+        )
+        if (swarmActive || swarmDeadEnd) {
+          Box(
+              modifier =
+                  Modifier.align(Alignment.TopEnd)
+                      .padding(top = 6.dp, end = 6.dp)
+                      .size(7.dp)
+                      .background(if (swarmDeadEnd) palette.red else palette.green, CircleShape),
+          )
+        }
+      }
       Box(modifier = Modifier.testTag("topbar_clock_button")) {
         IconAction(
             icon = Icons.Outlined.Alarm,

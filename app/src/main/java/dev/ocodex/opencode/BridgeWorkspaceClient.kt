@@ -358,6 +358,135 @@ class BridgeWorkspaceClient(
     }
   }
 
+  // ---- v5.0.0: Agent Swarm Engine ----
+
+  suspend fun getSwarmState(): dev.ocodex.engine.SwarmSnapshot =
+      withContext(Dispatchers.IO) {
+        val body = request("GET", endpoint("/api/bridge/swarm/state"))
+        val obj = JSONObject(body)
+        dev.ocodex.engine.SwarmSnapshot.fromJson(obj.optJSONObject("swarm") ?: obj)
+      }
+
+  suspend fun dispatchSwarmTask(
+      title: String,
+      goal: String,
+      dir: String = "",
+      commands: List<String> = emptyList(),
+      autoMatchPlaybook: Boolean = true,
+      maxRetries: Int = 5,
+      wakeOnDeadEnd: Boolean = true,
+      wakeOnComplete: Boolean = false,
+      sessionTarget: String = "same_session",
+      sessionTitle: String = "",
+  ): dev.ocodex.engine.SwarmTask =
+      withContext(Dispatchers.IO) {
+        val cmdArr = JSONArray()
+        commands.filter { it.isNotBlank() }.forEach { cmdArr.put(it.trim()) }
+        val payload =
+            JSONObject()
+                .put("title", title)
+                .put("goal", goal)
+                .put("dir", dir)
+                .put("commands", cmdArr)
+                .put("autoMatchPlaybook", autoMatchPlaybook)
+                .put("maxRetries", maxRetries)
+                .put("wakeOnDeadEnd", wakeOnDeadEnd)
+                .put("wakeOnComplete", wakeOnComplete)
+                .put("sessionTarget", sessionTarget)
+                .put("sessionTitle", sessionTitle)
+        val body = request("POST", endpoint("/api/bridge/swarm/tasks"), payload.toString())
+        val obj = JSONObject(body)
+        dev.ocodex.engine.SwarmTask.fromJson(obj.getJSONObject("task"))
+      }
+
+  suspend fun cancelSwarmTask(id: String) {
+    withContext(Dispatchers.IO) {
+      request("POST", endpoint("/api/bridge/swarm/tasks/cancel"), JSONObject().put("id", id).toString())
+      Unit
+    }
+  }
+
+  suspend fun retrySwarmTask(id: String): dev.ocodex.engine.SwarmTask =
+      withContext(Dispatchers.IO) {
+        val body = request("POST", endpoint("/api/bridge/swarm/tasks/retry"), JSONObject().put("id", id).toString())
+        dev.ocodex.engine.SwarmTask.fromJson(JSONObject(body).getJSONObject("task"))
+      }
+
+  suspend fun deleteSwarmTask(id: String) {
+    withContext(Dispatchers.IO) {
+      request("POST", endpoint("/api/bridge/swarm/tasks/delete"), JSONObject().put("id", id).toString())
+      Unit
+    }
+  }
+
+  suspend fun learnSwarm(
+      kind: String, // do | dont | observe | note
+      title: String = "",
+      goal: String = "",
+      triggers: List<String> = emptyList(),
+      command: String = "",
+      commands: List<String> = emptyList(),
+      fixesErrorSignature: String = "",
+      errorSignature: String = "",
+      reason: String = "",
+      output: String = "",
+      isError: Boolean = false,
+      durationMs: Long = 0L,
+      source: String = "",
+  ) {
+    withContext(Dispatchers.IO) {
+      val payload =
+          JSONObject()
+              .put("kind", kind)
+              .put("title", title)
+              .put("goal", goal)
+              .put("command", command)
+              .put("fixesErrorSignature", fixesErrorSignature)
+              .put("errorSignature", errorSignature)
+              .put("reason", reason)
+              .put("output", output)
+              .put("isError", isError)
+              .put("durationMs", durationMs)
+              .put("source", source)
+      if (triggers.isNotEmpty()) {
+        val arr = JSONArray()
+        triggers.filter { it.isNotBlank() }.forEach { arr.put(it.trim()) }
+        payload.put("triggers", arr)
+      }
+      if (commands.isNotEmpty()) {
+        val arr = JSONArray()
+        commands.filter { it.isNotBlank() }.forEach { arr.put(it.trim()) }
+        payload.put("commands", arr)
+      }
+      request("POST", endpoint("/api/bridge/swarm/learn"), payload.toString())
+      Unit
+    }
+  }
+
+  suspend fun deleteSwarmPlaybookEntry(id: String) {
+    withContext(Dispatchers.IO) {
+      request("POST", endpoint("/api/bridge/swarm/playbook/delete"), JSONObject().put("id", id).toString())
+      Unit
+    }
+  }
+
+  suspend fun clearSwarmNotes() {
+    withContext(Dispatchers.IO) {
+      request("POST", endpoint("/api/bridge/swarm/notes/clear"), "{}")
+      Unit
+    }
+  }
+
+  suspend fun setSwarmConfig(workerCount: Int? = null, autoLearnEnabled: Boolean? = null): dev.ocodex.engine.SwarmSnapshot =
+      withContext(Dispatchers.IO) {
+        val payload = JSONObject()
+        if (workerCount != null) payload.put("workerCount", workerCount)
+        if (autoLearnEnabled != null) payload.put("autoLearnEnabled", autoLearnEnabled)
+        val body = request("POST", endpoint("/api/bridge/swarm/config"), payload.toString())
+        val obj = JSONObject(body)
+        dev.ocodex.engine.SwarmSnapshot.fromJson(obj.optJSONObject("swarm") ?: obj)
+      }
+
   /**
    * v4.7.0: connects to `/api/bridge/control/events` (SSE) and delivers every
    * control event (AI close request, Agent Clock schedule, local job completion)

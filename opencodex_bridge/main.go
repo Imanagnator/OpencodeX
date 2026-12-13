@@ -23,6 +23,7 @@ import (
         "opencodex-bridge/pkg/harness"
         "opencodex-bridge/pkg/opencode"
         "opencodex-bridge/pkg/relocate"
+        "opencodex-bridge/pkg/swarm"
         "opencodex-bridge/pkg/workspace"
 )
 
@@ -31,7 +32,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "4.9.1"
+var bridgeVersion = "5.0.0"
 
 func main() {
         if len(os.Args) > 1 {
@@ -83,7 +84,9 @@ func runServer(args []string) int {
                 WorkspaceDir: *wsDir,
         }
         controlHub := workspace.NewControlHub(wsSvc)
-        harnessSvc := &harness.Service{Workspace: wsSvc, Control: controlHub}
+        swarmEng := swarm.NewEngine(wsSvc, controlHub)
+        swarmEng.Start()
+        harnessSvc := &harness.Service{Workspace: wsSvc, Control: controlHub, Swarm: swarmEng}
 
         // Scoped control token passed to child tools (`ocodex-ctl`) so OpenCode
         // can request app-close, Agent Clock, and background jobs WITHOUT ever
@@ -235,6 +238,17 @@ func runServer(args []string) int {
         mux.HandleFunc("/api/bridge/jobs", requireAuthOrControl(controlHub.HandleJobsList))
         mux.HandleFunc("/api/bridge/jobs/kill", requireAuthOrControl(controlHub.HandleJobsKill))
 
+        // v5.0.0: Agent Swarm Engine (multi-bot workers, self-healing retries, DO/DON'T Playbook & Field Notes)
+        mux.HandleFunc("/api/bridge/swarm/state", requireAuthOrControl(swarmEng.HandleState))
+        mux.HandleFunc("/api/bridge/swarm/tasks", requireAuthOrControl(swarmEng.HandleDispatchTask))
+        mux.HandleFunc("/api/bridge/swarm/tasks/cancel", requireAuth(swarmEng.HandleCancelTask))
+        mux.HandleFunc("/api/bridge/swarm/tasks/retry", requireAuth(swarmEng.HandleRetryTask))
+        mux.HandleFunc("/api/bridge/swarm/tasks/delete", requireAuth(swarmEng.HandleDeleteTask))
+        mux.HandleFunc("/api/bridge/swarm/learn", requireAuthOrControl(swarmEng.HandleLearn))
+        mux.HandleFunc("/api/bridge/swarm/playbook/delete", requireAuth(swarmEng.HandleDeletePlaybook))
+        mux.HandleFunc("/api/bridge/swarm/notes/clear", requireAuth(swarmEng.HandleClearNotes))
+        mux.HandleFunc("/api/bridge/swarm/config", requireAuth(swarmEng.HandleConfig))
+
         // Git tool endpoints
         mux.HandleFunc("/api/bridge/git/status", requireAuth(wsSvc.HandleGitStatus))
         mux.HandleFunc("/api/bridge/git/clone", requireAuth(wsSvc.HandleGitClone))
@@ -304,6 +318,7 @@ func runServer(args []string) int {
         go func() {
                 <-sigCh
                 fmt.Println("opencodex-bridge: shutting down")
+                swarmEng.Stop()
                 controlHub.StopAll()
                 mgr.Stop()
                 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

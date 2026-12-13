@@ -184,12 +184,18 @@ func (s *Service) HandleRun(w http.ResponseWriter, r *http.Request) {
 			h.emit(event{Type: "tool_call", ID: tu.ID, Name: tu.Name, Input: input})
 			toolStart := time.Now()
 			output, ctlEvent := s.runToolWithControl(ctx, s.workspaceRoot(req), tu.Name, input, &h.todos)
+			toolDurMs := time.Since(toolStart).Milliseconds()
 			isErr := strings.HasPrefix(output, "Error:")
+			if s.Swarm != nil && tu.Name == "bash" {
+				if cmdStr, ok := input["command"].(string); ok && strings.TrimSpace(cmdStr) != "" {
+					s.Swarm.ObserveAIExecution(latestUserGoal(req.Messages), cmdStr, output, isErr, toolDurMs)
+				}
+			}
 			if ctx.Err() != nil {
 				h.emit(event{Type: "error", Message: "Stopped by user"})
 				return
 			}
-			h.emit(event{Type: "tool_result", ID: tu.ID, Name: tu.Name, Output: truncateToolOutput(output), IsError: isErr, DeltaMs: time.Since(toolStart).Milliseconds()})
+			h.emit(event{Type: "tool_result", ID: tu.ID, Name: tu.Name, Output: truncateToolOutput(output), IsError: isErr, DeltaMs: toolDurMs})
 			if ctlEvent != nil {
 				h.emit(event{Type: "app_control", Control: ctlEvent})
 			}
@@ -243,4 +249,28 @@ func truncateToolOutput(s string) string {
 		return s
 	}
 	return s[:maxToolOutputBytes] + fmt.Sprintf("…[truncated, %d total bytes]", len(s))
+}
+
+// latestUserGoal extracts the most recent plain-text user request from the
+// conversation so passive Swarm learning tags commands with meaningful triggers.
+func latestUserGoal(msgs []CanonicalMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "user" {
+			continue
+		}
+		var parts []string
+		for _, blk := range msgs[i].Content {
+			if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
+				parts = append(parts, strings.TrimSpace(blk.Text))
+			}
+		}
+		if len(parts) > 0 {
+			joined := strings.Join(parts, " ")
+			if len(joined) > 160 {
+				return joined[:160]
+			}
+			return joined
+		}
+	}
+	return ""
 }

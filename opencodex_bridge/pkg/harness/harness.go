@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 
+	"opencodex-bridge/pkg/swarm"
 	"opencodex-bridge/pkg/workspace"
 )
 
@@ -43,6 +44,7 @@ const (
 type Service struct {
 	Workspace *workspace.Service
 	Control   *workspace.ControlHub
+	Swarm     *swarm.Engine
 }
 
 // Block is one content block of the canonical (Anthropic-shaped) conversation.

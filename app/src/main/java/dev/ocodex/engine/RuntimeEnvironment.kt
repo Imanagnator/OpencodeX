@@ -616,13 +616,13 @@ object RuntimeEnvironment {
     val shouldWriteAgents =
         !agentsMd.isFile ||
             existingAgents.length <= 2 ||
-            (existingAgents.startsWith("# OpencodeX Android Environment") && !existingAgents.contains("--session-title"))
+            (existingAgents.startsWith("# OpencodeX Android Environment") && !existingAgents.contains("swarm-add"))
     if (shouldWriteAgents) {
       agentsMd.writeText(
           """
           # OpencodeX Android Environment
 
-          You are running inside **OpencodeX** on Android. You have a built-in CLI tool `ocodex-ctl` on `PATH` for controlling app lifecycle, Agent Clock Bot alarms, and detached background jobs:
+          You are running inside **OpencodeX** on Android. You have a built-in CLI tool `ocodex-ctl` on `PATH` for controlling app lifecycle, Agent Clock Bot alarms, detached background jobs, and the **Agent Swarm Engine** (local multi-bot workers that execute & auto-retry tasks at $0 AI cost):
 
           - **Close or minimize app** (gated by user setting with a 5s cancel countdown):
             `ocodex-ctl close --reason "Task complete" --mode full` (or `--mode minimize`)
@@ -635,6 +635,14 @@ object RuntimeEnvironment {
           - **Light Sleep Background Job** (for local builds/tests — keeps running while user switches apps and wakes you on exit with exit code + output tail):
             `ocodex-ctl job-start --cmd "pytest -q" --label "Tests" --wake-prompt "Inspect the test output and summarize"`
             Check or stop jobs with `ocodex-ctl job-list` / `ocodex-ctl job-kill --id <id>`.
+          - **Agent Swarm Engine** (multi-bot multitasking, self-healing retries, DO/DON'T learning Playbook — only wakes you on true dead ends with full bot attempt notes):
+            - Queue a task for local bots (with optional fallback patterns separated by `;;`, or plain-English `--goal` alone to auto-match learned Playbook):
+              `ocodex-ctl swarm-add --title "Build & Test" --goal "run project tests" --cmd "./gradlew test" --alt "./gradlew test --no-daemon"`
+            - Inspect live bots, tasks, Playbook patterns & notes:
+              `ocodex-ctl swarm-status`
+            - Teach the Swarm a winning DO pattern, a DO-NOT-DO avoid rule, or a technical note:
+              `ocodex-ctl swarm-learn --type do --title "Run Android tests" --trigger "test,gradle,unit" --cmd "./gradlew :app:testDebugUnitTest --no-daemon"`
+              `ocodex-ctl swarm-learn --type dont --cmd "gradle clean" --reason "Slows builds unnecessarily"`
           """
               .trimIndent() + "\n",
           StandardCharsets.UTF_8,

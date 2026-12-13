@@ -35,11 +35,14 @@ import dev.ocodex.engine.HarnessThreadStore
 import dev.ocodex.engine.LogLevel
 import dev.ocodex.engine.OpenCodeEngineManager
 import dev.ocodex.engine.OpenCodeForegroundService
+import dev.ocodex.engine.OpenCodeSwarmObserver
 import dev.ocodex.engine.ProviderConfig
 import dev.ocodex.engine.RuntimeConfigStore
 import dev.ocodex.engine.RuntimeEnvironment
 import dev.ocodex.engine.RuntimeSetupManager
 import dev.ocodex.engine.SetupSnapshot
+import dev.ocodex.engine.SwarmSnapshot
+import dev.ocodex.engine.SwarmTask
 import dev.ocodex.engine.WorkspaceExporter
 import dev.ocodex.opencode.BackgroundJobInfo
 import dev.ocodex.opencode.BridgeControlEvent
@@ -106,6 +109,7 @@ enum class ActivePanel {
   FILES,
   GIT,
   CLOCK,
+  SWARM,
 }
 
 data class PendingAppCloseState(
@@ -259,6 +263,9 @@ data class ChatUiState(
     val ttsUsingOfflineFallback: Boolean = false,
     val ttsVoices: List<EdgeVoiceInfo> = EdgeTtsEngine.CURATED_FALLBACK_VOICES,
     val ttsVoicesLoading: Boolean = false,
+    // v5.0.0: Agent Swarm multi-bot engine, learned Playbook & Avoid rules.
+    val swarm: SwarmSnapshot = SwarmSnapshot(),
+    val swarmLoading: Boolean = false,
 ) {
   val activeSession: OpenCodeSession?
     get() = sessions.firstOrNull { it.id == activeSessionId }
@@ -406,6 +413,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   private var activeWakeChainDepth: Int = 0
   @Volatile private var activeClockWakeInProgress: Boolean = false
   private val seenControlEventIds = ConcurrentHashMap.newKeySet<String>()
+  private val observedSwarmKeys = ConcurrentHashMap.newKeySet<String>()
   // v4.2.2 BYOAK direct chat: the in-flight client (cancel handle) — one at a time.
   private var byoakClient: ByoakDirectClient? = null
 
@@ -465,6 +473,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         val remoteConfigured = _uiState.value.providerConfig.remoteServerUrl.isNotBlank()
         if (snap.state is EngineState.Running) {
           startControlEventStream()
+          refreshSwarmState(silent = true)
           if (snap.bridgeOnly) {
             // v4.4.0: harness-only runtime — the bridge is live but no OpenCode
             // server sits behind it, so there is nothing to SSE-connect to and
@@ -2618,6 +2627,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         browseFiles(dir)
       }
       ActivePanel.GIT -> refreshGitData()
+      ActivePanel.SWARM -> refreshSwarmState(silent = false)
       ActivePanel.CLOCK,
       ActivePanel.NONE -> Unit
     }
@@ -3229,6 +3239,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           viewModelScope.launch {
             reloadMessages(event.sessionID)
             reloadSessions()
+            observeOpenCodeMessagesForSwarm()
           }
         }
       }
@@ -3236,7 +3247,10 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         if (event.sessionID == _uiState.value.activeSessionId) {
           _uiState.update { it.copy(isSessionBusy = false) }
           showToast(event.errorMessage, isError = true)
-          viewModelScope.launch { reloadMessages(event.sessionID) }
+          viewModelScope.launch {
+            reloadMessages(event.sessionID)
+            observeOpenCodeMessagesForSwarm()
+          }
         }
       }
       is OpenCodeSseEvent.ExecutionInterrupted -> {
@@ -4123,6 +4137,327 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           }
         }
       }
+      "swarm_dead_end" -> {
+        viewModelScope.launch {
+          refreshSwarmState(silent = true)
+          val wakePrompt =
+              ev.prompt.trim().ifBlank {
+                "Agent Swarm task ${ev.label.ifBlank { ev.jobId }} hit a dead end. Inspect swarm_status and resolve."
+              }
+          val now = System.currentTimeMillis()
+          val ws = _uiState.value.activeWorkspacePath.ifBlank { RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath }
+          val cfg = _uiState.value.providerConfig
+          val clock =
+              AgentClockItem(
+                  id = "swarm_wake_${now}_${(1000..9999).random()}",
+                  label = ev.label.ifBlank { "Swarm Dead End" },
+                  prompt = wakePrompt,
+                  triggerAtMs = now,
+                  createdAtMs = now,
+                  sleepMode = AgentSleepMode.LIGHT_SLEEP,
+                  targetAgentMode = cfg.agentMode,
+                  targetSessionId = _uiState.value.activeSessionId.orEmpty(),
+                  sessionTarget = AgentClockSessionTarget.fromWire(ev.sessionTarget),
+                  newSessionTitle = ev.sessionTitle,
+                  targetHarnessProfileId = _uiState.value.activeHarnessProfileId,
+                  workspacePath = ws,
+                  watchJobId = ev.jobId,
+                  watchCommand = ev.command,
+                  closeAfterWake = false,
+                  chainDepth = 0,
+                  status = AgentClockStatus.FIRED,
+                  lastResultSummary = "Swarm dead end — escalating full bot notebook to AI",
+              )
+          clockStore.upsert(clock)
+          OpenCodeForegroundService.wakeForAgentClock(appContext, clock.id, wakePrompt)
+        }
+      }
+      "swarm_task_completed" -> {
+        viewModelScope.launch {
+          refreshSwarmState(silent = true)
+          if (ev.prompt.isNotBlank()) {
+            val now = System.currentTimeMillis()
+            val ws = _uiState.value.activeWorkspacePath.ifBlank { RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath }
+            val cfg = _uiState.value.providerConfig
+            val clock =
+                AgentClockItem(
+                    id = "swarm_done_${now}_${(1000..9999).random()}",
+                    label = ev.label.ifBlank { "Swarm Completed" },
+                    prompt = ev.prompt,
+                    triggerAtMs = now,
+                    createdAtMs = now,
+                    sleepMode = AgentSleepMode.LIGHT_SLEEP,
+                    targetAgentMode = cfg.agentMode,
+                    targetSessionId = _uiState.value.activeSessionId.orEmpty(),
+                    sessionTarget = AgentClockSessionTarget.fromWire(ev.sessionTarget),
+                    newSessionTitle = ev.sessionTitle,
+                    targetHarnessProfileId = _uiState.value.activeHarnessProfileId,
+                    workspacePath = ws,
+                    watchJobId = ev.jobId,
+                    watchCommand = ev.command,
+                    closeAfterWake = false,
+                    chainDepth = 0,
+                    status = AgentClockStatus.FIRED,
+                    lastResultSummary = "Swarm task completed — notifying AI",
+                )
+            clockStore.upsert(clock)
+            OpenCodeForegroundService.wakeForAgentClock(appContext, clock.id, ev.prompt)
+          } else {
+            showToast("Swarm completed: ${ev.label.ifBlank { ev.jobId }}")
+          }
+        }
+      }
+    }
+  }
+
+  // ---- v5.0.0: Agent Swarm Engine ----
+
+  private suspend fun ensureBridgeReadyForSwarm(): Boolean {
+    if (!_uiState.value.isUsingLocalBridge) {
+      showToast("Agent Swarm runs on the local on-device bridge", isError = true)
+      return false
+    }
+    if (OpenCodeEngineManager.isEngineAlive()) return true
+    val booted = withContext(Dispatchers.IO) { OpenCodeEngineManager.startBridgeOnlyBlocking(appContext) }
+    if (!booted) {
+      showToast("Could not start local bridge for Agent Swarm", isError = true)
+    }
+    return booted
+  }
+
+  fun refreshSwarmState(silent: Boolean = true) {
+    if (!_uiState.value.isUsingLocalBridge || !OpenCodeEngineManager.isEngineAlive()) {
+      if (!silent) _uiState.update { it.copy(swarmLoading = false) }
+      return
+    }
+    if (!silent) _uiState.update { it.copy(swarmLoading = true) }
+    viewModelScope.launch {
+      runCatching { bridgeClient.getSwarmState() }
+          .onSuccess { snap ->
+            _uiState.update { it.copy(swarm = snap, swarmLoading = false) }
+          }
+          .onFailure { err ->
+            _uiState.update { it.copy(swarmLoading = false) }
+            if (!silent) {
+              showToast("Swarm refresh failed: ${err.message ?: "bridge unavailable"}", isError = true)
+            }
+          }
+    }
+  }
+
+  fun dispatchSwarmTask(
+      title: String,
+      goal: String,
+      commands: List<String> = emptyList(),
+      autoMatchPlaybook: Boolean = true,
+      maxRetries: Int = 5,
+      wakeOnDeadEnd: Boolean = true,
+      wakeOnComplete: Boolean = false,
+      sessionTarget: AgentClockSessionTarget = AgentClockSessionTarget.SAME_SESSION,
+      sessionTitle: String = "",
+  ) {
+    val cleanGoal = goal.trim()
+    val cleanTitle = title.trim().ifBlank { cleanGoal.take(64) }
+    val cleanCmds = commands.map { it.trim() }.filter { it.isNotEmpty() }
+    if (cleanGoal.isEmpty() && cleanCmds.isEmpty()) {
+      showToast("Enter a goal or command for the Swarm", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      if (!ensureBridgeReadyForSwarm()) return@launch
+      val ws = _uiState.value.activeWorkspacePath.ifBlank { RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath }
+      runCatching {
+        bridgeClient.dispatchSwarmTask(
+            title = cleanTitle.ifBlank { cleanCmds.firstOrNull()?.take(48) ?: "Swarm Task" },
+            goal = cleanGoal.ifBlank { cleanTitle },
+            dir = ws,
+            commands = cleanCmds,
+            autoMatchPlaybook = autoMatchPlaybook,
+            maxRetries = maxRetries.coerceIn(1, 10),
+            wakeOnDeadEnd = wakeOnDeadEnd,
+            wakeOnComplete = wakeOnComplete,
+            sessionTarget = sessionTarget.wireValue,
+            sessionTitle = sessionTitle.trim(),
+        )
+      }.onSuccess { task ->
+        OpenCodeForegroundService.enterLightSleep(appContext, "Swarm: ${task.title}")
+        showToast("Swarm bot queued: ${task.title}")
+        refreshSwarmState(silent = true)
+      }.onFailure { err ->
+        showToast("Swarm dispatch failed: ${err.message ?: "unknown"}", isError = true)
+      }
+    }
+  }
+
+  fun cancelSwarmTask(taskId: String) {
+    if (taskId.isBlank()) return
+    viewModelScope.launch {
+      runCatching { bridgeClient.cancelSwarmTask(taskId) }
+          .onSuccess {
+            showToast("Cancelled Swarm task")
+            refreshSwarmState(silent = true)
+          }
+          .onFailure { err ->
+            showToast("Cancel failed: ${err.message ?: "unknown"}", isError = true)
+          }
+    }
+  }
+
+  fun retrySwarmTask(taskId: String) {
+    if (taskId.isBlank()) return
+    viewModelScope.launch {
+      if (!ensureBridgeReadyForSwarm()) return@launch
+      runCatching { bridgeClient.retrySwarmTask(taskId) }
+          .onSuccess { task ->
+            showToast("Re-queued Swarm task: ${task.title}")
+            refreshSwarmState(silent = true)
+          }
+          .onFailure { err ->
+            showToast("Retry failed: ${err.message ?: "unknown"}", isError = true)
+          }
+    }
+  }
+
+  fun deleteSwarmTask(taskId: String) {
+    if (taskId.isBlank()) return
+    viewModelScope.launch {
+      runCatching { bridgeClient.deleteSwarmTask(taskId) }
+          .onSuccess { refreshSwarmState(silent = true) }
+          .onFailure { err ->
+            showToast("Delete failed: ${err.message ?: "unknown"}", isError = true)
+          }
+    }
+  }
+
+  fun learnSwarmPattern(
+      title: String,
+      triggers: List<String>,
+      commands: List<String>,
+      fixesErrorSignature: String = "",
+      notes: String = "",
+  ) {
+    val cleanCmds = commands.map { it.trim() }.filter { it.isNotEmpty() }
+    if (cleanCmds.isEmpty()) {
+      showToast("Provide at least one command to save to the Playbook", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      if (!ensureBridgeReadyForSwarm()) return@launch
+      runCatching {
+        bridgeClient.learnSwarm(
+            kind = "do",
+            title = title.trim().ifBlank { cleanCmds.first().take(48) },
+            triggers = triggers.map { it.trim() }.filter { it.isNotEmpty() },
+            commands = cleanCmds,
+            fixesErrorSignature = fixesErrorSignature.trim(),
+            reason = notes.trim(),
+            source = "manual",
+        )
+      }.onSuccess {
+        showToast("Saved DO pattern to Swarm Playbook")
+        refreshSwarmState(silent = true)
+      }.onFailure { err ->
+        showToast("Could not save pattern: ${err.message ?: "unknown"}", isError = true)
+      }
+    }
+  }
+
+  fun learnSwarmAvoidRule(commandPattern: String, errorSignature: String = "", reason: String = "") {
+    val cleanCmd = commandPattern.trim()
+    if (cleanCmd.isEmpty()) {
+      showToast("Enter a command pattern to avoid", isError = true)
+      return
+    }
+    viewModelScope.launch {
+      if (!ensureBridgeReadyForSwarm()) return@launch
+      runCatching {
+        bridgeClient.learnSwarm(
+            kind = "dont",
+            command = cleanCmd,
+            errorSignature = errorSignature.trim(),
+            reason = reason.trim().ifBlank { "Marked Do-Not-Do by user" },
+            source = "manual",
+        )
+      }.onSuccess {
+        showToast("Added DON'T avoid rule")
+        refreshSwarmState(silent = true)
+      }.onFailure { err ->
+        showToast("Could not save avoid rule: ${err.message ?: "unknown"}", isError = true)
+      }
+    }
+  }
+
+  fun deleteSwarmPlaybookEntry(id: String) {
+    if (id.isBlank()) return
+    viewModelScope.launch {
+      runCatching { bridgeClient.deleteSwarmPlaybookEntry(id) }
+          .onSuccess {
+            showToast("Removed Swarm rule")
+            refreshSwarmState(silent = true)
+          }
+          .onFailure { err ->
+            showToast("Remove failed: ${err.message ?: "unknown"}", isError = true)
+          }
+    }
+  }
+
+  fun clearSwarmNotes() {
+    viewModelScope.launch {
+      runCatching { bridgeClient.clearSwarmNotes() }
+          .onSuccess {
+            showToast("Cleared Swarm notebook")
+            refreshSwarmState(silent = true)
+          }
+          .onFailure { err ->
+            showToast("Clear failed: ${err.message ?: "unknown"}", isError = true)
+          }
+    }
+  }
+
+  fun setSwarmConfig(workerCount: Int? = null, autoLearnEnabled: Boolean? = null) {
+    viewModelScope.launch {
+      if (!ensureBridgeReadyForSwarm()) return@launch
+      runCatching { bridgeClient.setSwarmConfig(workerCount = workerCount, autoLearnEnabled = autoLearnEnabled) }
+          .onSuccess { snap ->
+            _uiState.update { it.copy(swarm = snap) }
+            if (workerCount != null) {
+              showToast("Swarm pool set to ${snap.workerCount} bot(s)")
+            }
+          }
+          .onFailure { err ->
+            showToast("Swarm config update failed: ${err.message ?: "unknown"}", isError = true)
+          }
+    }
+  }
+
+  fun wakeAiWithSwarmTask(task: SwarmTask) {
+    val prompt = task.buildAiReportPrompt()
+    closePanel()
+    sendPrompt(overrideText = prompt)
+  }
+
+  private suspend fun observeOpenCodeMessagesForSwarm() {
+    if (!_uiState.value.isUsingLocalBridge || !OpenCodeEngineManager.isEngineAlive()) return
+    if (!_uiState.value.swarm.autoLearnEnabled) return
+    val observations = OpenCodeSwarmObserver.extractFromMessages(_uiState.value.messages)
+    var learnedAny = false
+    for (obs in observations) {
+      if (!observedSwarmKeys.add(obs.observationKey)) continue
+      runCatching {
+        bridgeClient.learnSwarm(
+            kind = "observe",
+            goal = obs.goal,
+            command = obs.command,
+            output = obs.output,
+            isError = obs.isError,
+            durationMs = obs.durationMs,
+            source = "ai_recorded",
+        )
+        learnedAny = true
+      }
+    }
+    if (learnedAny) {
+      refreshSwarmState(silent = true)
     }
   }
 

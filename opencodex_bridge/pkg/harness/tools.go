@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"opencodex-bridge/pkg/swarm"
 	"opencodex-bridge/pkg/workspace"
 )
 
@@ -207,6 +208,51 @@ func toolDefinitions() []toolSpec {
 				"required": []string{"action"},
 			},
 		},
+		{
+			Name: "swarm_dispatch",
+			Description: "Delegate one task to the local Agent Swarm multi-bot pool so bots execute, take notes, auto-adjust on failures, and self-learn at $0 AI cost while you sleep. " +
+				"Only wakes you up if all retries and adjustments hit a true dead end (sending you every attempt and bot note). " +
+				"You may omit commands and pass only a plain-English goal to reuse previously learned Playbook patterns automatically.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":            map[string]any{"type": "string", "description": "Short human-readable task title"},
+					"goal":             map[string]any{"type": "string", "description": "Plain-English task goal (auto-matched against learned Playbook)"},
+					"commands":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional ordered list of primary + fallback shell commands"},
+					"max_retries":      map[string]any{"type": "integer", "description": "Max attempts before dead-end escalation (default 5, max 10)"},
+					"wake_on_dead_end": map[string]any{"type": "boolean", "description": "Wake AI with full bot notes if task hits dead end (default true)"},
+					"wake_on_complete": map[string]any{"type": "boolean", "description": "Also wake AI on success (default false to minimize AI cost)"},
+					"session_target":   map[string]any{"type": "string", "description": "same_session (default) | new_session"},
+					"session_title":    map[string]any{"type": "string", "description": "Optional session name when session_target=new_session"},
+				},
+				"required": []string{"goal"},
+			},
+		},
+		{
+			Name:        "swarm_status",
+			Description: "Inspect the Agent Swarm Engine: live worker bots, active/completed/dead-end tasks with attempt notes, learned DO Playbook patterns, DON'T avoid rules, and AI cost savings.",
+			Schema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			Name: "swarm_learn",
+			Description: "Teach the Agent Swarm Engine a working DO pattern (for plain-English future reuse or error recovery), a DO-NOT-DO anti-pattern to skip, or a technical field note.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"kind":                  map[string]any{"type": "string", "description": "do | dont | note"},
+					"title":                 map[string]any{"type": "string", "description": "Short pattern or note title"},
+					"triggers":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Plain-English keywords that should trigger this pattern"},
+					"command":               map[string]any{"type": "string", "description": "Shell command to learn (do) or block (dont)"},
+					"fixes_error_signature": map[string]any{"type": "string", "description": "Optional error signature this DO pattern fixes (e.g., permission_denied, missing_dependency)"},
+					"error_signature":       map[string]any{"type": "string", "description": "Optional error signature for a DON'T rule"},
+					"reason":                map[string]any{"type": "string", "description": "Why this works, why to avoid it, or note content"},
+				},
+				"required": []string{"kind"},
+			},
+		},
 	}
 }
 
@@ -234,6 +280,20 @@ func (in toolInput) intVal(key string) int {
 func (in toolInput) boolVal(key string) bool {
 	v, _ := in[key].(bool)
 	return v
+}
+
+func (in toolInput) strSlice(key string) []string {
+	arr, ok := in[key].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
 }
 
 // runTool executes one tool call inside the jail and returns the text that
@@ -266,6 +326,12 @@ func (s *Service) runToolWithControl(ctx context.Context, wsRoot string, name st
 		return s.toolAgentClockSchedule(input)
 	case "background_job":
 		return s.toolBackgroundJob(wsRoot, input)
+	case "swarm_dispatch":
+		return s.toolSwarmDispatch(wsRoot, input), nil
+	case "swarm_status":
+		return s.toolSwarmStatus(), nil
+	case "swarm_learn":
+		return s.toolSwarmLearn(input), nil
 	default:
 		return fmt.Sprintf("Error: unknown tool %q", name), nil
 	}
@@ -424,6 +490,83 @@ func (s *Service) toolBackgroundJob(wsRoot string, in toolInput) (string, *works
 	default:
 		return fmt.Sprintf("Error: unknown background_job action %q (use start|status|list|kill)", action), nil
 	}
+}
+
+func (s *Service) toolSwarmDispatch(wsRoot string, in toolInput) string {
+	if s.Swarm == nil {
+		return "Error: Agent Swarm Engine is unavailable in this bridge instance"
+	}
+	wakeDead := true
+	if raw, exists := in["wake_on_dead_end"]; exists {
+		if b, ok := raw.(bool); ok {
+			wakeDead = b
+		}
+	}
+	task, err := s.Swarm.DispatchTask(swarm.DispatchTaskRequest{
+		Title:          strings.TrimSpace(in.str("title")),
+		Goal:           strings.TrimSpace(in.str("goal")),
+		Dir:            wsRoot,
+		Commands:       in.strSlice("commands"),
+		MaxRetries:     in.intVal("max_retries"),
+		WakeOnDeadEnd:  &wakeDead,
+		WakeOnComplete: in.boolVal("wake_on_complete"),
+		SessionTarget:  strings.TrimSpace(in.str("session_target")),
+		SessionTitle:   strings.TrimSpace(in.str("session_title")),
+	})
+	if err != nil {
+		return "Error: " + err.Error()
+	}
+	return fmt.Sprintf("Dispatched Swarm task %s (%q) to multi-bot pool (max_retries=%d, wake_on_dead_end=%v, wake_on_complete=%v). Bots will execute, take notes, auto-adjust on failures, and wake you only if they hit a dead end.", task.ID, task.Title, task.MaxRetries, task.WakeOnDeadEnd, task.WakeOnComplete)
+}
+
+func (s *Service) toolSwarmStatus() string {
+	if s.Swarm == nil {
+		return "Error: Agent Swarm Engine is unavailable"
+	}
+	snap := s.Swarm.Snapshot()
+	var b strings.Builder
+	fmt.Fprintf(&b, "Agent Swarm (%d bots, auto_learn=%v) | completed=%d recoveries=%d dead_ends=%d playbook=%d avoid=%d est_ai_calls_saved=%d\n",
+		snap.WorkerCount, snap.AutoLearnEnabled, snap.Metrics.TotalTasksCompleted, snap.Metrics.TotalAutoRecoveries,
+		snap.Metrics.TotalDeadEnds, len(snap.Playbook), len(snap.AvoidRules), snap.Metrics.EstimatedAiCallsSaved)
+	for _, w := range snap.Workers {
+		fmt.Fprintf(&b, "- %s [%s] done=%d fail=%d", w.Name, w.Status, w.CompletedCount, w.FailedCount)
+		if w.CurrentTaskTitle != "" {
+			fmt.Fprintf(&b, " task=%q", w.CurrentTaskTitle)
+		}
+		b.WriteString("\n")
+	}
+	if len(snap.Tasks) > 0 {
+		b.WriteString("\nRecent tasks:\n")
+		limit := len(snap.Tasks)
+		if limit > 8 {
+			limit = 8
+		}
+		for i := 0; i < limit; i++ {
+			t := snap.Tasks[i]
+			fmt.Fprintf(&b, "- %s [%s] %q (attempts=%d): %s\n", t.ID, t.Status, t.Title, len(t.Attempts), t.FinalNote)
+		}
+	}
+	return b.String()
+}
+
+func (s *Service) toolSwarmLearn(in toolInput) string {
+	if s.Swarm == nil {
+		return "Error: Agent Swarm Engine is unavailable"
+	}
+	err := s.Swarm.Learn(swarm.LearnRequest{
+		Kind:                strings.TrimSpace(in.str("kind")),
+		Title:               strings.TrimSpace(in.str("title")),
+		Triggers:            in.strSlice("triggers"),
+		Command:             strings.TrimSpace(in.str("command")),
+		FixesErrorSignature: strings.TrimSpace(in.str("fixes_error_signature")),
+		ErrorSignature:      strings.TrimSpace(in.str("error_signature")),
+		Reason:              strings.TrimSpace(in.str("reason")),
+		Source:              "ai_recorded",
+	})
+	if err != nil {
+		return "Error: " + err.Error()
+	}
+	return "Saved learning entry into Agent Swarm Engine Playbook/Notebook."
 }
 
 // jsonish is the model-supplied tool input before normalization.

@@ -139,6 +139,77 @@ func runCtlCLI(args []string) int {
 			return 2
 		}
 		return postCtlJSON(baseURL+"/api/bridge/jobs/kill", token, map[string]any{"id": *id})
+	case "swarm-add":
+		fs := flag.NewFlagSet("swarm-add", flag.ContinueOnError)
+		title := fs.String("title", "", "short task title")
+		goal := fs.String("goal", "", "plain-English task goal (auto-matches learned Playbook)")
+		cmdStr := fs.String("cmd", "", "optional primary shell command")
+		altStr := fs.String("alt", "", "optional fallback commands separated by ;;")
+		dir := fs.String("dir", "", "optional workspace directory")
+		retries := fs.Int("retries", 5, "max retry attempts (1..10)")
+		wakeComplete := fs.Bool("wake-on-complete", false, "also wake AI when bots succeed (off by default to save AI cost)")
+		sessionTarget := fs.String("session", "same_session", "same_session | new_session")
+		sessionTitle := fs.String("session-title", "", "optional custom title when --session new_session")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		var cmds []string
+		if strings.TrimSpace(*cmdStr) != "" {
+			cmds = append(cmds, strings.TrimSpace(*cmdStr))
+		}
+		if strings.TrimSpace(*altStr) != "" {
+			for _, part := range strings.Split(*altStr, ";;") {
+				if p := strings.TrimSpace(part); p != "" {
+					cmds = append(cmds, p)
+				}
+			}
+		}
+		if strings.TrimSpace(*goal) == "" && len(cmds) == 0 {
+			fmt.Fprintln(os.Stderr, "ocodex-ctl swarm-add: --goal or --cmd is required")
+			return 2
+		}
+		return postCtlJSON(baseURL+"/api/bridge/swarm/tasks", token, map[string]any{
+			"title":          *title,
+			"goal":           *goal,
+			"dir":            *dir,
+			"commands":       cmds,
+			"maxRetries":     *retries,
+			"wakeOnComplete": *wakeComplete,
+			"sessionTarget":  *sessionTarget,
+			"sessionTitle":   *sessionTitle,
+		})
+	case "swarm-status":
+		respBody, code := doCtlHTTP("GET", baseURL+"/api/bridge/swarm/state", token, nil)
+		fmt.Println(respBody)
+		return code
+	case "swarm-learn":
+		fs := flag.NewFlagSet("swarm-learn", flag.ContinueOnError)
+		kind := fs.String("type", "do", "do | dont | note")
+		title := fs.String("title", "", "pattern or note title")
+		trigger := fs.String("trigger", "", "comma-separated plain-English keywords")
+		cmdStr := fs.String("cmd", "", "shell command to learn or avoid")
+		fixesErr := fs.String("fixes-error", "", "optional error signature this pattern fixes")
+		errSig := fs.String("error", "", "optional error signature for avoid rule")
+		reason := fs.String("reason", "", "explanation or note body")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		var triggers []string
+		for _, part := range strings.Split(*trigger, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				triggers = append(triggers, p)
+			}
+		}
+		return postCtlJSON(baseURL+"/api/bridge/swarm/learn", token, map[string]any{
+			"kind":                *kind,
+			"title":               *title,
+			"triggers":            triggers,
+			"command":             *cmdStr,
+			"fixesErrorSignature": *fixesErr,
+			"errorSignature":      *errSig,
+			"reason":              *reason,
+			"source":              "ai_recorded",
+		})
 	default:
 		fmt.Fprintf(os.Stderr, "ocodex-ctl: unknown subcommand %q\n", sub)
 		printCtlUsage()
@@ -147,13 +218,16 @@ func runCtlCLI(args []string) int {
 }
 
 func printCtlUsage() {
-	fmt.Println(`ocodex-ctl — OpencodeX app control, Agent Clock & background job CLI
+	fmt.Println(`ocodex-ctl — OpencodeX app control, Agent Clock, background jobs & Agent Swarm CLI
 Usage:
-  ocodex-ctl close     --reason "Task finished" [--mode full|minimize]
-  ocodex-ctl clock     --delay 10 --prompt "Check CI build" [--label "CI"] [--mode deep_sleep|light_sleep] [--session same_session|new_session] [--session-title "Nightly Audit"]
-  ocodex-ctl job-start --cmd "make test" [--wake-prompt "Inspect test output"] [--label "Tests"] [--session same_session|new_session] [--session-title "Test Run"]
+  ocodex-ctl close        --reason "Task finished" [--mode full|minimize]
+  ocodex-ctl clock        --delay 10 --prompt "Check CI build" [--label "CI"] [--mode deep_sleep|light_sleep] [--session same_session|new_session] [--session-title "Nightly Audit"]
+  ocodex-ctl job-start    --cmd "make test" [--wake-prompt "Inspect test output"] [--label "Tests"] [--session same_session|new_session] [--session-title "Test Run"]
   ocodex-ctl job-list
-  ocodex-ctl job-kill  --id <job_id>`)
+  ocodex-ctl job-kill     --id <job_id>
+  ocodex-ctl swarm-add    --title "Run tests" --goal "run project tests" [--cmd "pytest -q"] [--alt "python -m pytest"] [--retries 5] [--wake-on-complete]
+  ocodex-ctl swarm-status
+  ocodex-ctl swarm-learn  --type do|dont|note --title "..." [--trigger "test,build"] --cmd "..." [--fixes-error "missing_dependency"] [--reason "..."]`)
 }
 
 func postCtlJSON(url, token string, body map[string]any) int {

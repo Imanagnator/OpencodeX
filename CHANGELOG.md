@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [5.0.0] - 2026-12-13
+
+Agent Swarm Engine: Local Multi-Bot Autonomous Execution, Self-Healing Pattern Recovery, Always-Learning DO Playbook & DON'T Avoid Rules, Passive AI Technical Recording, and Dead-End AI Escalation.
+
+### Added
+- **On-Device Agent Swarm Engine (`opencodex_bridge/pkg/swarm/`):**
+  - Runs a configurable concurrent pool of local worker bots (`Bot-1..Bot-6`, default 3) executing jailed workspace tasks in parallel at **$0 AI token cost**.
+  - **Self-Healing & Pattern Adjustment Loop:** When a command fails, bots classify the error signature (`permission_denied`, `missing_dependency`, `git_divergence`, `network_error`, `timeout`, `command_not_found`, etc.), log detailed technical notes, automatically adjust using learned Error-to-Fix rules or deterministic recoveries (e.g. `chmod +x`, `go mod tidy`, `git fetch --prune && git pull --rebase`, backoff retry) and fallback commands, and retry until the task succeeds.
+  - **True Dead-End AI Wake Escalation:** Bots only wake up the AI via `swarm_dead_end` + Agent Clock when every available pattern and recovery has been exhausted, delivering a structured **Dead-End Field Report** of every attempt, command, exit code, error signature, output tail, and bot note so the AI never repeats failed work.
+  - **Always-Learning DO Playbook & DON'T Avoid Rules:** Persisted atomically to `$HOME/.opencodex/swarm_state_v1.json` with automatic secret/token redaction and destructive-command filtering.
+    - **Plain-English Reuse:** Future tasks can be dispatched with plain-English goals alone; bots automatically score and execute matching Playbook patterns.
+    - **Auto-Record Technical AI Executions:** Passively observes real `bash` tool executions from both **BYOAK Harness** (directly inside the Go bridge) and **OpenCode** (via `OpenCodeSwarmObserver` on Android), automatically capturing working commands into the DO Playbook, linking error-to-fix recoveries, and recording repeated failures as DON'T Avoid Rules.
+- **Native AI Swarm Tools & CLI:**
+  - Added native BYOAK Harness tools: `swarm_dispatch`, `swarm_status`, and `swarm_learn`.
+  - Added `ocodex-ctl swarm-add`, `ocodex-ctl swarm-status`, and `ocodex-ctl swarm-learn` subcommands and updated OpenCode's auto-generated `AGENTS.md`.
+- **Android Agent Swarm Command Center (`AgentSwarmPanel`):**
+  - New top-bar Swarm hub button with live active-bot (green) and dead-end alert (red) indicators.
+  - 4-tab slide-over workspace panel: **Swarm** (AI calls saved telemetry, 1–6 bot scaler, auto-learn toggle, live worker cards, plain-English/command dispatcher, expandable attempt timelines with Retry / Stop / Send to AI), **DO Playbook** (source badges, success rates, 1-tap Run with Bot, + Teach DO), **DON'T Avoid** (blocked anti-patterns + Unblock), and **Notes** (chronological Swarm Field Notebook).
+
 ## [4.9.1] - 2026-12-13
 
 Critical Microsoft Edge Neural TTS protocol fix (Sec-MS-GEC v2) + reliability and background wake-up fixes.
