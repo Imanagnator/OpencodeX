@@ -1,9 +1,9 @@
 {
   "project": "OpencodeX",
-  "version": "4.6.0",
-  "versionCode": 20,
-  "tag": "v4.6.0",
-  "commit": "a3f169c",
+  "version": "4.7.0",
+  "versionCode": 21,
+  "tag": "v4.7.0",
+  "commit": "816048bc9e95651fdd08dfa264141aa5b0b8f1f2",
   "updatedAt": "2026-12-12",
   "features": [
     {
@@ -337,8 +337,28 @@
       "area": "bridge",
       "since": "4.6.0",
       "summary": "/api/bridge/health returns {ok:true} only (no runtime fingerprint)"
+    },
+    {
+      "area": "files",
+      "since": "4.7.0",
+      "summary": "Zero-permission SAF single-file & folder/workspace ZIP download (/api/bridge/fs/zip + local jail fallback)"
+    },
+    {
+      "area": "autonomy",
+      "since": "4.7.0",
+      "summary": "Opt-in AI app-close capacity (close_app tool + ocodex-ctl close) with 5-second cancellable countdown banner"
+    },
+    {
+      "area": "agent-clock",
+      "since": "4.7.0",
+      "summary": "Two-mode Agent Clock: Deep Sleep (AlarmManager.setAlarmClock + full close + lock-screen wake) & Light Sleep (ForegroundService + detached bridge background jobs)"
+    },
+    {
+      "area": "security",
+      "since": "4.7.0",
+      "summary": "Scoped OCODEX_CONTROL_TOKEN isolates OpenCode ocodex-ctl from BRIDGE_AUTH_TOKEN; autonomous wake chain cap (1x-10x)"
     }
   ],
   "lastUpdated": "2026-12-12",
-  "currentVersion": "4.5.2"
+  "currentVersion": "4.7.0"
 }
