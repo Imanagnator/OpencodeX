@@ -618,10 +618,24 @@ class BridgeWorkspaceClient(
         )
       }
 
-  suspend fun gitClone(url: String, name: String = "", timeoutMs: Int = 600_000): GitCloneResult =
+  /**
+   * v5.2.0: `dir` optionally selects the parent folder to clone into (the
+   * current chat's directory). Blank = the bridge's workspace root (unchanged
+   * legacy behavior).
+   */
+  suspend fun gitClone(
+      url: String,
+      name: String = "",
+      timeoutMs: Int = 600_000,
+      dir: String = "",
+  ): GitCloneResult =
       withContext(Dispatchers.IO) {
         val payload =
-            JSONObject().put("url", url).put("name", name).put("timeoutMs", timeoutMs)
+            JSONObject()
+                .put("url", url)
+                .put("name", name)
+                .put("timeoutMs", timeoutMs)
+                .put("dir", dir.trim())
         val body =
             request(
                 "POST",
@@ -930,9 +944,15 @@ class BridgeWorkspaceClient(
             CloudWorkspaceParser.parseStatus(obj.optJSONObject("cloud"))
       }
 
+  /**
+   * v5.2.0: `buildDir` optionally selects the folder the run artifacts are
+   * downloaded under (`<buildDir>/cloud_builds/run_<id>`). Blank = the
+   * bridge's workspace root (unchanged legacy behavior).
+   */
   suspend fun pullCloudWorkspace(
       runId: Long = 0L,
       sourceDir: String = "",
+      buildDir: String = "",
       autoClean: Boolean = false,
   ): Pair<CloudPullResult, CloudWorkspaceStatus> =
       withContext(Dispatchers.IO) {
@@ -940,6 +960,7 @@ class BridgeWorkspaceClient(
             JSONObject()
                 .put("runId", runId)
                 .put("sourceDir", sourceDir.trim())
+                .put("buildDir", buildDir.trim())
                 .put("autoClean", autoClean)
         val body =
             request(

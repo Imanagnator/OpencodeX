@@ -34,6 +34,8 @@ import dev.ocodex.engine.OfflineNeuralVoice
 import dev.ocodex.engine.OfflineTtsCatalogState
 import dev.ocodex.engine.PreparedExportFile
 import dev.ocodex.engine.EngineLogEntry
+import dev.ocodex.engine.ProjectSpace
+import dev.ocodex.engine.ProjectStore
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
 import dev.ocodex.engine.HarnessThreadStore
@@ -124,9 +126,9 @@ data class PendingAppCloseState(
     val blockedBySetting: Boolean = false,
 )
 
-data class WorkspaceFolder(
-    val name: String,
-    val absolutePath: String,
+/** v5.2.0: a Project-space row for the drawer — registry entry plus live folder stats. */
+data class ProjectSummary(
+    val project: ProjectSpace,
     val fileCount: Int,
     val isGitRepo: Boolean,
 )
@@ -232,7 +234,9 @@ data class ChatUiState(
     val pendingPermissions: List<OpenCodePermissionRequest> = emptyList(),
     val pendingForms: List<OpenCodeForm> = emptyList(),
     val commands: List<OpenCodeCommand> = emptyList(),
-    val workspaceFolders: List<WorkspaceFolder> = emptyList(),
+    // v5.2.0: Project spaces — persistent folders each holding exactly one chat.
+    val projects: List<ProjectSummary> = emptyList(),
+    val activeProjectId: String = "",
     val activeWorkspacePath: String = "",
     val composerText: String = "",
     val providerConfig: ProviderConfig = ProviderConfig(),
@@ -281,6 +285,24 @@ data class ChatUiState(
 ) {
   val activeSession: OpenCodeSession?
     get() = sessions.firstOrNull { it.id == activeSessionId }
+
+  /**
+   * v5.2.0: filesystem root of the CURRENT chat. The Files and Git panels are
+   * scoped to exactly this directory — never to a global workspace:
+   * - project chat  → the project folder (full source code, downloadable)
+   * - normal chat    → the session's own scratch folder (everything that chat
+   *                    created; legacy sessions keep their recorded directory)
+   * - BYOAK modes    → the engine default workspace (harness tools write there)
+   * Blank means the chat has no folder yet (fresh chat, nothing sent).
+   */
+  val activeChatRoot: String
+    get() =
+        when {
+          providerConfig.agentMode != AgentMode.OPENCODE -> activeWorkspacePath
+          activeProjectId.isNotBlank() ->
+              projects.firstOrNull { it.project.id == activeProjectId }?.project?.dirPath ?: ""
+          else -> activeSession?.directory?.takeIf { it.isNotBlank() } ?: ""
+        }
 
   /**
    * v4.2.2: the messages the chat thread renders. OpenCode mode (default) shows
@@ -391,6 +413,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   private val clockStore = AgentClockStore(appContext)
   private val harnessThreadStore = HarnessThreadStore(appContext)
+  // v5.2.0: Project-space registry (one folder + one chat per project).
+  private val projectStore = ProjectStore(appContext)
   private val edgeTtsEngine = EdgeTtsEngine(appContext) { msg, isErr -> showToast(msg, isError = isErr) }
 
   private val apiClient =
@@ -459,7 +483,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               },
       )
     }
-    refreshWorkspaceFolders()
+    refreshProjects()
     resolveByoakConfig()
 
     // v4.4.0: load the agent-harness profiles (id, keys, model per agent) and
@@ -591,7 +615,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   fun setDrawerOpen(open: Boolean) {
     _uiState.update { it.copy(drawerOpen = open) }
     if (open) {
-      refreshWorkspaceFolders()
+      refreshProjects()
       if (_uiState.value.isServerConnected) {
         viewModelScope.launch { reloadSessions() }
       }
@@ -608,7 +632,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       }
       ActiveOverlay.SETTINGS -> {
         OpenCodeEngineManager.refreshDiagnostics(appContext)
-        refreshWorkspaceFolders()
+        refreshProjects()
         refreshCustomProviders()
         if (_uiState.value.isServerConnected) {
           viewModelScope.launch { reloadCatalog() }
@@ -646,7 +670,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
     if (thenOpen == ActiveOverlay.SETTINGS) {
       OpenCodeEngineManager.refreshDiagnostics(appContext)
-      refreshWorkspaceFolders()
+      refreshProjects()
       refreshCustomProviders()
       if (_uiState.value.isServerConnected) {
         viewModelScope.launch { reloadCatalog() }
@@ -689,7 +713,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       val reloaded = configStore.load()
       _uiState.update { it.copy(providerConfig = reloaded) }
       OpenCodeEngineManager.refreshDiagnostics(appContext)
-      refreshWorkspaceFolders()
+      refreshProjects()
       if (ok) {
         connectToOpenCodeServer(_uiState.value.activeEndpointUrl, force = true)
         showToast("Setup complete — OpenCode is ready")
@@ -887,7 +911,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
               val wsRoot =
                   File(
-                      _uiState.value.activeWorkspacePath.ifBlank {
+                      // v5.2.0: attachments belong to the current chat's folder.
+                      _uiState.value.activeChatRoot.ifBlank {
                         RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath
                       }
                   )
@@ -1187,8 +1212,21 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private suspend fun reloadSessions(selectFirstIfNone: Boolean = false) {
-    val ws = _uiState.value.activeWorkspacePath
-    val sessions = runCatching { apiClient.listSessions(ws) }.getOrDefault(emptyList())
+    // v5.2.0: chats live in their own directories now (projects + per-chat
+    // scratch folders), so aggregate the engine session list across all of them.
+    val defaultWs = RuntimeEnvironment.defaultWorkspaceDir(appContext).absolutePath
+    val dirs =
+        buildList {
+          add(defaultWs)
+          _uiState.value.projects.forEach { add(it.project.dirPath) }
+        }
+            .distinct()
+    val sessions =
+        dirs.flatMap { dir ->
+              runCatching { apiClient.listSessions(dir) }.getOrDefault(emptyList())
+            }
+            .distinctBy { it.id }
+            .sortedByDescending { it.updatedAtMs }
     // While an Agent Clock wake-up is explicitly resolving its target session,
     // only refresh the sessions list — never overwrite activeSessionId out from under it.
     if (activeClockWakeInProgress) {
@@ -1232,13 +1270,13 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private suspend fun reloadPendingPermissions() {
-    val ws = _uiState.value.activeWorkspacePath
+    val ws = promptScopedDirectory()
     val perms = runCatching { apiClient.listPendingPermissions(ws) }.getOrDefault(emptyList())
     _uiState.update { it.copy(pendingPermissions = perms) }
   }
 
   private suspend fun reloadPendingForms() {
-    val ws = _uiState.value.activeWorkspacePath
+    val ws = promptScopedDirectory()
     val forms = runCatching { apiClient.listPendingForms(ws) }.getOrDefault(emptyList())
     _uiState.update { it.copy(pendingForms = forms) }
   }
@@ -1298,7 +1336,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         val state = _uiState.value
         val created =
             apiClient.createSession(
-                directory = state.activeWorkspacePath,
+                // v5.2.0: a new chat is a NORMAL chat — it gets its own scratch
+                // folder, never a shared workspace.
+                directory = withContext(Dispatchers.IO) { newChatDirectory() },
                 agentId = state.selectedAgentId,
                 modelRef = state.selectedModelRef,
             )
@@ -1306,6 +1346,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           it.copy(
               sessions = listOf(created) + it.sessions.filterNot { s -> s.id == created.id },
               activeSessionId = created.id,
+              activeProjectId = "",
               messages = emptyList(),
               sessionDiffs = emptyList(),
               isSessionBusy = false,
@@ -1321,9 +1362,15 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun selectSession(sessionId: String) {
     val chosen = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+    // v5.2.0: if this chat belongs to a Project, mark the project active so the
+    // Files/Git panels scope to the project folder; otherwise clear it.
+    val owningProjectId =
+        _uiState.value.projects.firstOrNull { it.project.sessionId == sessionId }?.project?.id
+            ?: ""
     _uiState.update {
       it.copy(
           activeSessionId = sessionId,
+          activeProjectId = owningProjectId,
           selectedAgentId = chosen?.agentId ?: it.selectedAgentId,
           selectedModelRef = chosen?.modelRef ?: it.selectedModelRef,
           isSessionBusy = chosen?.isBusy ?: false,
@@ -1334,12 +1381,26 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       reloadMessages(sessionId)
       reloadPendingPermissions()
     }
+    // The Files panel follows the chat: re-scope it to the selected chat's dir.
+    if (_uiState.value.activePanel == ActivePanel.FILES) {
+      val root = _uiState.value.activeChatRoot
+      if (root.isNotBlank()) {
+        _uiState.update { it.copy(files = FilesPanelState(currentDir = root)) }
+        browseFiles(root)
+      }
+    }
   }
 
   fun deleteSession(sessionId: String) {
     viewModelScope.launch {
       try {
+        // v5.2.0: capture the session before removal so its scratch folder can
+        // be pruned if the chat never created anything in it.
+        val removed = _uiState.value.sessions.firstOrNull { it.id == sessionId }
         apiClient.deleteSession(sessionId)
+        // If the deleted chat belonged to a project, unbind the project chat.
+        projectStore.clearSessionFor(sessionId)
+        refreshProjects()
         val remaining = _uiState.value.sessions.filterNot { it.id == sessionId }
         val nextActive =
             if (_uiState.value.activeSessionId == sessionId) remaining.firstOrNull()?.id
@@ -1348,12 +1409,39 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           it.copy(
               sessions = remaining,
               activeSessionId = nextActive,
+              activeProjectId =
+                  when {
+                    _uiState.value.activeProjectId.isBlank() -> ""
+                    _uiState.value.projects.any { p -> p.project.sessionId == nextActive } ->
+                        _uiState.value.activeProjectId
+                    else ->
+                        _uiState.value.projects
+                            .firstOrNull { p -> p.project.sessionId.isNotBlank() &&
+                                remaining.any { s -> s.id == p.project.sessionId } }
+                            ?.project?.id
+                            ?: ""
+                  },
               messages = if (nextActive == null) emptyList() else it.messages,
               isSessionBusy = false,
           )
         }
         if (nextActive != null) {
           reloadMessages(nextActive)
+        }
+        // Prune the chat's own scratch folder ONLY if it is completely empty —
+        // anything the chat created is user data and stays on disk.
+        removed?.directory?.takeIf { it.isNotBlank() }?.let { dirPath ->
+          withContext(Dispatchers.IO) {
+            val sessionsRoot =
+                RuntimeEnvironment.chatSessionsRootDir(appContext).canonicalPath
+            val dir = File(dirPath)
+            val inside =
+                runCatching { dir.canonicalPath.startsWith(sessionsRoot + File.separator) }
+                    .getOrDefault(false)
+            if (inside && dir.isDirectory && dir.listFiles()?.isEmpty() == true) {
+              dir.delete()
+            }
+          }
         }
         showToast("Conversation deleted")
       } catch (e: Exception) {
@@ -1431,7 +1519,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
               isSessionBusy = true,
           )
         }
-        apiClient.sendPrompt(sessionId, text, _uiState.value.activeWorkspacePath)
+        apiClient.sendPrompt(sessionId, text, promptScopedDirectory())
         delay(350)
         reloadMessages(sessionId)
       } catch (e: Exception) {
@@ -1443,7 +1531,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         // the prompt twice. Only restore it when the engine really rejected it.
         val delivered =
             runCatching {
-              apiClient.listSessions(_uiState.value.activeWorkspacePath)
+              apiClient.listSessions(promptScopedDirectory())
                   .any { it.id == sessionId && it.isBusy }
             }.getOrDefault(false)
         if (delivered) {
@@ -1468,7 +1556,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     state.activeSessionId?.let { return it }
     val created =
         apiClient.createSession(
-            directory = state.activeWorkspacePath,
+            directory = withContext(Dispatchers.IO) { newChatDirectory() },
             agentId = state.selectedAgentId,
             modelRef = state.selectedModelRef,
         )
@@ -1476,6 +1564,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       it.copy(
           sessions = listOf(created) + it.sessions,
           activeSessionId = created.id,
+          activeProjectId = "",
       )
     }
     return created.id
@@ -2549,83 +2638,211 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  // ---- App-Private Workspace Folders ----
+  // ---- Project Spaces (v5.2.0) ----
+  //
+  // A project = one persistent named folder + exactly ONE engine chat bound to
+  // it. The folder IS the source code of that project (downloadable as a zip);
+  // the Files and Git panels of the project chat are scoped to it. The global
+  // "Main Workspace" concept is gone — normal chats get a private scratch
+  // folder per session instead.
 
-  fun refreshWorkspaceFolders() {
+  fun refreshProjects() {
     viewModelScope.launch {
-      val folders =
+      val rows =
           withContext(Dispatchers.IO) {
-            val root = RuntimeEnvironment.defaultWorkspaceDir(appContext).apply { mkdirs() }
-            val result = mutableListOf<WorkspaceFolder>()
-            result += folderSummary("Main Workspace", root)
-            root.listFiles()
-                ?.filter { it.isDirectory && !it.name.startsWith(".") }
-                ?.sortedBy { it.name.lowercase() }
-                ?.forEach { child -> result += folderSummary(child.name, child) }
-            result
+            projectStore.load().map { p ->
+              val dir = File(p.dirPath)
+              val entries = dir.listFiles()?.filterNot { it.name.startsWith(".") }.orEmpty()
+              ProjectSummary(
+                  project = p,
+                  fileCount = entries.size,
+                  isGitRepo = File(dir, ".git").exists(),
+              )
+            }
           }
-      _uiState.update { it.copy(workspaceFolders = folders) }
+      _uiState.update { st ->
+        st.copy(
+            projects = rows,
+            // Drop a stale selection (project removed on another run).
+            activeProjectId =
+                if (rows.any { it.project.id == st.activeProjectId }) st.activeProjectId else "",
+        )
+      }
     }
   }
 
-  private fun folderSummary(displayName: String, dir: File): WorkspaceFolder {
-    val entries = dir.listFiles()?.filterNot { it.name.startsWith(".") }.orEmpty()
-    return WorkspaceFolder(
-        name = displayName,
-        absolutePath = dir.absolutePath,
-        fileCount = entries.size,
-        isGitRepo = File(dir, ".git").exists(),
-    )
-  }
-
-  fun createWorkspaceFolder(folderName: String) {
-    val clean = folderName.trim().replace(Regex("[^A-Za-z0-9._-]"), "-")
+  fun createProject(rawName: String) {
+    val clean = ProjectStore.sanitizeProjectName(rawName)
     if (clean.isEmpty()) {
-      showToast("Enter a folder name", isError = true)
+      showToast("Enter a project name", isError = true)
+      return
+    }
+    if (_uiState.value.projects.any { it.project.name == clean }) {
+      showToast("A project named \"$clean\" already exists", isError = true)
       return
     }
     viewModelScope.launch {
       val dir =
           withContext(Dispatchers.IO) {
-            val root = RuntimeEnvironment.defaultWorkspaceDir(appContext).apply { mkdirs() }
-            val target = File(root, clean).apply { mkdirs() }
-            File(target, "README.md").takeIf { !it.exists() }?.writeText("# $clean\n")
+            val root = RuntimeEnvironment.projectsRootDir(appContext)
+            // Two projects can never share one folder: suffix -2, -3, … if needed.
+            var target = File(root, clean)
+            var n = 2
+            while (target.exists()) {
+              target = File(root, "$clean-$n")
+              n++
+            }
+            target.mkdirs()
+            File(target, "README.md").takeIf { !it.exists() }?.writeText("# ${target.name}\n")
             target
           }
-      selectWorkspaceFolder(dir.absolutePath)
-      refreshWorkspaceFolders()
-      showToast("Created workspace $clean")
+      val project =
+          ProjectSpace(
+              id = "prj_${System.currentTimeMillis()}",
+              name = dir.name,
+              dirPath = dir.absolutePath,
+              sessionId = "",
+              createdAtMs = System.currentTimeMillis(),
+          )
+      projectStore.add(project)
+      refreshProjects()
+      selectProject(project.id)
+      showToast("Project \"${dir.name}\" created")
     }
   }
 
-  fun selectWorkspaceFolder(path: String) {
-    configStore.setActiveWorkspace(path)
+  /** Selects the project and opens (or lazily creates) its one chat. */
+  fun selectProject(projectId: String) {
+    // The registry is the source of truth — right after createProject() the
+    // async refresh may not have landed in the UI state yet.
+    val project =
+        _uiState.value.projects.firstOrNull { it.project.id == projectId }?.project
+            ?: projectStore.load().firstOrNull { it.id == projectId }
+            ?: return
+    val connected =
+        _uiState.value.isServerConnected &&
+            _uiState.value.providerConfig.agentMode == AgentMode.OPENCODE
+    if (project.sessionId.isBlank() && connected) {
+      viewModelScope.launch {
+        try {
+          val created =
+              apiClient.createSession(
+                  directory = project.dirPath,
+                  agentId = _uiState.value.selectedAgentId,
+                  modelRef = _uiState.value.selectedModelRef,
+              )
+          projectStore.updateSessionId(project.id, created.id)
+          refreshProjects()
+          activateProjectChat(project.copy(sessionId = created.id), created.id)
+        } catch (e: Exception) {
+          showToast(
+              "Could not create the project chat: ${e.message ?: "unknown error"}",
+              isError = true,
+          )
+          activateProjectChat(project, "")
+        }
+      }
+      return
+    }
+    if (project.sessionId.isBlank()) {
+      when {
+        _uiState.value.providerConfig.agentMode != AgentMode.OPENCODE ->
+            showToast(
+                "Project chats run on the OpenCode engine — switch the agent mode to use this chat",
+                isError = true,
+            )
+        else -> showToast("Engine is offline — the project chat starts when the engine connects")
+      }
+    }
+    activateProjectChat(project, project.sessionId)
+  }
+
+  private fun activateProjectChat(project: ProjectSpace, sessionId: String?) {
+    val root = project.dirPath
     _uiState.update {
       it.copy(
-          activeWorkspacePath = path,
-          activeSessionId = null,
+          activeProjectId = project.id,
+          activeSessionId = sessionId?.takeIf { id -> id.isNotBlank() },
           messages = emptyList(),
           sessionDiffs = emptyList(),
           ingestedFiles = emptyList(),
-          files = FilesPanelState(currentDir = path),
+          files = FilesPanelState(currentDir = root),
           git = GitPanelState(),
+          drawerOpen = false,
       )
     }
-    OpenCodeEngineManager.refreshDiagnostics(appContext)
-    if (_uiState.value.activePanel == ActivePanel.GIT) {
-      refreshGitData()
-    }
-    if (_uiState.value.activePanel == ActivePanel.FILES) {
-      browseFiles(path)
-    }
-    if (_uiState.value.isServerConnected) {
+    if (!sessionId.isNullOrBlank()) {
       viewModelScope.launch {
-        reloadCatalog()
-        reloadSessions(selectFirstIfNone = true)
+        reloadMessages(sessionId)
         reloadPendingPermissions()
       }
     }
+    if (_uiState.value.activePanel == ActivePanel.FILES && root.isNotBlank()) {
+      browseFiles(root)
+    }
+    if (_uiState.value.activePanel == ActivePanel.GIT) {
+      refreshGitData()
+    }
   }
+
+  /**
+   * Removes a project chat from the engine and the registry. The project
+   * folder and its files are NEVER deleted from disk — the user's source code
+   * stays downloadable and the folder can be re-registered later.
+   */
+  fun deleteProject(projectId: String) {
+    val project =
+        _uiState.value.projects.firstOrNull { it.project.id == projectId }?.project ?: return
+    viewModelScope.launch {
+      if (project.sessionId.isNotBlank()) {
+        runCatching { apiClient.deleteSession(project.sessionId) }
+      }
+      projectStore.remove(projectId)
+      refreshProjects()
+      if (_uiState.value.activeProjectId == projectId) {
+        _uiState.update {
+          it.copy(
+              activeProjectId = "",
+              activeSessionId = null,
+              messages = emptyList(),
+              sessionDiffs = emptyList(),
+              ingestedFiles = emptyList(),
+              files = FilesPanelState(),
+              git = GitPanelState(),
+          )
+        }
+      }
+      showToast("Project chat removed — files kept in \"${project.name}\"")
+    }
+  }
+
+  /**
+   * v5.2.0: every normal (non-project) chat gets its own scratch folder under
+   * files/home/sessions — everything the AI creates in that chat stays inside
+   * it and is downloadable on its own.
+   */
+  private fun newChatDirectory(): String {
+    val root = RuntimeEnvironment.chatSessionsRootDir(appContext)
+    val stamp =
+        java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US)
+            .format(java.util.Date())
+    var dir = File(root, "chat-$stamp")
+    var n = 2
+    while (dir.exists()) {
+      dir = File(root, "chat-$stamp-$n")
+      n++
+    }
+    dir.mkdirs()
+    return dir.absolutePath
+  }
+
+  /**
+   * v5.2.0: the directory engine requests (prompts, permissions, forms) must
+   * be scoped to — the active session's own directory when it has one.
+   */
+  private fun promptScopedDirectory(): String =
+      _uiState.value.activeSession?.directory?.takeIf { it.isNotBlank() }
+          ?: _uiState.value.activeChatRoot.ifBlank { _uiState.value.activeWorkspacePath }
 
   // ---- Workspace Tool Panels (Files / Git) ----
 
@@ -2652,8 +2869,28 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     when (panel) {
       ActivePanel.FILES -> {
         val state = _uiState.value.files
-        val dir = state.currentDir.ifBlank { _uiState.value.activeWorkspacePath }
-        browseFiles(dir)
+        // v5.2.0: the Files panel shows ONLY the current chat's directory —
+        // the project folder for a project chat, the chat's scratch folder for
+        // a normal chat. Never the old global workspace tree.
+        val root = _uiState.value.activeChatRoot
+        if (root.isBlank()) {
+          _uiState.update {
+            it.copy(
+                files =
+                    FilesPanelState(
+                        error =
+                            "No files yet — send a message and everything this chat creates " +
+                                "will appear here",
+                    )
+            )
+          }
+        } else {
+          val dir =
+              state.currentDir
+                  .takeIf { d -> d.isNotBlank() && d.startsWith(root) }
+                  ?: root
+          browseFiles(dir)
+        }
       }
       ActivePanel.GIT -> refreshGitData()
       ActivePanel.SWARM -> refreshSwarmState(silent = false)
@@ -2689,7 +2926,9 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun refreshFiles() {
-    val dir = _uiState.value.files.currentDir.ifBlank { _uiState.value.activeWorkspacePath }
+    val root = _uiState.value.activeChatRoot
+    if (root.isBlank()) return
+    val dir = _uiState.value.files.currentDir.ifBlank { root }
     if (_uiState.value.files.searchActive) {
       runFileSearch()
     } else {
@@ -2699,9 +2938,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun filesUp() {
     val current = _uiState.value.files.currentDir
-    val wsRoot = File(_uiState.value.activeWorkspacePath)
+    val root = _uiState.value.activeChatRoot
+    if (root.isBlank()) return
+    val wsRoot = File(root)
     val parent = File(current).parentFile ?: return
-    // Stay at or above the active workspace root; the bridge jail still protects everything.
+    // Stay at or above the current chat's root; the bridge jail still protects everything.
     if (parent.absolutePath.length < wsRoot.absolutePath.length) return
     _uiState.update { it.copy(files = it.files.copy(searchActive = false, searchQuery = "", searchResults = emptyList())) }
     browseFiles(parent.absolutePath)
@@ -2732,7 +2973,8 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     fileSearchJob =
         viewModelScope.launch {
           delay(250) // debounce keystrokes
-          val dir = _uiState.value.files.currentDir.ifBlank { _uiState.value.activeWorkspacePath }
+          val dir = _uiState.value.files.currentDir.ifBlank { _uiState.value.activeChatRoot }
+          if (dir.isBlank()) return@launch
           _uiState.update { it.copy(files = it.files.copy(searching = true)) }
           runCatching { bridgeClient.search(query, dir) }
               .onSuccess { hits ->
@@ -2851,7 +3093,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
       showToast("Enter a name", isError = true)
       return
     }
-    val base = _uiState.value.files.currentDir.ifBlank { _uiState.value.activeWorkspacePath }
+    val base = _uiState.value.files.currentDir.ifBlank { _uiState.value.activeChatRoot }
+    if (base.isBlank()) {
+      showToast("Send a message to start this chat's folder first", isError = true)
+      return
+    }
     val target = "$base/$clean"
     viewModelScope.launch {
       runCatching {
@@ -2918,13 +3164,15 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (_uiState.value.git.cloneRunning) return
     _uiState.update { it.copy(git = it.git.copy(cloneRunning = true, error = null)) }
     viewModelScope.launch {
-      runCatching { bridgeClient.gitClone(url) }
+      runCatching {
+        bridgeClient.gitClone(url, dir = _uiState.value.activeChatRoot)
+      }
           .onSuccess { result ->
             _uiState.update { it.copy(git = it.git.copy(cloneRunning = false)) }
             if (result.ok) {
               _uiState.update { it.copy(git = it.git.copy(cloneUrl = "")) }
               showToast("Cloned ${result.name}")
-              refreshWorkspaceFolders()
+              refreshProjects()
               refreshGitData()
             } else {
               val reason = result.error.ifBlank { result.output.ifBlank { "clone failed" } }
@@ -2940,7 +3188,24 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun refreshGitData() {
     if (!requireLocalBridge()) return
-    val dir = _uiState.value.activeWorkspacePath
+    // v5.2.0: Git is scoped to the current chat's directory — for a project
+    // chat that is the project folder (its full source code), never a global
+    // workspace.
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      _uiState.update {
+        it.copy(
+            git =
+                GitPanelState(
+                    available = false,
+                    statusRaw =
+                        "Send a message to start this chat's folder — its git history will " +
+                            "appear here",
+                )
+        )
+      }
+      return
+    }
     _uiState.update { it.copy(git = it.git.copy(loading = true, error = null)) }
     viewModelScope.launch {
       val status = runCatching { bridgeClient.gitStatus(dir) }.getOrNull()
@@ -3013,7 +3278,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
           .toList()
 
   fun showGitFileDiff(path: String?) {
-    val dir = _uiState.value.activeWorkspacePath
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      showToast("No chat folder yet — send a message first", isError = true)
+      return
+    }
     _uiState.update { it.copy(git = it.git.copy(diffExpandedFile = path)) }
     if (path == null) {
       viewModelScope.launch {
@@ -3037,7 +3306,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
     if (_uiState.value.git.commitRunning) return
     _uiState.update { it.copy(git = it.git.copy(commitRunning = true, error = null)) }
-    val dir = _uiState.value.activeWorkspacePath
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      showToast("No chat folder yet — send a message first", isError = true)
+      return
+    }
     viewModelScope.launch {
       runCatching { bridgeClient.gitCommit(dir, message) }
           .onSuccess { result ->
@@ -3070,7 +3343,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (paths.isEmpty()) return
     if (_uiState.value.git.fileOpRunning) return
     _uiState.update { it.copy(git = it.git.copy(fileOpRunning = true)) }
-    val dir = _uiState.value.activeWorkspacePath
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      showToast("No chat folder yet — send a message first", isError = true)
+      return
+    }
     viewModelScope.launch {
       runCatching { bridgeClient.gitStage(dir, paths, unstage) }
           .onSuccess { result ->
@@ -3092,7 +3369,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (paths.isEmpty()) return
     if (_uiState.value.git.fileOpRunning) return
     _uiState.update { it.copy(git = it.git.copy(fileOpRunning = true)) }
-    val dir = _uiState.value.activeWorkspacePath
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      showToast("No chat folder yet — send a message first", isError = true)
+      return
+    }
     viewModelScope.launch {
       runCatching { bridgeClient.gitDiscard(dir, paths) }
           .onSuccess { result ->
@@ -3120,7 +3401,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (!requireLocalBridge()) return
     if (_uiState.value.git.branchOpRunning) return
     _uiState.update { it.copy(git = it.git.copy(branchOpRunning = true)) }
-    val dir = _uiState.value.activeWorkspacePath
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      showToast("No chat folder yet — send a message first", isError = true)
+      return
+    }
     viewModelScope.launch {
       runCatching { bridgeClient.gitBranchOp(dir, name, create = false) }
           .onSuccess { result ->
@@ -3148,7 +3433,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     }
     if (_uiState.value.git.branchOpRunning) return
     _uiState.update { it.copy(git = it.git.copy(branchOpRunning = true)) }
-    val dir = _uiState.value.activeWorkspacePath
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      showToast("No chat folder yet — send a message first", isError = true)
+      return
+    }
     viewModelScope.launch {
       runCatching { bridgeClient.gitBranchOp(dir, name, create = true) }
           .onSuccess { result ->
@@ -3171,7 +3460,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (!requireLocalBridge()) return
     if (_uiState.value.git.syncRunning) return
     _uiState.update { it.copy(git = it.git.copy(syncRunning = true)) }
-    val dir = _uiState.value.activeWorkspacePath
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      showToast("No chat folder yet — send a message first", isError = true)
+      return
+    }
     viewModelScope.launch {
       runCatching { bridgeClient.gitPull(dir) }
           .onSuccess { result ->
@@ -3194,7 +3487,11 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
     if (!requireLocalBridge()) return
     if (_uiState.value.git.syncRunning) return
     _uiState.update { it.copy(git = it.git.copy(syncRunning = true)) }
-    val dir = _uiState.value.activeWorkspacePath
+    val dir = _uiState.value.activeChatRoot
+    if (dir.isBlank()) {
+      showToast("No chat folder yet — send a message first", isError = true)
+      return
+    }
     viewModelScope.launch {
       runCatching { bridgeClient.gitPush(dir) }
           .onSuccess { result ->
@@ -4797,7 +5094,7 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(cloudBusy = false, cloudActionMessage = "") }
         return@launch
       }
-      val activeDir = _uiState.value.activeWorkspacePath
+      val activeDir = _uiState.value.activeChatRoot.ifBlank { _uiState.value.activeWorkspacePath }
       runCatching { bridgeClient.pushCloudWorkspace(dir = activeDir, message = commitMessage) }
           .onSuccess { (res, st) ->
             _uiState.update {
@@ -4833,7 +5130,17 @@ class OpencodeXViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(cloudBusy = false, cloudActionMessage = "") }
         return@launch
       }
-      runCatching { bridgeClient.pullCloudWorkspace(runId = 0L, autoClean = autoClean) }
+      runCatching {
+        // v5.2.0: pull source AND build artifacts into the current chat's
+        // folder when one is active, so they are visible in its Files panel.
+        val chatRoot = _uiState.value.activeChatRoot
+        bridgeClient.pullCloudWorkspace(
+            runId = 0L,
+            sourceDir = chatRoot,
+            buildDir = chatRoot,
+            autoClean = autoClean,
+        )
+      }
           .onSuccess { (res, st) ->
             _uiState.update {
               it.copy(cloudWorkspace = st, cloudBusy = false, cloudActionMessage = res.message)

@@ -51,6 +51,27 @@ object RuntimeEnvironment {
     return ws
   }
 
+  /**
+   * v5.2.0: persistent root for Project spaces — one named folder per project,
+   * each holding the full source code of exactly one project chat.
+   */
+  fun projectsRootDir(context: Context): File {
+    val root = File(homeDir(context), "projects")
+    root.mkdirs()
+    return root
+  }
+
+  /**
+   * v5.2.0: root for the private scratch folder of every normal (non-project)
+   * chat — "everything created in that session" lives here, never in a shared
+   * workspace.
+   */
+  fun chatSessionsRootDir(context: Context): File {
+    val root = File(homeDir(context), "sessions")
+    root.mkdirs()
+    return root
+  }
+
   fun nativeLibDir(context: Context): File {
     val app = context.applicationContext
     val raw = app.applicationInfo?.nativeLibraryDir

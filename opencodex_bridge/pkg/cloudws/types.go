@@ -76,8 +76,12 @@ type DispatchRequest struct {
 }
 
 type PullRequest struct {
-	RunID      int64  `json:"runId,omitempty"`
-	SourceDir  string `json:"sourceDir,omitempty"`
+	RunID     int64  `json:"runId,omitempty"`
+	SourceDir string `json:"sourceDir,omitempty"`
+	// BuildDir optionally selects the base folder for build artifacts
+	// (`<buildDir>/cloud_builds/run_<id>`, jail-resolved). Blank keeps the
+	// legacy behavior: artifacts land under the workspace root.
+	BuildDir   string `json:"buildDir,omitempty"`
 	PullSource *bool  `json:"pullSource,omitempty"`
 	AutoClean  bool   `json:"autoClean,omitempty"`
 }

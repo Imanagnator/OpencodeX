@@ -32,6 +32,9 @@ type CloneRequest struct {
         URL       string `json:"url"`
         Name      string `json:"name,omitempty"`
         TimeoutMs int    `json:"timeoutMs,omitempty"`
+        // Dir optionally selects the parent folder to clone into (jail-resolved).
+        // Blank keeps the legacy behavior: clone into the workspace root.
+        Dir string `json:"dir,omitempty"`
 }
 
 type CommitRequest struct {
@@ -166,7 +169,17 @@ func (s *Service) HandleGitClone(w http.ResponseWriter, r *http.Request) {
                 writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid folder name for clone"})
                 return
         }
+        // v5.2.0: an explicit Dir (the current chat's folder) overrides the
+        // workspace root as the clone target. Refuse jail escapes with a 400.
         wsRoot := s.WorkspaceDir
+        if d := strings.TrimSpace(req.Dir); d != "" {
+                resolved, jerr := s.JailResolve(d)
+                if jerr != nil {
+                        writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid clone target directory"})
+                        return
+                }
+                wsRoot = resolved
+        }
         target := filepath.Join(wsRoot, name)
         if _, err := os.Lstat(target); err == nil {
                 writeJSON(w, http.StatusConflict, map[string]string{"error": "folder \"" + name + "\" already exists in the workspace"})

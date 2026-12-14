@@ -11,6 +11,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional interactive PTY terminal view (`$PREFIX/bin/bash`) inside the app.
 - Additional CLI agent runners behind the Go bridge (`127.0.0.1:1244`).
 
+## [5.2.0] - 2026-12-14
+
+Project Spaces: the drawer is reorganized around projects, the Files/Git panels are scoped to the current chat, and the global "Main Workspace" is removed.
+
+### Added
+- **Project Space (drawer top section):** a list of projects with a **New project** add option. Creating a project with a custom name makes one folder (`files/home/projects/<name>`) **and one chat inside it** in a single step. The whole folder is treated as the project's source code.
+- **Per-chat folders for normal chats:** every new chat gets its own scratch folder (`files/home/sessions/chat-<timestamp>/`) — everything the AI creates in that session stays inside it. Attachments land in the current chat's folder too.
+- **Scoped Downloads:** with a chat folder selected, the Files panel header ZIP button downloads the whole folder (project source code or session artifacts) and each file row can be downloaded individually.
+- **Go bridge:** `POST /api/bridge/git/clone` accepts an optional `dir` (jail-resolved) so repositories clone into the current chat's folder; `POST /api/bridge/cloud/pull` accepts an optional `buildDir` so build artifacts land under `<chat folder>/cloud_builds/run_<id>` and stay visible in the scoped Files panel. Both keep the legacy workspace-root behavior when omitted.
+
+### Changed
+- **Drawer layout:** Projects (folder + add) on top, then normal chat history with **New chat** below it — project chats show a folder icon and their project name. The old **Workspaces** section and the **New folder** footer button are removed; the **Main Workspace** no longer exists in the UI.
+- **Files panel (yellow folder icon):** shows ONLY the current chat's content — the project folder for a project chat, the session folder for a normal chat — instead of the whole workspace tree. Empty state explains that files appear after the first message.
+- **Git panel:** scoped to the current chat's directory (project folder = project repo).
+- **Session list aggregation:** chats are aggregated across the default root, all project folders and per-chat folders, sorted by recency; deleting a chat unbinds its project and prunes the chat's own folder only when completely empty (created files are never deleted).
+- Agent prompts, permission/form polling and project chat creation are scoped to the session's own directory.
+
+### Technical
+- New `ProjectStore` (`filesDir/projects_v1.json`): persistent project registry (id, name, folder, bound session id) that survives process death; covered by `ProjectStoreTest`.
+- Engine session `location.directory` remains the single source of truth for per-chat scoping; the bridge jail (`files/home`) still protects every filesystem operation.
+
 ## [5.1.0] - 2026-12-13
 
 OpencodeX Cloud Workspace: Encrypted GitHub Login, Local Scoped Loopback Proxy, Hidden Random Build Repository, Remote Compilation, Source + Artifact Download & Auto-Clean Repo Purge.

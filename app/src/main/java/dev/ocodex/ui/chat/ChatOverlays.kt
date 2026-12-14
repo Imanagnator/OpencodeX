@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.sp
 import dev.ocodex.BuildConfig
 import dev.ocodex.engine.AgentMode
 import dev.ocodex.engine.AppThemeMode
+import dev.ocodex.engine.ProjectSpace
 import dev.ocodex.engine.ByoakHarnessProfile
 import dev.ocodex.engine.EngineSnapshot
 import dev.ocodex.engine.EngineState
@@ -259,15 +260,17 @@ fun ConversationsDrawerPanel(
     onDeleteSession: (String) -> Unit,
     onCompactSession: () -> Unit,
     onForkSession: () -> Unit,
-    onSelectWorkspace: (String) -> Unit,
-    onCreateWorkspace: (String) -> Unit,
+    onSelectProject: (String) -> Unit,
+    onCreateProject: (String) -> Unit,
+    onDeleteProject: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onExportChat: () -> Unit,
     onExitApp: () -> Unit,
     onSelectHarnessProfile: (String) -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
-  var showCreateWorkspace by rememberSaveable { mutableStateOf(false) }
+  var showCreateProject by rememberSaveable { mutableStateOf(false) }
+  var deleteCandidateProject by remember { mutableStateOf<ProjectSpace?>(null) }
   var deleteCandidate by remember { mutableStateOf<OpenCodeSession?>(null) }
   // v4.3.0: Exit confirmation — exiting stops the engine & service and ends
   // the process, so it must never fire from a stray tap.
@@ -304,30 +307,8 @@ fun ConversationsDrawerPanel(
         }
       }
 
-      // New chat button
-      Row(
-          modifier =
-              Modifier.fillMaxWidth()
-                  .padding(horizontal = 14.dp)
-                  .clip(RoundedCornerShape(12.dp))
-                  .background(
-                      Brush.horizontalGradient(
-                          listOf(palette.accentSoft, palette.accentSoft.copy(alpha = 0.4f)),
-                      ),
-                  )
-                  .border(1.dp, palette.accentSoftStrong, RoundedCornerShape(12.dp))
-                  .clickable(onClick = onNewChat)
-                  .padding(horizontal = 14.dp, vertical = 11.dp),
-          verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Icon(Icons.Outlined.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
-        Text(
-            "New chat",
-            style = MaterialTheme.typography.labelLarge,
-            color = palette.accent,
-            modifier = Modifier.padding(start = 8.dp),
-        )
-      }
+      // v5.2.0: the "New chat" button moved below the conversation list, so the
+      // drawer reads top-down exactly like its sections: Projects → Chats.
 
       // Search
       Row(
@@ -409,7 +390,93 @@ fun ConversationsDrawerPanel(
       }
 
       Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
-        // Sessions
+        // v5.2.0: PROJECT SPACE — one named folder + one chat per project, above
+        // the normal chat history. The folder IS the project's source code.
+        SectionHeaderRow("Projects")
+        if (state.projects.isEmpty()) {
+          Text(
+              text = "No projects yet",
+              style = MaterialTheme.typography.bodySmall,
+              color = palette.faint,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+          )
+        } else {
+          Column(
+              modifier =
+                  Modifier.fillMaxWidth()
+                      .heightIn(max = 190.dp)
+                      .verticalScroll(rememberScrollState()),
+          ) {
+            state.projects.forEach { summary ->
+              val project = summary.project
+              val active = project.id == state.activeProjectId
+              Row(
+                  modifier =
+                      Modifier.fillMaxWidth()
+                          .padding(horizontal = 10.dp, vertical = 2.dp)
+                          .clip(RoundedCornerShape(10.dp))
+                          .background(if (active) palette.surface2 else Color.Transparent)
+                          .border(
+                              1.dp,
+                              if (active) palette.accentSoftStrong else Color.Transparent,
+                              RoundedCornerShape(10.dp),
+                          )
+                          .clickable { onSelectProject(project.id) }
+                          .padding(horizontal = 10.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Icon(
+                    Icons.Outlined.FolderOpen,
+                    contentDescription = null,
+                    tint = if (active) palette.accent else palette.muted,
+                    modifier = Modifier.size(15.dp),
+                )
+                Column(modifier = Modifier.weight(1f).padding(start = 9.dp)) {
+                  Text(
+                      text = project.name,
+                      style = MaterialTheme.typography.bodyMedium,
+                      color = if (active) palette.text else palette.textDim,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                      text =
+                          buildString {
+                            append("${summary.fileCount} items")
+                            if (summary.isGitRepo) append("  ·  git")
+                          },
+                      style = MonoPillStyle,
+                      color = palette.faint,
+                  )
+                }
+                if (active) {
+                  IconButtonLike(onClick = { deleteCandidateProject = project }) {
+                    Icon(
+                        Icons.Outlined.Delete,
+                        contentDescription = "Delete project chat",
+                        tint = palette.faint,
+                        modifier = Modifier.size(15.dp),
+                    )
+                  }
+                  Box(
+                      modifier =
+                          Modifier.size(7.dp).background(palette.accent, CircleShape),
+                  )
+                }
+              }
+            }
+          }
+        }
+        // The add option: creates the folder AND the project's chat in one step.
+        TextButton(
+            onClick = { showCreateProject = true },
+            modifier = Modifier.padding(start = 4.dp),
+        ) {
+          Icon(Icons.Outlined.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
+          Text("  New project", color = palette.accent)
+        }
+
+        // Conversations — normal chat history. Project chats show their folder.
         SectionHeaderRow("Conversations")
         if (state.filteredSessions.isEmpty()) {
           Text(
@@ -419,9 +486,14 @@ fun ConversationsDrawerPanel(
               modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
           )
         } else {
-          LazyColumn(modifier = Modifier.height(210.dp)) {
+          LazyColumn(
+              modifier = Modifier.weight(1f).fillMaxWidth(),
+              contentPadding = PaddingValues(bottom = 8.dp),
+          ) {
             items(state.filteredSessions, key = { it.id }) { session ->
               val active = session.id == state.activeSessionId
+              val owningProject =
+                  state.projects.firstOrNull { it.project.sessionId == session.id }?.project
               Row(
                   modifier =
                       Modifier.fillMaxWidth()
@@ -437,6 +509,15 @@ fun ConversationsDrawerPanel(
                           .padding(horizontal = 10.dp, vertical = 8.dp),
                   verticalAlignment = Alignment.CenterVertically,
               ) {
+                if (owningProject != null) {
+                  Icon(
+                      Icons.Outlined.FolderOpen,
+                      contentDescription = "Project chat",
+                      tint = palette.muted,
+                      modifier = Modifier.size(14.dp),
+                  )
+                  Spacer(modifier = Modifier.width(7.dp))
+                }
                 Column(modifier = Modifier.weight(1f)) {
                   Text(
                       text = session.title.ifBlank { "Untitled session" },
@@ -450,6 +531,7 @@ fun ConversationsDrawerPanel(
                           buildString {
                             append(formatRelativeTime(session.updatedAtMs))
                             if (session.isBusy) append("  ·  running")
+                            owningProject?.let { append("  ·  ").append(it.name) }
                           },
                       style = MonoPillStyle,
                       color = if (session.isBusy) palette.accent else palette.faint,
@@ -492,57 +574,35 @@ fun ConversationsDrawerPanel(
           }
         }
 
-        // Workspaces
-        SectionHeaderRow("Workspaces")
-        LazyColumn(modifier = Modifier.weight(1f), contentPadding = PaddingValues(bottom = 8.dp)) {
-          items(state.workspaceFolders, key = { it.absolutePath }) { folder ->
-            val active = folder.absolutePath == state.activeWorkspacePath
-            Row(
-                modifier =
-                    Modifier.fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 2.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (active) palette.surface2 else Color.Transparent)
-                        .clickable { onSelectWorkspace(folder.absolutePath) }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Icon(
-                  Icons.Outlined.FolderOpen,
-                  contentDescription = null,
-                  tint = if (active) palette.accent else palette.muted,
-                  modifier = Modifier.size(15.dp),
-              )
-              Column(modifier = Modifier.weight(1f).padding(start = 9.dp)) {
-                Text(
-                    text = folder.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (active) palette.text else palette.textDim,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text =
-                        buildString {
-                          append("${folder.fileCount} items")
-                          if (folder.isGitRepo) append("  ·  git")
-                        },
-                    style = MonoPillStyle,
-                    color = palette.faint,
-                )
-              }
-              if (active) {
-                Box(
-                    modifier =
-                        Modifier.size(7.dp).background(palette.accent, CircleShape),
-                )
-              }
-            }
-          }
+        // New chat — sits with the history it creates into (v5.2.0 layout).
+        Row(
+            modifier =
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(palette.accentSoft, palette.accentSoft.copy(alpha = 0.4f)),
+                        ),
+                    )
+                    .border(1.dp, palette.accentSoftStrong, RoundedCornerShape(12.dp))
+                    .clickable(onClick = onNewChat)
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Outlined.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+          Text(
+              "New chat",
+              style = MaterialTheme.typography.labelLarge,
+              color = palette.accent,
+              modifier = Modifier.padding(start = 8.dp),
+          )
         }
       }
 
-      // Footer actions
+      // Footer actions — v5.2.0: "New folder" is gone with the workspace concept;
+      // project folders are created via "New project", chat-folder folders inside
+      // the Files panel.
       Row(
           modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -554,13 +614,6 @@ fun ConversationsDrawerPanel(
         ) {
           Icon(Icons.Outlined.IosShare, contentDescription = null, tint = palette.textDim, modifier = Modifier.size(14.dp))
           Text("  Export chat", color = palette.textDim)
-        }
-        TextButton(
-            onClick = { showCreateWorkspace = true },
-            modifier = Modifier.weight(1f),
-        ) {
-          Icon(Icons.Outlined.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
-          Text("  New folder", color = palette.accent)
         }
       }
 
@@ -593,15 +646,30 @@ fun ConversationsDrawerPanel(
       }
     }
 
-    // Create workspace dialog
-    if (showCreateWorkspace) {
+    // Create project dialog (folder + one chat, in one step)
+    if (showCreateProject) {
       SimpleInputDialog(
-          title = "New workspace folder",
-          placeholder = "my-project",
-          onDismiss = { showCreateWorkspace = false },
+          title = "New project",
+          placeholder = "my-app",
+          onDismiss = { showCreateProject = false },
           onConfirm = { name ->
-            showCreateWorkspace = false
-            onCreateWorkspace(name)
+            showCreateProject = false
+            onCreateProject(name)
+          },
+      )
+    }
+    deleteCandidateProject?.let { project ->
+      ConfirmDialog(
+          title = "Delete \"${project.name}\"?",
+          body =
+              "The project chat is removed from the engine and the project list. The " +
+                  "project folder and all its files stay on disk.",
+          confirmLabel = "Delete",
+          danger = true,
+          onDismiss = { deleteCandidateProject = null },
+          onConfirm = {
+            deleteCandidateProject = null
+            onDeleteProject(project.id)
           },
       )
     }
@@ -623,7 +691,7 @@ fun ConversationsDrawerPanel(
           title = "Exit OpencodeX?",
           body =
               "The local engine, Go bridge, notification and the app process are all " +
-                  "stopped — the app closes completely. Your workspace, chats and API keys stay saved on the device.",
+                  "stopped — the app closes completely. Your projects, chats and API keys stay saved on the device.",
           confirmLabel = "Exit",
           danger = true,
           onDismiss = { confirmExit = false },

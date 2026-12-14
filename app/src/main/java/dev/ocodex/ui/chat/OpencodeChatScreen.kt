@@ -283,7 +283,7 @@ fun OpencodeChatScreen(
                             state.providerConfig.byoakModel.ifBlank { "BYOAK direct chat" }
                         else -> state.selectedModel?.name ?: "OpenCode Free"
                       },
-                  activeWorkspaceName = shortWorkspaceLabel(state.activeWorkspacePath),
+                  activeWorkspaceName = shortWorkspaceLabel(state.activeChatRoot),
                   onOpenSetup = { viewModel.openOverlay(ActiveOverlay.FIRST_RUN_SETUP) },
                   onPickSuggestion = { prompt -> viewModel.updateComposer(prompt) },
               )
@@ -527,8 +527,9 @@ fun OpencodeChatScreen(
           onDeleteSession = viewModel::deleteSession,
           onCompactSession = viewModel::compactActiveSession,
           onForkSession = viewModel::forkActiveSession,
-          onSelectWorkspace = viewModel::selectWorkspaceFolder,
-          onCreateWorkspace = viewModel::createWorkspaceFolder,
+          onSelectProject = viewModel::selectProject,
+          onCreateProject = viewModel::createProject,
+          onDeleteProject = viewModel::deleteProject,
           onOpenSettings = { viewModel.openOverlay(ActiveOverlay.SETTINGS) },
           onExportChat = {
             val md = viewModel.exportActiveSessionMarkdown()
@@ -567,7 +568,9 @@ fun OpencodeChatScreen(
     ) {
       FilesPanel(
           state = state.files,
-          workspaceRoot = state.activeWorkspacePath,
+          // v5.2.0: the folder icon shows ONLY the current chat's content — the
+          // project folder for a project chat, the chat's own folder otherwise.
+          workspaceRoot = state.activeChatRoot,
           isExportingFile = state.isExportingFile,
           viewModel = viewModel,
           onClose = viewModel::closePanel,

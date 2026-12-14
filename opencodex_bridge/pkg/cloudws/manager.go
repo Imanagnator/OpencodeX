@@ -566,7 +566,16 @@ func (m *Manager) PullAndDownloadBuild(ctx context.Context, req PullRequest) (Pu
 		res.RunID = targetRunID
 		artifacts, aerr := m.listRunArtifacts(ctx, proxy, targetRunID)
 		if aerr == nil && len(artifacts) > 0 {
-			buildDir := filepath.Join(wsRoot, "cloud_builds", fmt.Sprintf("run_%d", targetRunID))
+			// v5.2.0: an explicit BuildDir (the current chat's folder) overrides
+			// the workspace root as the artifact base. Invalid jail paths fall
+			// back to the workspace root instead of failing the whole pull.
+			buildBase := wsRoot
+			if bd := strings.TrimSpace(req.BuildDir); bd != "" && m.ws != nil {
+				if resolved, berr := m.ws.JailResolve(bd); berr == nil {
+					buildBase = resolved
+				}
+			}
+			buildDir := filepath.Join(buildBase, "cloud_builds", fmt.Sprintf("run_%d", targetRunID))
 			_ = os.MkdirAll(buildDir, 0o755)
 			for _, art := range artifacts {
 				if art.Expired {
