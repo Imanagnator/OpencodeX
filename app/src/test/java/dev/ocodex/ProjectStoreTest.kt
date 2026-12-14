@@ -89,11 +89,15 @@ class ProjectStoreTest {
   @Test
   fun sanitizeProjectName_filesystemSafe() {
     assertEquals("my-app", ProjectStore.sanitizeProjectName("  my app "))
-    assertEquals("Calc_v2", ProjectStore.sanitizeProjectName("Calc v2"))
-    // Path traversal and separators never survive sanitization.
-    assertEquals("..a..b", ProjectStore.sanitizeProjectName("../a/b"))
+    assertEquals("Calc-v2", ProjectStore.sanitizeProjectName("Calc v2"))
+    // Path traversal separators become dashes; dots are kept (safe inside one folder).
+    assertEquals("..-a-b", ProjectStore.sanitizeProjectName("../a/b"))
     assertFalse(ProjectStore.sanitizeProjectName("../../etc").contains("/"))
+    assertFalse(ProjectStore.sanitizeProjectName("../../etc").startsWith("-"))
     assertEquals("", ProjectStore.sanitizeProjectName("///"))
+    // Dot-only names would resolve to parent folders — refused.
+    assertEquals("", ProjectStore.sanitizeProjectName(".."))
+    assertEquals("", ProjectStore.sanitizeProjectName("."))
     // Dashes from sanitization are trimmed so the name stays a valid folder.
     assertEquals("a", ProjectStore.sanitizeProjectName("--a--"))
     // Length cap keeps folder names sane.

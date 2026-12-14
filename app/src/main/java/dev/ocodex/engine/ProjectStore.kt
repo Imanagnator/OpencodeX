@@ -97,13 +97,18 @@ class ProjectStore(context: Context) {
     /**
      * Project names become on-disk folder names, so keep them filesystem-safe.
      * Same character class as the old workspace-folder rule, additionally
-     * trimmed of leading/trailing dashes and capped in length.
+     * trimmed of leading/trailing dashes, capped in length, and dot-only names
+     * ("." / "..") are refused — they would resolve to parent folders.
      */
-    fun sanitizeProjectName(raw: String): String =
-        raw.trim()
-            .replace(Regex("[^A-Za-z0-9._-]"), "-")
-            .trim('-')
-            .take(MAX_NAME_LENGTH)
+    fun sanitizeProjectName(raw: String): String {
+      val cleaned =
+          raw.trim()
+              .replace(Regex("[^A-Za-z0-9._-]"), "-")
+              .trim('-')
+              .take(MAX_NAME_LENGTH)
+      if (cleaned.isEmpty() || cleaned.all { it == '.' }) return ""
+      return cleaned
+    }
 
     const val MAX_NAME_LENGTH = 40
   }
