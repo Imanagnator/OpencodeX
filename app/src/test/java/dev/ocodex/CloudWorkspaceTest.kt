@@ -1,6 +1,7 @@
 package dev.ocodex
 
 import dev.ocodex.engine.CloudWorkspaceParser
+import dev.ocodex.engine.CloudWorkspaceStatus
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -56,6 +57,46 @@ class CloudWorkspaceTest {
     assertNull(CloudWorkspaceParser.normalizeGitHubOwnerUrl("https://github.com/"))
     assertNull(CloudWorkspaceParser.normalizeGitHubOwnerUrl("ftp://github.com/octocat"))
   }
+
+  @Test
+  fun statusModel_isGitHubModeActive_requiresConnectedLockedAndGitHubMode() {
+    val localUnlocked =
+        CloudWorkspaceStatus(
+            connected = true,
+            executionMode = CloudWorkspaceStatus.MODE_LOCAL,
+            repoLocked = false,
+        )
+    assertFalse(localUnlocked.isGitHubModeActive)
+
+    val githubUnlocked =
+        CloudWorkspaceStatus(
+            connected = true,
+            executionMode = CloudWorkspaceStatus.MODE_GITHUB,
+            repoLocked = false,
+        )
+    assertFalse(githubUnlocked.isGitHubModeActive)
+
+    val localLocked =
+        CloudWorkspaceStatus(
+            connected = true,
+            executionMode = CloudWorkspaceStatus.MODE_LOCAL,
+            repoLocked = true,
+            lockedRepoFullName = "octocat/demo",
+        )
+    assertFalse(localLocked.isGitHubModeActive)
+
+    val githubLocked =
+        CloudWorkspaceStatus(
+            connected = true,
+            executionMode = CloudWorkspaceStatus.MODE_GITHUB,
+            repoLocked = true,
+            lockedRepoFullName = "octocat/demo",
+            localBuildBlocked = true,
+        )
+    assertTrue(githubLocked.isGitHubModeActive)
+    assertTrue(githubLocked.permissions.contains("no-delete"))
+    assertTrue(githubLocked.permissions.contains("single-repo-lock"))
+  }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -63,7 +104,7 @@ class CloudWorkspaceTest {
 class CloudWorkspaceParserRobolectricTest {
 
   @Test
-  fun parseStatus_hidesRepoNameAndParsesScopedProxyFields() {
+  fun parseStatus_parsesRepoLockRateLimitCooldownAndExecutionMode() {
     val raw =
         JSONObject(
             """
@@ -71,16 +112,47 @@ class CloudWorkspaceParserRobolectricTest {
               "connected": true,
               "githubLogin": "octocat",
               "accountUrl": "https://github.com/octocat",
-              "workspaceCreated": true,
-              "workspaceId": "CW-4829103",
-              "visibility": "public",
-              "autoClean": true,
+              "executionMode": "github",
+              "repoLocked": true,
+              "lockedRepoFullName": "octocat/heavy-app",
+              "lockedRepoOwner": "octocat",
+              "lockedRepoName": "heavy-app",
+              "lockedRepoBranch": "main",
+              "lockedRepoPrivate": true,
+              "localBuildBlocked": true,
               "proxyRunning": true,
               "proxyPort": 54321,
               "proxyUrl": "http://127.0.0.1:54321",
-              "scopedKeyMasked": "ocx_cw_abcd…1234",
-              "permissions": ["contents:write", "actions:write", "workflows:write"],
+              "scopedKeyMasked": "ocx_gh_abcd…1234",
+              "permissions": ["contents:write", "actions:write", "workflows:write", "no-delete", "single-repo-lock"],
               "secretGuardOn": true,
+              "pushCooldownSeconds": 18,
+              "cooldownRemainingSec": 12,
+              "nextPushAllowedAtMs": 1700000018000,
+              "rateLimit": {
+                "limit": 5000,
+                "used": 42,
+                "remaining": 4958,
+                "resetAtUnix": 1700003600
+              },
+              "availableRepos": [
+                {
+                  "id": 101,
+                  "owner": "octocat",
+                  "name": "heavy-app",
+                  "fullName": "octocat/heavy-app",
+                  "private": true,
+                  "defaultBranch": "main"
+                },
+                {
+                  "id": 102,
+                  "owner": "octocat",
+                  "name": "other-repo",
+                  "fullName": "octocat/other-repo",
+                  "private": false,
+                  "defaultBranch": "develop"
+                }
+              ],
               "recentRuns": [
                 {
                   "id": 9911,
@@ -96,13 +168,34 @@ class CloudWorkspaceParserRobolectricTest {
     val st = CloudWorkspaceParser.parseStatus(raw)
     assertTrue(st.connected)
     assertEquals("octocat", st.githubLogin)
-    assertTrue(st.workspaceCreated)
-    assertEquals("CW-4829103", st.workspaceId)
+    assertEquals(CloudWorkspaceStatus.MODE_GITHUB, st.executionMode)
+    assertTrue(st.repoLocked)
+    assertEquals("octocat/heavy-app", st.lockedRepoFullName)
+    assertTrue(st.lockedRepoPrivate)
+    assertTrue(st.localBuildBlocked)
+    assertTrue(st.isGitHubModeActive)
     assertTrue(st.proxyRunning)
     assertEquals(54321, st.proxyPort)
-    assertEquals(3, st.permissions.size)
+    assertEquals(18, st.pushCooldownSeconds)
+    assertEquals(12, st.cooldownRemainingSec)
+    assertEquals(5000, st.rateLimit.limit)
+    assertEquals(42, st.rateLimit.used)
+    assertEquals(4958, st.rateLimit.remaining)
+    assertEquals(2, st.availableRepos.size)
+    assertEquals("octocat/other-repo", st.availableRepos[1].fullName)
+    assertEquals("develop", st.availableRepos[1].defaultBranch)
+    assertEquals(5, st.permissions.size)
     assertEquals(1, st.recentRuns.size)
     assertEquals(9911L, st.recentRuns.first().id)
     assertEquals("success", st.recentRuns.first().conclusion)
+  }
+
+  @Test
+  fun parseStatus_clampsPushCooldownBetween15And20Seconds() {
+    val low = CloudWorkspaceParser.parseStatus(JSONObject("""{"pushCooldownSeconds": 3}"""))
+    assertEquals(15, low.pushCooldownSeconds)
+
+    val high = CloudWorkspaceParser.parseStatus(JSONObject("""{"pushCooldownSeconds": 99}"""))
+    assertEquals(20, high.pushCooldownSeconds)
   }
 }

@@ -18,9 +18,29 @@ import (
 )
 
 type Service struct {
-	PrefixDir    string
-	HomeDir      string
-	WorkspaceDir string
+	PrefixDir      string
+	HomeDir        string
+	WorkspaceDir   string
+	CommandGuard   func(cmd string) string
+	GitRemoteGuard func(remoteURL string) string
+}
+
+// CheckCommandGuard returns a non-empty refusal reason when GitHub Workspace
+// mode blocks a local build/scaffolding command or cross-repo access.
+func (s *Service) CheckCommandGuard(cmd string) string {
+	if s == nil || s.CommandGuard == nil {
+		return ""
+	}
+	return s.CommandGuard(cmd)
+}
+
+// CheckGitRemoteGuard returns a non-empty refusal reason when GitHub Workspace
+// mode locks git operations to a single repository and remoteURL targets another.
+func (s *Service) CheckGitRemoteGuard(remoteURL string) string {
+	if s == nil || s.GitRemoteGuard == nil {
+		return ""
+	}
+	return s.GitRemoteGuard(remoteURL)
 }
 
 type FileEntry struct {
@@ -255,6 +275,10 @@ func (s *Service) HandleExec(w http.ResponseWriter, r *http.Request) {
 	// got the whole app LMK-killed (310 MB apt download + UI + OpenCode +
 	// swap on a 5.4 GB device). Refuse package-manager installs when free
 	// RAM or disk is below a safe floor instead of gambling the runtime.
+	if reason := s.CheckCommandGuard(cmdStr); reason != "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": reason})
+		return
+	}
 	if reason := packageInstallPreflight(cmdStr, dir); reason != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": reason})
 		return

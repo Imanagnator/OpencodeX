@@ -33,7 +33,7 @@ import (
 // -ldflags "-X main.bridgeVersion=..." so the bridge can never drift from the
 // app version again (P3-1). The default keeps `go build`/`go test` working
 // without the flag; CI always passes the real version.
-var bridgeVersion = "5.1.0"
+var bridgeVersion = "5.3.0"
 
 func main() {
         if len(os.Args) > 1 {
@@ -91,6 +91,8 @@ func runServer(args []string) int {
         controlHub.OnJobFinished = swarmEng.OnBackgroundJobFinished
         swarmEng.Start()
         cloudMgr := cloudws.NewManager(wsSvc)
+        wsSvc.CommandGuard = cloudMgr.CheckCommand
+        wsSvc.GitRemoteGuard = cloudMgr.CheckGitRemoteURL
         harnessSvc := &harness.Service{Workspace: wsSvc, Control: controlHub, Swarm: swarmEng, Cloud: cloudMgr}
 
         // Scoped control token passed to child tools (`ocodex-ctl`) so OpenCode
@@ -255,17 +257,27 @@ func runServer(args []string) int {
         mux.HandleFunc("/api/bridge/swarm/notes/clear", requireAuth(swarmEng.HandleClearNotes))
         mux.HandleFunc("/api/bridge/swarm/config", requireAuth(swarmEng.HandleConfig))
 
-        // v5.1.0: OpencodeX Cloud Workspace (encrypted GitHub login, hidden random workspace repo,
-        // local loopback scoped proxy with hardcoded contents + actions permissions, auto pull & clean)
+        // v5.3.0: OpencodeX GitHub Workspace Automation (encrypted PAT, repo dropdown + strict single-repo lock,
+        // 1-tap Local/GitHub mode toggle with local build lock, live API rate limit, 15-20s push cooldown, NO repo purging)
+        mux.HandleFunc("/api/bridge/github/status", requireAuthOrControl(cloudMgr.HandleStatus))
+        mux.HandleFunc("/api/bridge/github/connect", requireAuth(cloudMgr.HandleConnect))
+        mux.HandleFunc("/api/bridge/github/repos", requireAuth(cloudMgr.HandleRepos))
+        mux.HandleFunc("/api/bridge/github/lock", requireAuth(cloudMgr.HandleLock))
+        mux.HandleFunc("/api/bridge/github/unlock", requireAuth(cloudMgr.HandleUnlock))
+        mux.HandleFunc("/api/bridge/github/mode", requireAuth(cloudMgr.HandleMode))
+        mux.HandleFunc("/api/bridge/github/cooldown", requireAuth(cloudMgr.HandleCooldown))
+        mux.HandleFunc("/api/bridge/github/rate-limit", requireAuth(cloudMgr.HandleRateLimit))
+        mux.HandleFunc("/api/bridge/github/push", requireAuthOrControl(cloudMgr.HandlePush))
+        mux.HandleFunc("/api/bridge/github/dispatch", requireAuthOrControl(cloudMgr.HandleDispatch))
+        mux.HandleFunc("/api/bridge/github/runs", requireAuthOrControl(cloudMgr.HandleRuns))
+        mux.HandleFunc("/api/bridge/github/pull", requireAuthOrControl(cloudMgr.HandlePull))
+        mux.HandleFunc("/api/bridge/github/disconnect", requireAuth(cloudMgr.HandleDisconnect))
+        // Non-destructive legacy aliases for existing scripts (clean/purge permanently removed)
         mux.HandleFunc("/api/bridge/cloud/status", requireAuthOrControl(cloudMgr.HandleStatus))
-        mux.HandleFunc("/api/bridge/cloud/connect", requireAuth(cloudMgr.HandleConnect))
-        mux.HandleFunc("/api/bridge/cloud/create", requireAuth(cloudMgr.HandleCreate))
         mux.HandleFunc("/api/bridge/cloud/push", requireAuthOrControl(cloudMgr.HandlePush))
         mux.HandleFunc("/api/bridge/cloud/dispatch", requireAuthOrControl(cloudMgr.HandleDispatch))
         mux.HandleFunc("/api/bridge/cloud/runs", requireAuthOrControl(cloudMgr.HandleRuns))
         mux.HandleFunc("/api/bridge/cloud/pull", requireAuthOrControl(cloudMgr.HandlePull))
-        mux.HandleFunc("/api/bridge/cloud/clean", requireAuthOrControl(cloudMgr.HandleClean))
-        mux.HandleFunc("/api/bridge/cloud/disconnect", requireAuth(cloudMgr.HandleDisconnect))
 
         // Git tool endpoints
         mux.HandleFunc("/api/bridge/git/status", requireAuth(wsSvc.HandleGitStatus))

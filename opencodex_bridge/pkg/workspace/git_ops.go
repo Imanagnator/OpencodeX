@@ -161,6 +161,10 @@ func (s *Service) HandleGitClone(w http.ResponseWriter, r *http.Request) {
                 writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repository URL must start with https:// (or git@/ssh://)"})
                 return
         }
+        if reason := s.CheckGitRemoteGuard(remote); reason != "" {
+                writeJSON(w, http.StatusForbidden, map[string]string{"error": reason})
+                return
+        }
         name := strings.TrimSpace(req.Name)
         if name == "" {
                 name = deriveRepoName(remote)
@@ -697,6 +701,12 @@ func (s *Service) HandleGitPull(w http.ResponseWriter, r *http.Request) {
                 writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
                 return
         }
+        if originURL, oCode, _ := s.runGit(r.Context(), path, gitDefaultTimeout, "remote", "get-url", "origin"); oCode == 0 {
+                if reason := s.CheckGitRemoteGuard(strings.TrimSpace(originURL)); reason != "" {
+                        writeJSON(w, http.StatusForbidden, map[string]string{"error": reason})
+                        return
+                }
+        }
         timeout := syncTimeout(req)
         start := time.Now()
         out, code, runErr := s.runGitEnv(r.Context(), path, timeout, noPromptEnv, "pull", "--ff-only")
@@ -728,6 +738,12 @@ func (s *Service) HandleGitPush(w http.ResponseWriter, r *http.Request) {
         if err != nil {
                 writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
                 return
+        }
+        if originURL, oCode, _ := s.runGit(r.Context(), path, gitDefaultTimeout, "remote", "get-url", "origin"); oCode == 0 {
+                if reason := s.CheckGitRemoteGuard(strings.TrimSpace(originURL)); reason != "" {
+                        writeJSON(w, http.StatusForbidden, map[string]string{"error": reason})
+                        return
+                }
         }
         branchOut, branchCode, _ := s.runGit(r.Context(), path, gitDefaultTimeout, "rev-parse", "--abbrev-ref", "HEAD")
         branch := strings.TrimSpace(branchOut)

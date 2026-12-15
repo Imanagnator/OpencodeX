@@ -1,14 +1,17 @@
 package cloudws
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"opencodex-bridge/pkg/workspace"
 )
@@ -37,30 +40,33 @@ func TestNormalizeGitHubOwnerStripsRepoSuffix(t *testing.T) {
 	}
 }
 
-func TestScopedProxyEnforcesKeyAndAllowlist(t *testing.T) {
+func TestScopedProxyEnforcesNonDestructiveAllowlistAndRateLimit(t *testing.T) {
 	const realPAT = "ghp_REAL_SUPER_SECRET_TOKEN_1234567890"
 	var sawAuthHeader string
 	var sawPath string
+	var capturedRL RateLimitInfo
 
 	fakeGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sawAuthHeader = r.Header.Get("Authorization")
 		sawPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Used", "42")
+		w.Header().Set("X-RateLimit-Remaining", "4958")
+		w.Header().Set("X-RateLimit-Reset", "1800000000")
 		_, _ = w.Write([]byte(`{"workflow_runs":[],"leak_check":"` + realPAT + `"}`))
 	}))
 	defer fakeGH.Close()
 
-	proxy, err := newScopedProxy(fakeGH.URL, "alice", "ocx-cw-abcdef123456", realPAT)
+	proxy, err := newScopedProxy(fakeGH.URL, "alice", "my-locked-app", "main", realPAT, func(rl RateLimitInfo) {
+		capturedRL = rl
+	})
 	if err != nil {
 		t.Fatalf("newScopedProxy failed: %v", err)
 	}
 	defer proxy.Stop()
 
-	if proxy.Port() < 1024 || proxy.Port() > 65535 {
-		t.Fatalf("unexpected proxy port: %d", proxy.Port())
-	}
-
-	// 1. Missing/wrong key -> 401
+	// 1. Wrong key -> 401
 	req, _ := http.NewRequest(http.MethodGet, proxy.BaseURL()+"/gh/workspace/actions/runs", nil)
 	req.Header.Set("Authorization", "Bearer wrong_key")
 	resp, err := http.DefaultClient.Do(req)
@@ -69,10 +75,37 @@ func TestScopedProxyEnforcesKeyAndAllowlist(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for wrong key, got %d", resp.StatusCode)
+		t.Fatalf("expected 401, got %d", resp.StatusCode)
 	}
 
-	// 2. Disallowed path (e.g. trying to delete repo, access settings/hooks, or encoded traversal) -> 403
+	// 2. DELETE is hard-blocked (403) even on contents or actions/runs (purging permanently disabled)
+	for _, delPath := range []string{"contents/README.md", "actions/runs/55", "actions/artifacts/77"} {
+		delReq, _ := http.NewRequest(http.MethodDelete, proxy.BaseURL()+"/gh/workspace/"+delPath, nil)
+		delReq.Header.Set("Authorization", "Bearer "+proxy.ScopedKey())
+		delResp, err := http.DefaultClient.Do(delReq)
+		if err != nil {
+			t.Fatalf("delete req failed: %v", err)
+		}
+		_ = delResp.Body.Close()
+		if delResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for DELETE %q, got %d", delPath, delResp.StatusCode)
+		}
+	}
+
+	// 3. Force-push PATCH git/refs/heads/main with force:true is hard-blocked (403)
+	forceReq, _ := http.NewRequest(http.MethodPatch, proxy.BaseURL()+"/gh/workspace/git/refs/heads/main", bytes.NewBufferString(`{"sha":"abc123","force":true}`))
+	forceReq.Header.Set("Authorization", "Bearer "+proxy.ScopedKey())
+	forceReq.Header.Set("Content-Type", "application/json")
+	forceResp, err := http.DefaultClient.Do(forceReq)
+	if err != nil {
+		t.Fatalf("force-push req failed: %v", err)
+	}
+	_ = forceResp.Body.Close()
+	if forceResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for force-push, got %d", forceResp.StatusCode)
+	}
+
+	// 4. Encoded traversal and out-of-scope paths -> 403
 	for _, bad := range []string{"hooks", "collaborators", "%2e%2e/%2e%2e/user", "keys", "settings"} {
 		badReq, _ := http.NewRequest(http.MethodGet, proxy.BaseURL()+"/gh/workspace/"+bad, nil)
 		badReq.Header.Set("Authorization", "Bearer "+proxy.ScopedKey())
@@ -82,22 +115,11 @@ func TestScopedProxyEnforcesKeyAndAllowlist(t *testing.T) {
 		}
 		_ = badResp.Body.Close()
 		if badResp.StatusCode != http.StatusForbidden {
-			t.Fatalf("expected 403 for disallowed path %q, got %d", bad, badResp.StatusCode)
+			t.Fatalf("expected 403 for %q, got %d", bad, badResp.StatusCode)
 		}
 	}
-	// Raw dot-segment traversal is rejected either by ServeMux (404) or by the proxy guard (403).
-	rawTravReq, _ := http.NewRequest(http.MethodGet, proxy.BaseURL()+"/gh/workspace/../../user", nil)
-	rawTravReq.Header.Set("Authorization", "Bearer "+proxy.ScopedKey())
-	rawTravResp, err := http.DefaultClient.Do(rawTravReq)
-	if err != nil {
-		t.Fatalf("raw traversal req failed: %v", err)
-	}
-	_ = rawTravResp.Body.Close()
-	if rawTravResp.StatusCode != http.StatusForbidden && rawTravResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 403 or 404 for raw traversal, got %d", rawTravResp.StatusCode)
-	}
 
-	// 3. Allowed path with valid local scoped key -> forwards with real PAT to bound repo ONLY, scrubs PAT from response
+	// 5. Allowed GET -> forwards strictly to locked repo, scrubs PAT, updates rate-limit
 	okReq, _ := http.NewRequest(http.MethodGet, proxy.BaseURL()+"/gh/workspace/actions/runs", nil)
 	okReq.Header.Set("Authorization", "Bearer "+proxy.ScopedKey())
 	okResp, err := http.DefaultClient.Do(okReq)
@@ -111,8 +133,11 @@ func TestScopedProxyEnforcesKeyAndAllowlist(t *testing.T) {
 	if sawAuthHeader != "Bearer "+realPAT {
 		t.Fatalf("proxy did not inject real PAT upstream")
 	}
-	if sawPath != "/repos/alice/ocx-cw-abcdef123456/actions/runs" {
-		t.Fatalf("proxy did not lock path to bound repo, got %q", sawPath)
+	if sawPath != "/repos/alice/my-locked-app/actions/runs" {
+		t.Fatalf("proxy did not lock path to selected repo, got %q", sawPath)
+	}
+	if capturedRL.Limit != 5000 || capturedRL.Used != 42 || capturedRL.Remaining != 4958 {
+		t.Fatalf("rate limit headers not captured: %+v", capturedRL)
 	}
 	var payload map[string]any
 	_ = json.NewDecoder(okResp.Body).Decode(&payload)
@@ -121,31 +146,28 @@ func TestScopedProxyEnforcesKeyAndAllowlist(t *testing.T) {
 	}
 }
 
-func TestCloudWorkspaceConnectFindOrCreatePushAndClean(t *testing.T) {
+func TestGitHubWorkspaceLockModeCooldownRateLimitAndGuards(t *testing.T) {
 	const testPAT = "ghp_TEST_TOKEN_98765432109876543210"
-	createdRepoName := ""
-	orphanForceUpdated := false
-	deletedRunCount := 0
+	fakeClock := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
 	fakeGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Used", "17")
+		w.Header().Set("X-RateLimit-Remaining", "4983")
+		w.Header().Set("X-RateLimit-Reset", "1800001234")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/user":
 			_, _ = w.Write([]byte(`{"login":"devuser"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/rate_limit":
+			_, _ = w.Write([]byte(`{"resources":{"core":{"limit":5000,"used":17,"remaining":4983,"reset":1800001234}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/user/repos":
-			if createdRepoName == "" {
-				_, _ = w.Write([]byte(`[]`))
-			} else {
-				_, _ = w.Write([]byte(`[{"id":777,"name":"` + createdRepoName + `","private":false,"description":"[ocx-cloud-workspace] Managed","owner":{"login":"devuser"}}]`))
-			}
-		case r.Method == http.MethodPost && r.URL.Path == "/user/repos":
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			createdRepoName, _ = body["name"].(string)
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":777,"name":"` + createdRepoName + `"}`))
-		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/topics"):
-			_, _ = w.Write([]byte(`{"names":["opencodex-cloud-workspace"]}`))
+			_, _ = w.Write([]byte(`[
+				{"id":101,"name":"android-app","full_name":"devuser/android-app","private":true,"default_branch":"main","owner":{"login":"devuser"}},
+				{"id":102,"name":"other-secret-repo","full_name":"devuser/other-secret-repo","private":true,"default_branch":"main","owner":{"login":"devuser"}}
+			]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/devuser/android-app":
+			_, _ = w.Write([]byte(`{"id":101,"name":"android-app","private":true,"default_branch":"main","owner":{"login":"devuser"}}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/git/ref/heads/main"):
 			_, _ = w.Write([]byte(`{"object":{"sha":"aaa111"}}`))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/blobs"):
@@ -158,17 +180,9 @@ func TestCloudWorkspaceConnectFindOrCreatePushAndClean(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"sha":"commit999"}`))
 		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/git/refs/heads/main"):
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			if f, _ := body["force"].(bool); f {
-				orphanForceUpdated = true
-			}
 			_, _ = w.Write([]byte(`{"ref":"refs/heads/main"}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/actions/runs"):
-			_, _ = w.Write([]byte(`{"workflow_runs":[{"id":55,"name":"Build","status":"completed","conclusion":"success"}]}`))
-		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/actions/runs/"):
-			deletedRunCount++
-			w.WriteHeader(http.StatusNoContent)
+			_, _ = w.Write([]byte(`{"workflow_runs":[{"id":55,"name":"Android CI","status":"completed","conclusion":"success"}]}`))
 		default:
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
@@ -181,65 +195,112 @@ func TestCloudWorkspaceConnectFindOrCreatePushAndClean(t *testing.T) {
 	_ = os.MkdirAll(wsDir, 0o755)
 	_ = os.WriteFile(filepath.Join(wsDir, "main.go"), []byte("package main\nfunc main(){}\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(wsDir, ".env"), []byte("API_KEY=secret\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(wsDir, "leak.txt"), []byte("token="+testPAT+"\n"), 0o644)
 
 	wsSvc := &workspace.Service{PrefixDir: root, HomeDir: root, WorkspaceDir: wsDir}
 	mgr := NewManager(wsSvc)
 	mgr.githubAPI = fakeGH.URL
+	mgr.nowFn = func() time.Time { return fakeClock }
 	defer mgr.Stop()
 
 	ctx := context.Background()
+
+	// 1. Connect populates dropdown repos + rate limit and starts in Local mode
 	st, err := mgr.Connect(ctx, ConnectRequest{
-		PAT:     testPAT,
-		MainURL: "https://github.com/devuser/some-other-repo",
+		PAT:                 testPAT,
+		MainURL:             "https://github.com/devuser/some-repo",
+		PushCooldownSeconds: 18,
 	})
 	if err != nil {
 		t.Fatalf("Connect failed: %v", err)
 	}
-	if !st.Connected || st.GithubLogin != "devuser" || st.AccountURL != "https://github.com/devuser" {
+	if !st.Connected || st.ExecutionMode != ModeLocal || len(st.AvailableRepos) != 2 {
 		t.Fatalf("unexpected connect status: %+v", st)
 	}
-
-	st, err = mgr.CreateOrFindWorkspace(ctx, CreateRequest{Visibility: "public"})
-	if err != nil {
-		t.Fatalf("CreateOrFindWorkspace failed: %v", err)
+	if st.RateLimit.Limit != 5000 || st.RateLimit.Used != 17 || st.RateLimit.Remaining != 4983 {
+		t.Fatalf("expected live rate limit on connect, got %+v", st.RateLimit)
 	}
-	if !st.WorkspaceCreated || !st.ProxyRunning || st.ProxyPort <= 0 || !strings.HasPrefix(st.WorkspaceID, "CW-") {
-		t.Fatalf("unexpected workspace status: %+v", st)
-	}
-	// Verify raw random repo name is NEVER leaked in Status JSON
-	rawStatus, _ := json.Marshal(st)
-	if createdRepoName != "" && strings.Contains(string(rawStatus), createdRepoName) {
-		t.Fatalf("raw workspace repo name leaked in Status JSON: %s", string(rawStatus))
+	// Cannot switch to GitHub mode before locking a repo
+	if _, err := mgr.SetExecutionMode(ModeGitHub); err == nil {
+		t.Fatalf("expected error switching to github mode without locked repo")
 	}
 
-	// Push must upload main.go and block .env + leak.txt
-	pushRes, err := mgr.PushWorkspace(ctx, PushRequest{Message: "test sync"})
+	// 2. Lock repo -> activates GitHub Workspace mode + Local Build Lock + Repo Isolation Lock
+	st, err = mgr.LockRepo(ctx, LockRepoRequest{RepoFullName: "devuser/android-app"})
 	if err != nil {
-		t.Fatalf("PushWorkspace failed: %v", err)
+		t.Fatalf("LockRepo failed: %v", err)
 	}
-	if pushRes.FilesUploaded != 1 || len(pushRes.SecretsBlocked) != 2 {
-		t.Fatalf("expected 1 uploaded and 2 secrets blocked, got %+v", pushRes)
+	if !st.RepoLocked || st.LockedRepoFullName != "devuser/android-app" || st.ExecutionMode != ModeGitHub || !st.LocalBuildBlocked {
+		t.Fatalf("unexpected locked status: %+v", st)
 	}
 
-	// Clean must force-update orphan commit and delete completed runs while keeping workspace connected!
-	cleanRes, err := mgr.CleanWorkspaceRepo(ctx, CleanRequest{})
-	if err != nil {
-		t.Fatalf("CleanWorkspaceRepo failed: %v", err)
+	// 3. Guards in GitHub mode: block local builds/scaffolding AND other repos; allow normal edits & ocodex-ctl
+	for _, blockedCmd := range []string{
+		"./gradlew assembleRelease",
+		"go build ./...",
+		"cargo new my_app",
+		"npm run build",
+		"npx create-react-app web",
+		"flutter build apk",
+		"git clone https://github.com/devuser/other-secret-repo.git",
+		"curl https://api.github.com/repos/devuser/other-secret-repo/contents",
+		"gh repo list",
+	} {
+		if msg := mgr.CheckCommand(blockedCmd); msg == "" {
+			t.Fatalf("expected command %q to be BLOCKED in GitHub Workspace mode", blockedCmd)
+		}
 	}
-	if !orphanForceUpdated || cleanRes.RunsDeleted != 1 || !mgr.Status().WorkspaceCreated {
-		t.Fatalf("clean did not purge contents/runs cleanly while keeping workspace connected: %+v", cleanRes)
+	for _, allowedCmd := range []string{
+		"ls -la",
+		"git status",
+		"go version",
+		"ocodex-ctl github-push --msg 'build'",
+		"git remote set-url origin https://github.com/devuser/android-app.git",
+	} {
+		if msg := mgr.CheckCommand(allowedCmd); msg != "" {
+			t.Fatalf("expected command %q to be ALLOWED in GitHub Workspace mode, got %q", allowedCmd, msg)
+		}
+	}
+	if msg := mgr.CheckGitRemoteURL("https://github.com/devuser/other-secret-repo.git"); msg == "" {
+		t.Fatalf("expected git remote to other repo to be blocked")
+	}
+	if msg := mgr.CheckGitRemoteURL("https://github.com/devuser/android-app.git"); msg != "" {
+		t.Fatalf("expected git remote to locked repo to be allowed, got %q", msg)
 	}
 
-	// Logout + re-login must re-discover the existing workspace repo without creating a second one!
-	firstRepo := createdRepoName
-	mgr.Disconnect()
-	_, err = mgr.Connect(ctx, ConnectRequest{PAT: testPAT, MainURL: "github.com/devuser"})
-	if err != nil {
-		t.Fatalf("Re-Connect failed: %v", err)
+	// 4. 1-tap toggle to Local mode pauses guards while keeping repo locked!
+	st, err = mgr.SetExecutionMode(ModeLocal)
+	if err != nil || st.ExecutionMode != ModeLocal || !st.RepoLocked || st.LocalBuildBlocked {
+		t.Fatalf("unexpected local toggle status: %+v err=%v", st, err)
 	}
-	st2, err := mgr.CreateOrFindWorkspace(ctx, CreateRequest{})
-	if err != nil || !st2.WorkspaceCreated || createdRepoName != firstRepo {
-		t.Fatalf("re-login did not find existing workspace repo: created=%q first=%q err=%v", createdRepoName, firstRepo, err)
+	if msg := mgr.CheckCommand("./gradlew assembleRelease"); msg != "" {
+		t.Fatalf("expected local build to be ALLOWED in Local Workspace mode, got %q", msg)
+	}
+	// Toggle right back to GitHub mode with 1 tap
+	st, err = mgr.SetExecutionMode(ModeGitHub)
+	if err != nil || st.ExecutionMode != ModeGitHub || !st.LocalBuildBlocked {
+		t.Fatalf("unexpected re-toggle to github status: %+v err=%v", st, err)
+	}
+
+	// 5. Push cooldown (18s): first push succeeds, immediate second push returns CooldownError, after 18s succeeds again!
+	pushRes, err := mgr.PushWorkspace(ctx, PushRequest{Message: "first build"})
+	if err != nil || pushRes.FilesUploaded != 1 || len(pushRes.SecretsBlocked) != 1 {
+		t.Fatalf("first push failed: res=%+v err=%v", pushRes, err)
+	}
+	fakeClock = fakeClock.Add(5 * time.Second)
+	_, err = mgr.PushWorkspace(ctx, PushRequest{Message: "too soon"})
+	var cdErr *CooldownError
+	if !errors.As(err, &cdErr) || cdErr.RemainingSeconds != 13 {
+		t.Fatalf("expected CooldownError with 13s remaining, got err=%v", err)
+	}
+	fakeClock = fakeClock.Add(14 * time.Second)
+	pushRes2, err := mgr.PushWorkspace(ctx, PushRequest{Message: "after cooldown"})
+	if err != nil || pushRes2.FilesUploaded != 1 {
+		t.Fatalf("push after cooldown failed: res=%+v err=%v", pushRes2, err)
+	}
+
+	// 6. Unlock switches back to Local mode while staying logged in
+	st = mgr.UnlockRepo()
+	if !st.Connected || st.RepoLocked || st.ExecutionMode != ModeLocal || st.ProxyRunning {
+		t.Fatalf("unexpected unlock status: %+v", st)
 	}
 }

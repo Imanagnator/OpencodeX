@@ -761,13 +761,14 @@ fun OpencodeChatScreen(
           onRefreshClockPermissions = viewModel::refreshAgentClockPermissions,
           onOpenAgentClockPanel = { viewModel.openPanel(ActivePanel.CLOCK) },
           onConnectGitHubCloud = viewModel::connectGitHubCloud,
-          onCreateCloudWorkspace = viewModel::createCloudWorkspace,
+          onRefreshGitHubRepos = viewModel::refreshGitHubRepos,
+          onLockGitHubRepo = viewModel::lockGitHubRepo,
+          onUnlockGitHubRepo = viewModel::unlockGitHubRepo,
+          onToggleWorkspaceMode = viewModel::toggleWorkspaceExecutionMode,
+          onSetGitHubPushCooldown = viewModel::setGitHubPushCooldown,
           onRefreshCloudWorkspace = { viewModel.refreshCloudWorkspace(fetchRuns = true) },
           onPushToCloudWorkspace = { viewModel.pushToCloudWorkspace() },
           onPullFromCloudWorkspace = viewModel::pullFromCloudWorkspace,
-          onCleanCloudWorkspace = viewModel::cleanCloudWorkspace,
-          onSetCloudVisibility = viewModel::setCloudVisibility,
-          onSetCloudAutoClean = viewModel::setCloudAutoClean,
           onLogoutGitHubCloud = viewModel::logoutGitHubCloud,
       )
     }

@@ -7,74 +7,84 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	// High ephemeral TCP port range (49152..65535) — strictly 5 digits max per
-	// TCP/IP specification, bound exclusively to loopback 127.0.0.1.
+	// High ephemeral TCP port range (49152..65535), bound exclusively to
+	// loopback 127.0.0.1.
 	proxyPortMin = 49152
 	proxyPortMax = 65535
 )
 
 // ScopedProxy runs a dedicated loopback-only HTTP server on 127.0.0.1:<random>
-// that translates a local-only custom API key (`ocx_cw_...`) into authenticated
-// GitHub REST API calls STRICTLY scoped to ONE Cloud Workspace repository and
-// ONLY hardcoded `contents` and `actions/workflows` endpoints.
+// that translates a local-only custom API key (`ocx_gh_...`) into authenticated
+// GitHub REST API calls STRICTLY locked to ONE user-selected repository and
+// ONLY hardcoded non-destructive `contents`, `actions`, and `workflows` endpoints.
 //
-// The real GitHub PAT never leaves this struct, never enters any workspace file
-// or shell environment, and can never be used to access other repositories or
-// delete the repository itself.
+// Security invariants:
+// - The real GitHub PAT never leaves this struct or enters any workspace file/env.
+// - Access to any other repository is impossible (owner/repo are hardcoded in URL).
+// - DELETE requests and force-pushes (`force: true`) are hard-blocked (403).
 type ScopedProxy struct {
-	mu           sync.RWMutex
-	upstreamBase string // defaults to https://api.github.com; overridable in tests
-	owner        string
-	repoName     string
-	realPAT      string
-	scopedKey    string
-	port         int
-	server       *http.Server
-	httpClient   *http.Client
-	running      bool
+	mu            sync.RWMutex
+	upstreamBase  string // defaults to https://api.github.com; overridable in tests
+	owner         string
+	repoName      string
+	defaultBranch string
+	realPAT       string
+	scopedKey     string
+	port          int
+	server        *http.Server
+	httpClient    *http.Client
+	onRateLimit   func(RateLimitInfo)
+	running       bool
 }
 
-func newScopedProxy(upstreamBase, owner, repoName, realPAT string) (*ScopedProxy, error) {
+func newScopedProxy(upstreamBase, owner, repoName, defaultBranch, realPAT string, onRateLimit func(RateLimitInfo)) (*ScopedProxy, error) {
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repoName) == "" || strings.TrimSpace(realPAT) == "" {
 		return nil, fmt.Errorf("owner, repoName, and PAT are required for scoped proxy")
 	}
 	if upstreamBase == "" {
 		upstreamBase = "https://api.github.com"
 	}
+	branch := strings.TrimSpace(defaultBranch)
+	if branch == "" {
+		branch = "main"
+	}
 	keyBytes := make([]byte, 32)
 	if _, err := rand.Read(keyBytes); err != nil {
 		return nil, fmt.Errorf("generate scoped key: %w", err)
 	}
-	scopedKey := "ocx_cw_" + hex.EncodeToString(keyBytes)
+	scopedKey := "ocx_gh_" + hex.EncodeToString(keyBytes)
 
 	ln, port, err := listenRandomLoopbackPort()
 	if err != nil {
-		return nil, fmt.Errorf("bind local cloud proxy: %w", err)
+		return nil, fmt.Errorf("bind local github proxy: %w", err)
 	}
 
 	p := &ScopedProxy{
-		upstreamBase: strings.TrimRight(upstreamBase, "/"),
-		owner:        owner,
-		repoName:     repoName,
-		realPAT:      realPAT,
-		scopedKey:    scopedKey,
-		port:         port,
+		upstreamBase:  strings.TrimRight(upstreamBase, "/"),
+		owner:         owner,
+		repoName:      repoName,
+		defaultBranch: branch,
+		realPAT:       realPAT,
+		scopedKey:     scopedKey,
+		port:          port,
+		onRateLimit:   onRateLimit,
 		httpClient: &http.Client{
 			Timeout: 90 * time.Second,
-			// Prevent automatic forwarding of Authorization header across
-			// third-party redirects (e.g., GitHub -> Azure Blob Storage for
-			// artifact zips and codeload tarballs).
+			// Never forward Authorization header across third-party redirects
+			// (e.g., GitHub -> Azure Blob Storage for artifact zips and tarballs).
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 6 {
 					return fmt.Errorf("too many redirects")
@@ -92,11 +102,11 @@ func newScopedProxy(upstreamBase, owner, repoName, realPAT string) (*ScopedProxy
 	mux.HandleFunc("/gh/workspace/", p.handleWorkspaceProxy)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if !p.verifyBearer(r.Header.Get("Authorization")) {
-			http.Error(w, `{"error":"unauthorized local cloud api key"}`, http.StatusUnauthorized)
+			http.Error(w, `{"error":"unauthorized local github api key"}`, http.StatusUnauthorized)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"scope":"contents+actions","localOnly":true}`))
+		_, _ = w.Write([]byte(`{"ok":true,"scope":"contents+actions+workflows","localOnly":true,"purgeDisabled":true}`))
 	})
 
 	p.server = &http.Server{
@@ -140,6 +150,12 @@ func (p *ScopedProxy) MaskedScopedKey() string {
 	return k[:11] + "…" + k[len(k)-4:]
 }
 
+func (p *ScopedProxy) DefaultBranch() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.defaultBranch
+}
+
 func (p *ScopedProxy) Stop() {
 	p.mu.Lock()
 	srv := p.server
@@ -170,11 +186,14 @@ func (p *ScopedProxy) verifyBearer(hdr string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
 
-// isAllowedWorkspacePath enforces the hardcoded permission policy:
-// ONLY `contents` (files, git data, tarball) and `actions/workflows` on the
-// single bound Cloud Workspace repo. Repo deletion, settings mutations,
-// webhooks, collaborators, and all other repositories are strictly forbidden.
-func isAllowedWorkspacePath(method, subPath string) bool {
+// isAllowedWorkspacePath enforces the hardcoded non-destructive permission policy:
+// ONLY `contents`, `actions`, and `workflows` on the single locked repository.
+// DELETE operations, repo purging, repo settings mutations, webhooks,
+// collaborators, and all other repositories are strictly forbidden.
+func isAllowedWorkspacePath(method, subPath, defaultBranch string) bool {
+	if method == http.MethodDelete {
+		return false
+	}
 	if subPath == "" || strings.Contains(subPath, "..") || strings.Contains(subPath, "\\") {
 		return false
 	}
@@ -182,24 +201,29 @@ func isAllowedWorkspacePath(method, subPath string) bool {
 		return false
 	}
 	clean := strings.TrimPrefix(subPath, "/")
+	branch := strings.TrimSpace(defaultBranch)
+	if branch == "" {
+		branch = "main"
+	}
+
 	switch {
-	// Contents & Git Data API (push, pull, orphan clean)
+	// Contents & Git Data API (read & non-destructive write only; NO DELETE)
 	case strings.HasPrefix(clean, "contents/"):
-		return method == http.MethodGet || method == http.MethodPut || method == http.MethodDelete
+		return method == http.MethodGet || method == http.MethodPut
 	case clean == "contents":
 		return method == http.MethodGet
 	case clean == "git/blobs" || clean == "git/trees" || clean == "git/commits":
 		return method == http.MethodPost
 	case strings.HasPrefix(clean, "git/blobs/") || strings.HasPrefix(clean, "git/trees/") || strings.HasPrefix(clean, "git/commits/"):
 		return method == http.MethodGet
-	case clean == "git/ref/heads/main" || clean == "git/refs/heads/main":
+	case clean == "git/ref/heads/"+branch || clean == "git/refs/heads/"+branch:
 		return method == http.MethodGet || method == http.MethodPatch
 	case clean == "git/refs":
 		return method == http.MethodPost
-	case clean == "tarball/main" || clean == "zipball/main":
+	case clean == "tarball/"+branch || clean == "zipball/"+branch:
 		return method == http.MethodGet
 
-	// GitHub Actions & Workflows (dispatch, status, logs, artifacts, clean runs)
+	// GitHub Actions & Workflows (dispatch, status, logs, artifact downloads ONLY; NO DELETE)
 	case clean == "actions/workflows":
 		return method == http.MethodGet
 	case strings.HasPrefix(clean, "actions/workflows/") && strings.HasSuffix(clean, "/dispatches"):
@@ -207,14 +231,13 @@ func isAllowedWorkspacePath(method, subPath string) bool {
 	case clean == "actions/runs":
 		return method == http.MethodGet
 	case strings.HasPrefix(clean, "actions/runs/"):
-		// Allow GET run/jobs/artifacts and DELETE run (for repo cleaning)
-		return method == http.MethodGet || method == http.MethodDelete
+		return method == http.MethodGet
 	case strings.HasPrefix(clean, "actions/jobs/") && strings.HasSuffix(clean, "/logs"):
 		return method == http.MethodGet
 	case strings.HasPrefix(clean, "actions/artifacts/") && strings.HasSuffix(clean, "/zip"):
 		return method == http.MethodGet
 	case strings.HasPrefix(clean, "actions/artifacts/"):
-		return method == http.MethodGet || method == http.MethodDelete
+		return method == http.MethodGet
 	default:
 		return false
 	}
@@ -222,13 +245,7 @@ func isAllowedWorkspacePath(method, subPath string) bool {
 
 func (p *ScopedProxy) handleWorkspaceProxy(w http.ResponseWriter, r *http.Request) {
 	if !p.verifyBearer(r.Header.Get("Authorization")) {
-		http.Error(w, `{"error":"unauthorized: invalid local cloud workspace api key"}`, http.StatusUnauthorized)
-		return
-	}
-
-	subPath := strings.TrimPrefix(r.URL.Path, "/gh/workspace/")
-	if !isAllowedWorkspacePath(r.Method, subPath) {
-		http.Error(w, `{"error":"forbidden: action outside hardcoded contents+actions cloud workspace scope"}`, http.StatusForbidden)
+		http.Error(w, `{"error":"unauthorized: invalid local github workspace api key"}`, http.StatusUnauthorized)
 		return
 	}
 
@@ -236,12 +253,42 @@ func (p *ScopedProxy) handleWorkspaceProxy(w http.ResponseWriter, r *http.Reques
 	upstreamBase := p.upstreamBase
 	owner := p.owner
 	repoName := p.repoName
+	branch := p.defaultBranch
 	pat := p.realPAT
+	onRateLimit := p.onRateLimit
 	p.mu.RUnlock()
 
-	if pat == "" || owner == "" || repoName == "" {
-		http.Error(w, `{"error":"cloud workspace proxy is disconnected"}`, http.StatusServiceUnavailable)
+	subPath := strings.TrimPrefix(r.URL.Path, "/gh/workspace/")
+	if !isAllowedWorkspacePath(r.Method, subPath, branch) {
+		http.Error(w, `{"error":"forbidden: action outside hardcoded non-destructive contents+actions+workflows locked repo scope"}`, http.StatusForbidden)
 		return
+	}
+
+	if pat == "" || owner == "" || repoName == "" {
+		http.Error(w, `{"error":"github workspace proxy is disconnected"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	var rawBody []byte
+	if r.Body != nil {
+		limited := io.LimitReader(r.Body, 25*1024*1024)
+		var err error
+		rawBody, err = io.ReadAll(limited)
+		if err != nil {
+			http.Error(w, `{"error":"failed reading request body"}`, http.StatusBadRequest)
+			return
+		}
+	}
+
+	// Hard-block force-push / history-rewrite attempts on git ref updates.
+	if r.Method == http.MethodPatch && strings.HasPrefix(strings.TrimPrefix(subPath, "/"), "git/refs/") && len(rawBody) > 0 {
+		var patchBody struct {
+			Force bool `json:"force"`
+		}
+		if json.Unmarshal(rawBody, &patchBody) == nil && patchBody.Force {
+			http.Error(w, `{"error":"forbidden: force-push and repo history wiping are permanently disabled"}`, http.StatusForbidden)
+			return
+		}
 	}
 
 	targetURL := fmt.Sprintf("%s/repos/%s/%s/%s", upstreamBase, url.PathEscape(owner), url.PathEscape(repoName), subPath)
@@ -250,16 +297,8 @@ func (p *ScopedProxy) handleWorkspaceProxy(w http.ResponseWriter, r *http.Reques
 	}
 
 	var bodyReader io.Reader
-	if r.Body != nil {
-		limited := io.LimitReader(r.Body, 25*1024*1024)
-		rawBody, err := io.ReadAll(limited)
-		if err != nil {
-			http.Error(w, `{"error":"failed reading request body"}`, http.StatusBadRequest)
-			return
-		}
-		if len(rawBody) > 0 {
-			bodyReader = bytes.NewReader(rawBody)
-		}
+	if len(rawBody) > 0 {
+		bodyReader = bytes.NewReader(rawBody)
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
@@ -270,7 +309,7 @@ func (p *ScopedProxy) handleWorkspaceProxy(w http.ResponseWriter, r *http.Reques
 	upReq.Header.Set("Authorization", "Bearer "+pat)
 	upReq.Header.Set("Accept", "application/vnd.github+json")
 	upReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	upReq.Header.Set("User-Agent", "OpencodeX-CloudWorkspace/5.1.0")
+	upReq.Header.Set("User-Agent", "OpencodeX-GitHubWorkspace/5.3.0")
 	if ct := r.Header.Get("Content-Type"); ct != "" {
 		upReq.Header.Set("Content-Type", ct)
 	}
@@ -282,11 +321,17 @@ func (p *ScopedProxy) handleWorkspaceProxy(w http.ResponseWriter, r *http.Reques
 	}
 	defer resp.Body.Close()
 
+	if onRateLimit != nil {
+		if rl, ok := parseRateLimitHeaders(resp.Header); ok {
+			onRateLimit(rl)
+		}
+	}
+
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.WriteHeader(resp.StatusCode)
-	// For JSON/text responses, scrub any accidental echo of the real PAT or raw repo name
+
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "json") || strings.Contains(ct, "text") {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
@@ -295,6 +340,31 @@ func (p *ScopedProxy) handleWorkspaceProxy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 256*1024*1024))
+}
+
+func parseRateLimitHeaders(h http.Header) (RateLimitInfo, bool) {
+	limitStr := strings.TrimSpace(h.Get("X-RateLimit-Limit"))
+	remStr := strings.TrimSpace(h.Get("X-RateLimit-Remaining"))
+	if limitStr == "" && remStr == "" {
+		return RateLimitInfo{}, false
+	}
+	limit, errL := strconv.Atoi(limitStr)
+	rem, errR := strconv.Atoi(remStr)
+	if errL != nil && errR != nil {
+		return RateLimitInfo{}, false
+	}
+	used, errU := strconv.Atoi(strings.TrimSpace(h.Get("X-RateLimit-Used")))
+	if errU != nil && limit >= rem && limit > 0 {
+		used = limit - rem
+	}
+	resetUnix, _ := strconv.ParseInt(strings.TrimSpace(h.Get("X-RateLimit-Reset")), 10, 64)
+	return RateLimitInfo{
+		Limit:       limit,
+		Used:        used,
+		Remaining:   rem,
+		ResetAtUnix: resetUnix,
+		UpdatedAtMs: time.Now().UnixMilli(),
+	}, true
 }
 
 func scrubToken(s, secret string) string {

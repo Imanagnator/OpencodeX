@@ -127,13 +127,14 @@ data class ProviderConfig(
     val agentClockSoundEnabled: Boolean = false,
     val ttsVoiceShortName: String = EdgeTtsEngine.DEFAULT_VOICE,
     val ttsRatePercent: Int = 0,
-    // v5.1.0: OpencodeX Cloud Workspace (PAT encrypted at rest via Android Keystore AES-256-GCM).
+    // v5.3.0: OpencodeX GitHub Workspace Automation (PAT encrypted at rest via Android Keystore AES-256-GCM).
     val githubPat: String = "",
     val githubMainUrl: String = "",
     val githubLogin: String = "",
-    val githubCloudVisibility: String = "public",
-    val githubCloudAutoClean: Boolean = true,
-    val githubWorkspaceCreated: Boolean = false,
+    val githubLockedRepo: String = "",
+    val githubLockedBranch: String = "main",
+    val githubExecutionMode: String = CloudWorkspaceStatus.MODE_LOCAL,
+    val githubPushCooldownSeconds: Int = CloudWorkspaceStatus.DEFAULT_PUSH_COOLDOWN_SECONDS,
 )
 
 /**

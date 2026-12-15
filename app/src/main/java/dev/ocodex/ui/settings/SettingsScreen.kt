@@ -90,8 +90,8 @@ enum class SettingsCategory(
   ),
   GITHUB(
       id = "github",
-      windowTitle = "GitHub Cloud",
-      windowSubtitle = "cloud workspace · local scoped proxy · remote builds",
+      windowTitle = "GitHub Workspace",
+      windowSubtitle = "local/github toggle · repo lock · actions · API limits",
   ),
 }
 
@@ -154,13 +154,14 @@ fun SettingsScreen(
     onRefreshClockPermissions: () -> Unit,
     onOpenAgentClockPanel: () -> Unit,
     onConnectGitHubCloud: (String, String) -> Unit,
-    onCreateCloudWorkspace: () -> Unit,
+    onRefreshGitHubRepos: () -> Unit,
+    onLockGitHubRepo: (String, String) -> Unit,
+    onUnlockGitHubRepo: () -> Unit,
+    onToggleWorkspaceMode: () -> Unit,
+    onSetGitHubPushCooldown: (Int) -> Unit,
     onRefreshCloudWorkspace: () -> Unit,
     onPushToCloudWorkspace: () -> Unit,
-    onPullFromCloudWorkspace: (Boolean) -> Unit,
-    onCleanCloudWorkspace: (Boolean) -> Unit,
-    onSetCloudVisibility: (String) -> Unit,
-    onSetCloudAutoClean: (Boolean) -> Unit,
+    onPullFromCloudWorkspace: () -> Unit,
     onLogoutGitHubCloud: () -> Unit,
 ) {
   val palette = LocalOpencodePalette.current
@@ -191,7 +192,7 @@ fun SettingsScreen(
               category = selectedCategory,
               active = true,
               size = 30.dp,
-              cloudActive = state.cloudWorkspace.workspaceCreated,
+              cloudActive = state.cloudWorkspace.isGitHubModeActive,
           )
           Spacer(Modifier.width(10.dp))
           Column(modifier = Modifier.weight(1f)) {
@@ -319,13 +320,14 @@ fun SettingsScreen(
                 GitHubCloudSettingsPane(
                     state = state,
                     onConnectGitHub = onConnectGitHubCloud,
-                    onCreateCloudWorkspace = onCreateCloudWorkspace,
+                    onRefreshGitHubRepos = onRefreshGitHubRepos,
+                    onLockGitHubRepo = onLockGitHubRepo,
+                    onUnlockGitHubRepo = onUnlockGitHubRepo,
+                    onToggleWorkspaceMode = onToggleWorkspaceMode,
+                    onSetPushCooldownSeconds = onSetGitHubPushCooldown,
                     onRefreshCloudWorkspace = onRefreshCloudWorkspace,
                     onPushToCloud = onPushToCloudWorkspace,
                     onPullFromCloud = onPullFromCloudWorkspace,
-                    onCleanCloudRepo = onCleanCloudWorkspace,
-                    onSetVisibility = onSetCloudVisibility,
-                    onSetAutoClean = onSetCloudAutoClean,
                     onLogoutGitHub = onLogoutGitHubCloud,
                 )
               }
@@ -380,7 +382,7 @@ fun SettingsScreen(
                 category = category,
                 active = active,
                 size = 38.dp,
-                cloudActive = state.cloudWorkspace.workspaceCreated,
+                cloudActive = state.cloudWorkspace.isGitHubModeActive,
             )
           }
           Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.border))

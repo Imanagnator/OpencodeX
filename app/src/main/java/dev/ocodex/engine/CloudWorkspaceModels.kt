@@ -18,6 +18,24 @@ data class NormalizedGitHubAccount(
     val strippedSubpath: Boolean,
 )
 
+data class GitHubRepoInfo(
+    val id: Long = 0L,
+    val owner: String = "",
+    val name: String = "",
+    val fullName: String = "",
+    val isPrivate: Boolean = false,
+    val defaultBranch: String = "main",
+    val updatedAt: String = "",
+)
+
+data class GitHubRateLimitInfo(
+    val limit: Int = 0,
+    val used: Int = 0,
+    val remaining: Int = 0,
+    val resetAtUnix: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
 data class CloudWorkflowRun(
     val id: Long = 0L,
     val name: String = "",
@@ -29,36 +47,58 @@ data class CloudWorkflowRun(
 )
 
 /**
- * Safe public snapshot of OpencodeX Cloud Workspace returned by the local Go bridge.
- * Security contract: the real GitHub PAT and raw random repository name are NEVER
- * present in this model.
+ * Safe public snapshot of OpencodeX GitHub Workspace Automation returned by
+ * the local Go bridge. Security contract: the real GitHub PAT is NEVER present
+ * in this model.
  */
 data class CloudWorkspaceStatus(
     val connected: Boolean = false,
     val githubLogin: String = "",
     val accountUrl: String = "",
-    val workspaceCreated: Boolean = false,
-    val workspaceId: String = "",
-    val visibility: String = "public",
-    val autoClean: Boolean = true,
+    val executionMode: String = MODE_LOCAL, // "local" | "github"
+    val repoLocked: Boolean = false,
+    val lockedRepoFullName: String = "",
+    val lockedRepoOwner: String = "",
+    val lockedRepoName: String = "",
+    val lockedRepoBranch: String = "main",
+    val lockedRepoPrivate: Boolean = false,
+    val localBuildBlocked: Boolean = false,
     val proxyRunning: Boolean = false,
     val proxyPort: Int = 0,
     val proxyUrl: String = "",
     val scopedKeyMasked: String = "",
-    val permissions: List<String> = listOf("contents:write", "actions:write", "workflows:write"),
+    val permissions: List<String> =
+        listOf("contents:write", "actions:write", "workflows:write", "no-delete", "single-repo-lock"),
     val secretGuardOn: Boolean = true,
+    val pushCooldownSeconds: Int = DEFAULT_PUSH_COOLDOWN_SECONDS,
+    val nextPushAllowedAtMs: Long = 0L,
+    val cooldownRemainingSec: Int = 0,
+    val rateLimit: GitHubRateLimitInfo = GitHubRateLimitInfo(),
+    val availableRepos: List<GitHubRepoInfo> = emptyList(),
     val lastSyncMs: Long = 0L,
-    val lastCleanMs: Long = 0L,
     val lastBuildStatus: String = "",
     val recentRuns: List<CloudWorkflowRun> = emptyList(),
     val lastError: String = "",
-)
+) {
+  val isGitHubModeActive: Boolean
+    get() = executionMode.equals(MODE_GITHUB, ignoreCase = true) && connected && repoLocked
+
+  companion object {
+    const val MODE_LOCAL = "local"
+    const val MODE_GITHUB = "github"
+    const val MIN_PUSH_COOLDOWN_SECONDS = 15
+    const val MAX_PUSH_COOLDOWN_SECONDS = 20
+    const val DEFAULT_PUSH_COOLDOWN_SECONDS = 18
+  }
+}
 
 data class CloudPushResult(
     val commitSha: String = "",
     val filesUploaded: Int = 0,
     val filesSkipped: Int = 0,
     val secretsBlocked: List<String> = emptyList(),
+    val cooldownSeconds: Int = CloudWorkspaceStatus.DEFAULT_PUSH_COOLDOWN_SECONDS,
+    val nextPushAllowedAtMs: Long = 0L,
     val message: String = "",
 )
 
@@ -68,13 +108,6 @@ data class CloudPullResult(
     val buildDir: String = "",
     val artifactFiles: List<String> = emptyList(),
     val runId: Long = 0L,
-    val cleanedAfterPull: Boolean = false,
-    val message: String = "",
-)
-
-data class CloudCleanResult(
-    val orphanCommitSha: String = "",
-    val runsDeleted: Int = 0,
     val message: String = "",
 )
 
@@ -119,27 +152,78 @@ object CloudWorkspaceParser {
 
   fun parseStatus(obj: JSONObject?): CloudWorkspaceStatus {
     if (obj == null) return CloudWorkspaceStatus()
+    val rawMode = obj.optString("executionMode", CloudWorkspaceStatus.MODE_LOCAL).lowercase()
+    val mode =
+        if (rawMode == CloudWorkspaceStatus.MODE_GITHUB) CloudWorkspaceStatus.MODE_GITHUB
+        else CloudWorkspaceStatus.MODE_LOCAL
+    val cooldown =
+        obj.optInt("pushCooldownSeconds", CloudWorkspaceStatus.DEFAULT_PUSH_COOLDOWN_SECONDS)
+            .coerceIn(
+                CloudWorkspaceStatus.MIN_PUSH_COOLDOWN_SECONDS,
+                CloudWorkspaceStatus.MAX_PUSH_COOLDOWN_SECONDS,
+            )
     return CloudWorkspaceStatus(
         connected = obj.optBoolean("connected", false),
         githubLogin = obj.optString("githubLogin", ""),
         accountUrl = obj.optString("accountUrl", ""),
-        workspaceCreated = obj.optBoolean("workspaceCreated", false),
-        workspaceId = obj.optString("workspaceId", ""),
-        visibility = obj.optString("visibility", "public").ifBlank { "public" },
-        autoClean = obj.optBoolean("autoClean", true),
+        executionMode = mode,
+        repoLocked = obj.optBoolean("repoLocked", false),
+        lockedRepoFullName = obj.optString("lockedRepoFullName", ""),
+        lockedRepoOwner = obj.optString("lockedRepoOwner", ""),
+        lockedRepoName = obj.optString("lockedRepoName", ""),
+        lockedRepoBranch = obj.optString("lockedRepoBranch", "main").ifBlank { "main" },
+        lockedRepoPrivate = obj.optBoolean("lockedRepoPrivate", false),
+        localBuildBlocked = obj.optBoolean("localBuildBlocked", false),
         proxyRunning = obj.optBoolean("proxyRunning", false),
         proxyPort = obj.optInt("proxyPort", 0),
         proxyUrl = obj.optString("proxyUrl", ""),
         scopedKeyMasked = obj.optString("scopedKeyMasked", ""),
         permissions = parseStringList(obj.optJSONArray("permissions")).ifEmpty {
-          listOf("contents:write", "actions:write", "workflows:write")
+          listOf("contents:write", "actions:write", "workflows:write", "no-delete", "single-repo-lock")
         },
         secretGuardOn = obj.optBoolean("secretGuardOn", true),
+        pushCooldownSeconds = cooldown,
+        nextPushAllowedAtMs = obj.optLong("nextPushAllowedAtMs", 0L),
+        cooldownRemainingSec = obj.optInt("cooldownRemainingSec", 0).coerceAtLeast(0),
+        rateLimit = parseRateLimit(obj.optJSONObject("rateLimit")),
+        availableRepos = parseRepos(obj.optJSONArray("availableRepos")),
         lastSyncMs = obj.optLong("lastSyncMs", 0L),
-        lastCleanMs = obj.optLong("lastCleanMs", 0L),
         lastBuildStatus = obj.optString("lastBuildStatus", ""),
         recentRuns = parseRuns(obj.optJSONArray("recentRuns")),
         lastError = obj.optString("lastError", ""),
+    )
+  }
+
+  fun parseRepos(arr: JSONArray?): List<GitHubRepoInfo> {
+    if (arr == null) return emptyList()
+    val out = mutableListOf<GitHubRepoInfo>()
+    for (i in 0 until arr.length()) {
+      val o = arr.optJSONObject(i) ?: continue
+      val fullName = o.optString("fullName", "")
+      if (fullName.isBlank()) continue
+      out.add(
+          GitHubRepoInfo(
+              id = o.optLong("id", 0L),
+              owner = o.optString("owner", ""),
+              name = o.optString("name", ""),
+              fullName = fullName,
+              isPrivate = o.optBoolean("private", false),
+              defaultBranch = o.optString("defaultBranch", "main").ifBlank { "main" },
+              updatedAt = o.optString("updatedAt", ""),
+          )
+      )
+    }
+    return out
+  }
+
+  fun parseRateLimit(obj: JSONObject?): GitHubRateLimitInfo {
+    if (obj == null) return GitHubRateLimitInfo()
+    return GitHubRateLimitInfo(
+        limit = obj.optInt("limit", 0).coerceAtLeast(0),
+        used = obj.optInt("used", 0).coerceAtLeast(0),
+        remaining = obj.optInt("remaining", 0).coerceAtLeast(0),
+        resetAtUnix = obj.optLong("resetAtUnix", 0L).coerceAtLeast(0L),
+        updatedAtMs = obj.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
     )
   }
 
@@ -170,6 +254,9 @@ object CloudWorkspaceParser {
         filesUploaded = obj.optInt("filesUploaded", 0),
         filesSkipped = obj.optInt("filesSkipped", 0),
         secretsBlocked = parseStringList(obj.optJSONArray("secretsBlocked")),
+        cooldownSeconds =
+            obj.optInt("cooldownSeconds", CloudWorkspaceStatus.DEFAULT_PUSH_COOLDOWN_SECONDS),
+        nextPushAllowedAtMs = obj.optLong("nextPushAllowedAtMs", 0L),
         message = obj.optString("message", ""),
     )
   }
@@ -182,16 +269,6 @@ object CloudWorkspaceParser {
         buildDir = obj.optString("buildDir", ""),
         artifactFiles = parseStringList(obj.optJSONArray("artifactFiles")),
         runId = obj.optLong("runId", 0L),
-        cleanedAfterPull = obj.optBoolean("cleanedAfterPull", false),
-        message = obj.optString("message", ""),
-    )
-  }
-
-  fun parseCleanResult(obj: JSONObject?): CloudCleanResult {
-    if (obj == null) return CloudCleanResult()
-    return CloudCleanResult(
-        orphanCommitSha = obj.optString("orphanCommitSha", ""),
-        runsDeleted = obj.optInt("runsDeleted", 0),
         message = obj.optString("message", ""),
     )
   }

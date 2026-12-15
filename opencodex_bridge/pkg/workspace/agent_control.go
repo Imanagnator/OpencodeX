@@ -202,6 +202,9 @@ func (h *ControlHub) StartJob(command, requestedDir, wakePrompt, wakeLabel strin
 	if err != nil {
 		return nil, err
 	}
+	if reason := h.ws.CheckCommandGuard(cmdStr); reason != "" {
+		return nil, fmt.Errorf("%s", reason)
+	}
 	if reason := packageInstallPreflight(cmdStr, dir); reason != "" {
 		return nil, fmt.Errorf("%s", reason)
 	}

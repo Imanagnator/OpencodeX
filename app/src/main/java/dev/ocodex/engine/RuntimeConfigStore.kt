@@ -45,9 +45,23 @@ class RuntimeConfigStore(context: Context) {
           githubPat = readSecret(KEY_GITHUB_PAT),
           githubMainUrl = prefs.getString(KEY_GITHUB_MAIN_URL, "").orEmpty(),
           githubLogin = prefs.getString(KEY_GITHUB_LOGIN, "").orEmpty(),
-          githubCloudVisibility = prefs.getString(KEY_GITHUB_VISIBILITY, "public").orEmpty().ifBlank { "public" },
-          githubCloudAutoClean = prefs.getBoolean(KEY_GITHUB_AUTO_CLEAN, true),
-          githubWorkspaceCreated = prefs.getBoolean(KEY_GITHUB_WORKSPACE_CREATED, false),
+          githubLockedRepo = prefs.getString(KEY_GITHUB_LOCKED_REPO, "").orEmpty(),
+          githubLockedBranch = prefs.getString(KEY_GITHUB_LOCKED_BRANCH, "main").orEmpty().ifBlank { "main" },
+          githubExecutionMode =
+              prefs.getString(KEY_GITHUB_EXECUTION_MODE, CloudWorkspaceStatus.MODE_LOCAL)
+                  .orEmpty()
+                  .lowercase()
+                  .let {
+                    if (it == CloudWorkspaceStatus.MODE_GITHUB) CloudWorkspaceStatus.MODE_GITHUB
+                    else CloudWorkspaceStatus.MODE_LOCAL
+                  },
+          githubPushCooldownSeconds =
+              prefs
+                  .getInt(KEY_GITHUB_PUSH_COOLDOWN_SEC, CloudWorkspaceStatus.DEFAULT_PUSH_COOLDOWN_SECONDS)
+                  .coerceIn(
+                      CloudWorkspaceStatus.MIN_PUSH_COOLDOWN_SECONDS,
+                      CloudWorkspaceStatus.MAX_PUSH_COOLDOWN_SECONDS,
+                  ),
       )
 
   fun save(config: ProviderConfig) {
@@ -83,9 +97,21 @@ class RuntimeConfigStore(context: Context) {
         .putString(KEY_GITHUB_PAT, writeSecret(config.githubPat.trim()))
         .putString(KEY_GITHUB_MAIN_URL, config.githubMainUrl.trim())
         .putString(KEY_GITHUB_LOGIN, config.githubLogin.trim())
-        .putString(KEY_GITHUB_VISIBILITY, config.githubCloudVisibility.trim().lowercase().ifBlank { "public" })
-        .putBoolean(KEY_GITHUB_AUTO_CLEAN, config.githubCloudAutoClean)
-        .putBoolean(KEY_GITHUB_WORKSPACE_CREATED, config.githubWorkspaceCreated)
+        .putString(KEY_GITHUB_LOCKED_REPO, config.githubLockedRepo.trim())
+        .putString(KEY_GITHUB_LOCKED_BRANCH, config.githubLockedBranch.trim().ifBlank { "main" })
+        .putString(
+            KEY_GITHUB_EXECUTION_MODE,
+            if (config.githubExecutionMode.equals(CloudWorkspaceStatus.MODE_GITHUB, ignoreCase = true))
+              CloudWorkspaceStatus.MODE_GITHUB
+            else CloudWorkspaceStatus.MODE_LOCAL,
+        )
+        .putInt(
+            KEY_GITHUB_PUSH_COOLDOWN_SEC,
+            config.githubPushCooldownSeconds.coerceIn(
+                CloudWorkspaceStatus.MIN_PUSH_COOLDOWN_SECONDS,
+                CloudWorkspaceStatus.MAX_PUSH_COOLDOWN_SECONDS,
+            ),
+        )
         .apply()
   }
 
@@ -157,45 +183,77 @@ class RuntimeConfigStore(context: Context) {
     prefs.edit().putInt(KEY_TTS_RATE_PERCENT, ratePercent.coerceIn(-40, 60)).apply()
   }
 
-  // ── v5.1.0: OpencodeX Cloud Workspace (encrypted GitHub PAT via KeyVault) ──
+  // ── v5.3.0: OpencodeX GitHub Workspace Automation (encrypted PAT via KeyVault) ──
 
-  fun saveGitHubCloudSession(
+  fun saveGitHubSession(
       pat: String,
       mainUrl: String,
       login: String,
-      visibility: String,
-      autoClean: Boolean,
+      pushCooldownSeconds: Int = CloudWorkspaceStatus.DEFAULT_PUSH_COOLDOWN_SECONDS,
   ) {
     prefs
         .edit()
         .putString(KEY_GITHUB_PAT, writeSecret(pat.trim()))
         .putString(KEY_GITHUB_MAIN_URL, mainUrl.trim())
         .putString(KEY_GITHUB_LOGIN, login.trim())
-        .putString(KEY_GITHUB_VISIBILITY, visibility.trim().lowercase().ifBlank { "public" })
-        .putBoolean(KEY_GITHUB_AUTO_CLEAN, autoClean)
+        .putInt(
+            KEY_GITHUB_PUSH_COOLDOWN_SEC,
+            pushCooldownSeconds.coerceIn(
+                CloudWorkspaceStatus.MIN_PUSH_COOLDOWN_SECONDS,
+                CloudWorkspaceStatus.MAX_PUSH_COOLDOWN_SECONDS,
+            ),
+        )
         .apply()
   }
 
-  fun setGitHubWorkspaceCreated(created: Boolean) {
-    prefs.edit().putBoolean(KEY_GITHUB_WORKSPACE_CREATED, created).apply()
+  fun setGitHubLockedRepo(repoFullName: String, defaultBranch: String, executionMode: String) {
+    val normMode =
+        if (executionMode.equals(CloudWorkspaceStatus.MODE_GITHUB, ignoreCase = true))
+          CloudWorkspaceStatus.MODE_GITHUB
+        else CloudWorkspaceStatus.MODE_LOCAL
+    prefs
+        .edit()
+        .putString(KEY_GITHUB_LOCKED_REPO, repoFullName.trim())
+        .putString(KEY_GITHUB_LOCKED_BRANCH, defaultBranch.trim().ifBlank { "main" })
+        .putString(KEY_GITHUB_EXECUTION_MODE, normMode)
+        .apply()
   }
 
-  fun setGitHubCloudVisibility(visibility: String) {
-    val norm = if (visibility.equals("private", ignoreCase = true)) "private" else "public"
-    prefs.edit().putString(KEY_GITHUB_VISIBILITY, norm).apply()
+  fun clearGitHubLockedRepo() {
+    prefs
+        .edit()
+        .remove(KEY_GITHUB_LOCKED_REPO)
+        .remove(KEY_GITHUB_LOCKED_BRANCH)
+        .putString(KEY_GITHUB_EXECUTION_MODE, CloudWorkspaceStatus.MODE_LOCAL)
+        .apply()
   }
 
-  fun setGitHubCloudAutoClean(autoClean: Boolean) {
-    prefs.edit().putBoolean(KEY_GITHUB_AUTO_CLEAN, autoClean).apply()
+  fun setGitHubExecutionMode(mode: String) {
+    val normMode =
+        if (mode.equals(CloudWorkspaceStatus.MODE_GITHUB, ignoreCase = true))
+          CloudWorkspaceStatus.MODE_GITHUB
+        else CloudWorkspaceStatus.MODE_LOCAL
+    prefs.edit().putString(KEY_GITHUB_EXECUTION_MODE, normMode).apply()
   }
 
-  fun clearGitHubCloudSession() {
+  fun setGitHubPushCooldownSeconds(seconds: Int) {
+    val clamped =
+        seconds.coerceIn(
+            CloudWorkspaceStatus.MIN_PUSH_COOLDOWN_SECONDS,
+            CloudWorkspaceStatus.MAX_PUSH_COOLDOWN_SECONDS,
+        )
+    prefs.edit().putInt(KEY_GITHUB_PUSH_COOLDOWN_SEC, clamped).apply()
+  }
+
+  fun clearGitHubSession() {
     prefs
         .edit()
         .remove(KEY_GITHUB_PAT)
         .remove(KEY_GITHUB_MAIN_URL)
         .remove(KEY_GITHUB_LOGIN)
-        .putBoolean(KEY_GITHUB_WORKSPACE_CREATED, false)
+        .remove(KEY_GITHUB_LOCKED_REPO)
+        .remove(KEY_GITHUB_LOCKED_BRANCH)
+        .putString(KEY_GITHUB_EXECUTION_MODE, CloudWorkspaceStatus.MODE_LOCAL)
         .apply()
   }
 
@@ -333,8 +391,9 @@ class RuntimeConfigStore(context: Context) {
     private const val KEY_GITHUB_PAT = "github_cloud_pat_enc"
     private const val KEY_GITHUB_MAIN_URL = "github_cloud_main_url"
     private const val KEY_GITHUB_LOGIN = "github_cloud_login"
-    private const val KEY_GITHUB_VISIBILITY = "github_cloud_visibility"
-    private const val KEY_GITHUB_AUTO_CLEAN = "github_cloud_auto_clean"
-    private const val KEY_GITHUB_WORKSPACE_CREATED = "github_cloud_workspace_created"
+    private const val KEY_GITHUB_LOCKED_REPO = "github_ws_locked_repo"
+    private const val KEY_GITHUB_LOCKED_BRANCH = "github_ws_locked_branch"
+    private const val KEY_GITHUB_EXECUTION_MODE = "github_ws_execution_mode"
+    private const val KEY_GITHUB_PUSH_COOLDOWN_SEC = "github_ws_push_cooldown_sec"
   }
 }

@@ -637,13 +637,13 @@ object RuntimeEnvironment {
     val shouldWriteAgents =
         !agentsMd.isFile ||
             existingAgents.length <= 2 ||
-            (existingAgents.startsWith("# OpencodeX Android Environment") && !existingAgents.contains("cloud-status"))
+            (existingAgents.startsWith("# OpencodeX Android Environment") && !existingAgents.contains("github-status"))
     if (shouldWriteAgents) {
       agentsMd.writeText(
           """
           # OpencodeX Android Environment
 
-          You are running inside **OpencodeX** on Android. You have a built-in CLI tool `ocodex-ctl` on `PATH` for controlling app lifecycle, Agent Clock Bot alarms, detached background jobs, the **Agent Swarm Engine** (local multi-bot workers at $0 AI cost), and **OpencodeX Cloud Workspace** (offload heavy builds to GitHub Actions via a local scoped proxy):
+          You are running inside **OpencodeX** on Android. You have a built-in CLI tool `ocodex-ctl` on `PATH` for controlling app lifecycle, Agent Clock Bot alarms, detached background jobs, the **Agent Swarm Engine** (local multi-bot workers at $0 AI cost), and **GitHub Workspace Automation** (compile apps on GitHub Actions inside the user's locked repository):
 
           - **Close or minimize app** (gated by user setting with a 5s cancel countdown):
             `ocodex-ctl close --reason "Task complete" --mode full` (or `--mode minimize`)
@@ -653,7 +653,7 @@ object RuntimeEnvironment {
               `ocodex-ctl clock --delay 10 --mode deep_sleep --label "Check CI" --prompt "Check GitHub Actions status and continue"`
             - Or automate a SEPARATE named session (`--session new_session --session-title "..."`):
               `ocodex-ctl clock --delay 30 --mode deep_sleep --session new_session --session-title "Nightly Audit" --label "Audit" --prompt "Run repository audit and summarize findings"`
-          - **Light Sleep Background Job** (for local builds/tests — keeps running while user switches apps and wakes you on exit with exit code + output tail):
+          - **Light Sleep Background Job** (for local builds/tests in Local Workspace mode — keeps running while user switches apps and wakes you on exit with exit code + output tail):
             `ocodex-ctl job-start --cmd "pytest -q" --label "Tests" --wake-prompt "Inspect the test output and summarize"`
             Check or stop jobs with `ocodex-ctl job-list` / `ocodex-ctl job-kill --id <id>`.
           - **Agent Swarm Engine** (multi-bot multitasking, self-healing retries, DO/DON'T learning Playbook, structured 256 KB technical memory — only wakes you on true dead ends with full bot attempt notes):
@@ -667,12 +667,12 @@ object RuntimeEnvironment {
               `ocodex-ctl swarm-learn --type do --title "Run Android tests" --trigger "test,gradle,unit" --cmd "./gradlew :app:testDebugUnitTest --no-daemon"`
               `ocodex-ctl swarm-learn --type dont --cmd "gradle clean" --reason "Slows builds unnecessarily"`
               `ocodex-ctl swarm-learn --type recipe --recipe-kind shell_recipe --title "Build release" --cmd "./gradlew assembleRelease" --verify "ls app/build/outputs/apk/release" --why "Verifies signed APK artifact exists"`
-          - **OpencodeX Cloud Workspace** (compile heavy apps on GitHub Actions using the local scoped proxy — real PAT and repo name stay hidden; Secret Guard blocks `.env`/keystores automatically):
-            - Check connection & local proxy status: `ocodex-ctl cloud-status`
-            - Upload local project + `.github/workflows/*.yml` to the Cloud Workspace: `ocodex-ctl cloud-push --msg "Build app"`
-            - Trigger a cloud build workflow & check status: `ocodex-ctl cloud-dispatch --workflow build.yml` and `ocodex-ctl cloud-runs`
-            - Download BOTH source code (`workspace/cloud_source/`) and compiled build artifacts (`workspace/cloud_builds/run_<id>/`) to the phone, then purge the cloud repo contents & history while keeping the workspace connected:
-              `ocodex-ctl cloud-pull --auto-clean` (or clean manually via `ocodex-ctl cloud-clean --pull-first`)
+          - **GitHub Workspace Automation** (when switched to GitHub Workspace mode with a locked repo, local app scaffolding & local compilation are blocked and AI is strictly locked to the chosen repository — Secret Guard blocks `.env`/keystores automatically, a 15–20s cooldown is enforced between pushes, and repo purging is permanently disabled):
+            - Check execution mode, locked repo, API rate limit & cooldown: `ocodex-ctl github-status`
+            - Push project source + `.github/workflows/*.yml` to the locked repo (respects 15–20s cooldown): `ocodex-ctl github-push --msg "Build app"`
+            - Trigger a GitHub Actions workflow & check run status: `ocodex-ctl github-dispatch --workflow build.yml` and `ocodex-ctl github-runs`
+            - Download source code (`github_source/`) and compiled GitHub Actions build artifacts (`github_builds/run_<id>/`) into the active project folder (non-destructive):
+              `ocodex-ctl github-pull --build-dir .`
           """
               .trimIndent() + "\n",
           StandardCharsets.UTF_8,

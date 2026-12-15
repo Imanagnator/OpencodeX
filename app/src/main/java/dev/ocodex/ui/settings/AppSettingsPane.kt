@@ -228,7 +228,8 @@ fun AppSettingsPane(
       onConfigure = { onOpenCategory(SettingsCategory.BYOAK_HARNESS) },
   )
   Spacer(Modifier.height(7.dp))
-  val cloudActive = state.cloudWorkspace.workspaceCreated
+  val githubActive = state.cloudWorkspace.isGitHubModeActive
+  val repoLocked = state.cloudWorkspace.repoLocked
   val cloudLoggedIn = state.cloudWorkspace.connected || cfg.githubLogin.isNotBlank()
   Row(
       modifier =
@@ -237,7 +238,7 @@ fun AppSettingsPane(
               .background(palette.surface)
               .border(
                   width = 1.dp,
-                  color = if (cloudActive) palette.green.copy(alpha = 0.55f) else palette.border,
+                  color = if (githubActive) palette.green.copy(alpha = 0.6f) else palette.border,
                   shape = RoundedCornerShape(13.dp),
               )
               .clickable { onOpenCategory(SettingsCategory.GITHUB) }
@@ -250,19 +251,19 @@ fun AppSettingsPane(
         modifier =
             Modifier.size(34.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (cloudActive) palette.green.copy(alpha = 0.16f) else palette.surface2),
+                .background(if (githubActive) palette.green.copy(alpha = 0.16f) else palette.surface2),
         contentAlignment = Alignment.Center,
     ) {
       Icon(
-          imageVector = if (cloudActive) Icons.Outlined.CloudDone else Icons.Outlined.CloudQueue,
+          imageVector = if (githubActive) Icons.Outlined.CloudDone else Icons.Outlined.CloudQueue,
           contentDescription = null,
-          tint = if (cloudActive) palette.green else palette.accent,
+          tint = if (githubActive) palette.green else palette.accent,
           modifier = Modifier.size(18.dp),
       )
     }
     Column(modifier = Modifier.weight(1f)) {
       Text(
-          text = "GitHub Cloud Workspace",
+          text = "GitHub Workspace",
           style =
               TextStyle(
                   fontFamily = PlusJakartaFamily,
@@ -274,12 +275,16 @@ fun AppSettingsPane(
       Text(
           text =
               when {
-                cloudActive -> "Active (${state.cloudWorkspace.workspaceId}) · Local proxy 127.0.0.1:${state.cloudWorkspace.proxyPort}"
-                cloudLoggedIn -> "Connected as @${state.cloudWorkspace.githubLogin.ifBlank { cfg.githubLogin }} · Tap to create workspace"
-                else -> "Encrypted PAT · Hidden build repo · Local scoped proxy"
+                githubActive ->
+                    "GitHub Workspace ON · Locked to ${state.cloudWorkspace.lockedRepoFullName}"
+                repoLocked ->
+                    "Local Workspace ON · Ready to switch (${state.cloudWorkspace.lockedRepoFullName})"
+                cloudLoggedIn ->
+                    "Connected as @${state.cloudWorkspace.githubLogin.ifBlank { cfg.githubLogin }} · Tap to pick & lock repo"
+                else -> "1-tap Local/GitHub toggle · Repo lock · Actions CI · API meter"
               },
           style = MonoPillStyle,
-          color = if (cloudActive) palette.green else palette.muted,
+          color = if (githubActive) palette.green else palette.muted,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
       )

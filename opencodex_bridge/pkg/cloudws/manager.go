@@ -6,15 +6,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,9 +25,6 @@ import (
 )
 
 const (
-	workspaceRepoPrefix = "ocx-cw-"
-	workspaceMarker     = "[ocx-cloud-workspace]"
-	workspaceTopic      = "opencodex-cloud-workspace"
 	maxUploadFileBytes  = 2 * 1024 * 1024 // 2 MB per source file
 	maxUploadFilesCount = 450
 	maxExtractFileBytes = 200 * 1024 * 1024 // 200 MB per artifact (APKs/binaries)
@@ -38,48 +32,70 @@ const (
 
 var (
 	githubOwnerRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+	githubRepoRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 	secretTokenRe = regexp.MustCompile(`(?:github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{30,}|sk-[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9\-_]{20,})`)
 )
 
-// Manager owns the authenticated GitHub Cloud Workspace lifecycle, local
-// loopback ScopedProxy, push/pull/artifact downloads, and safe repo content
-// cleaning (orphan commit + run cleanup while keeping the workspace connected).
+// Manager owns the authenticated GitHub Workspace Automation lifecycle:
+// - Encrypted GitHub account login (PAT held strictly in RAM)
+// - Dropdown repository listing & single-repo strict Lock/Unlock
+// - 1-tap Execution Mode switching ("local" <-> "github") with local build lock
+// - Local loopback ScopedProxy (non-destructive Contents + Actions + Workflows ONLY)
+// - Live GitHub API rate-limit tracking (Used / Max / Remaining / Reset)
+// - Server-enforced 15..20s push cooldown between pushes
+// - Safe push/dispatch/runs/pull into the active Project Space folder (zero repo purging!)
 type Manager struct {
-	mu           sync.Mutex
-	ws           *workspace.Service
-	githubAPI    string // https://api.github.com (overridable in tests)
-	httpClient   *http.Client
-	connected    bool
-	pat          string // kept strictly in memory; persisted ONLY encrypted in Android Keystore
-	owner        string
-	accountURL   string
-	repoName     string // intentionally hidden from UI status snapshots
-	workspaceID  string // 7-digit masked display ID
-	visibility   string // "public" | "private"
-	autoClean    bool
-	proxy        *ScopedProxy
-	lastSyncMs   int64
-	lastCleanMs  int64
-	lastBuild    string
-	recentRuns   []WorkflowRunInfo
-	lastError    string
+	mu              sync.Mutex
+	pushMu          sync.Mutex
+	ws              *workspace.Service
+	githubAPI       string // https://api.github.com (overridable in tests)
+	httpClient      *http.Client
+	nowFn           func() time.Time // overridable in tests for cooldown verification
+	connected       bool
+	pat             string // kept strictly in memory; persisted ONLY encrypted in Android Keystore
+	owner           string
+	accountURL      string
+	executionMode   string // "local" | "github"
+	repoLocked      bool
+	lockedOwner     string
+	lockedRepo      string
+	lockedBranch    string
+	lockedPrivate   bool
+	pushCooldownSec int
+	lastPushAt      time.Time
+	rateLimit       RateLimitInfo
+	availableRepos  []RepoInfo
+	proxy           *ScopedProxy
+	lastSyncMs      int64
+	lastBuild       string
+	recentRuns      []WorkflowRunInfo
+	lastError       string
 }
 
 func NewManager(ws *workspace.Service) *Manager {
 	return &Manager{
-		ws:         ws,
-		githubAPI:  "https://api.github.com",
-		httpClient: &http.Client{Timeout: 60 * time.Second},
-		visibility: "public",
-		autoClean:  true,
-		recentRuns: []WorkflowRunInfo{},
+		ws:              ws,
+		githubAPI:       "https://api.github.com",
+		httpClient:      &http.Client{Timeout: 60 * time.Second},
+		nowFn:           time.Now,
+		executionMode:   ModeLocal,
+		pushCooldownSec: DefaultPushCooldownSeconds,
+		availableRepos:  []RepoInfo{},
+		recentRuns:      []WorkflowRunInfo{},
 	}
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
 }
 
 // NormalizeGitHubOwner accepts:
 //   - "https://github.com/xxxxx"
 //   - "github.com/xxxxx"
-//   - "https://github.com/xxxxx/abcd" (automatically removes "/abcd"!)
+//   - "https://github.com/xxxxx/abcd" (automatically removes "/abcd")
 //   - "github.com/xxxxx/abcd/tree/main"
 //   - "xxxxx"
 // and returns (owner="xxxxx", accountURL="https://github.com/xxxxx").
@@ -119,7 +135,8 @@ func NormalizeGitHubOwner(raw string) (string, string, error) {
 }
 
 // Connect authenticates the PAT against GitHub, validates it matches the
-// normalized GitHub account link (if provided), and keeps the session ready.
+// normalized GitHub account link (if provided), fetches accessible repositories
+// for the Settings dropdown, and captures live GitHub API rate limits.
 func (m *Manager) Connect(ctx context.Context, req ConnectRequest) (Status, error) {
 	pat := strings.TrimSpace(req.PAT)
 	if pat == "" {
@@ -132,20 +149,14 @@ func (m *Manager) Connect(ctx context.Context, req ConnectRequest) (Status, erro
 
 	userLogin, err := m.fetchAuthenticatedLogin(ctx, pat)
 	if err != nil {
-		m.mu.Lock()
-		m.lastError = err.Error()
-		m.mu.Unlock()
+		m.setError(err.Error())
 		return m.Status(), err
 	}
 	if expectedOwner != "" && !strings.EqualFold(expectedOwner, userLogin) {
 		msg := fmt.Errorf("PAT belongs to @%s, which does not match github.com/%s", userLogin, expectedOwner)
-		m.mu.Lock()
-		m.lastError = msg.Error()
-		m.mu.Unlock()
+		m.setError(msg.Error())
 		return m.Status(), msg
 	}
-
-	vis := normalizeVisibility(req.Visibility)
 
 	m.mu.Lock()
 	if m.proxy != nil {
@@ -156,126 +167,323 @@ func (m *Manager) Connect(ctx context.Context, req ConnectRequest) (Status, erro
 	m.pat = pat
 	m.owner = userLogin
 	m.accountURL = "https://github.com/" + userLogin
-	m.repoName = ""
-	m.workspaceID = ""
-	m.visibility = vis
-	if req.AutoClean != nil {
-		m.autoClean = *req.AutoClean
+	m.repoLocked = false
+	m.lockedOwner = ""
+	m.lockedRepo = ""
+	m.lockedBranch = ""
+	m.lockedPrivate = false
+	m.executionMode = ModeLocal
+	if req.PushCooldownSeconds > 0 {
+		m.pushCooldownSec = clampCooldownSeconds(req.PushCooldownSeconds)
 	}
+	m.recentRuns = []WorkflowRunInfo{}
+	m.lastBuild = ""
 	m.lastError = ""
 	m.mu.Unlock()
 
-	clearCloudEnvVars()
+	clearGitHubEnvVars()
+
+	// Populate dropdown repos and rate-limit meter immediately (best-effort)
+	_, _ = m.ListRepos(ctx)
+	_, _ = m.RefreshRateLimit(ctx)
+
 	return m.Status(), nil
 }
 
-// CreateOrFindWorkspace checks the logged-in GitHub account for an existing
-// OpencodeX Cloud Workspace repo (marker `[ocx-cloud-workspace]` + prefix
-// `ocx-cw-`). If found, reconnects to it; if not found (first time or deleted
-// by user on GitHub), creates a new random-named repo, then launches the
-// local-only random-port ScopedProxy with a custom Contents+Actions API key.
-func (m *Manager) CreateOrFindWorkspace(ctx context.Context, req CreateRequest) (Status, error) {
+// ListRepos fetches the authenticated user's accessible repositories for the
+// Settings dropdown selector.
+func (m *Manager) ListRepos(ctx context.Context) ([]RepoInfo, error) {
 	m.mu.Lock()
-	if !m.connected || m.pat == "" || m.owner == "" {
+	if !m.connected || m.pat == "" {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("connect your GitHub account first")
+	}
+	pat := m.pat
+	m.mu.Unlock()
+
+	status, body, err := m.githubDirectRequest(ctx, pat, http.MethodGet, "/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page=100", nil)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("could not list GitHub repositories (HTTP %d): %s", status, truncateStr(string(body), 180))
+	}
+	var rawRepos []struct {
+		ID            int64  `json:"id"`
+		Name          string `json:"name"`
+		FullName      string `json:"full_name"`
+		Private       bool   `json:"private"`
+		DefaultBranch string `json:"default_branch"`
+		UpdatedAt     string `json:"updated_at"`
+		Owner         struct {
+			Login string `json:"login"`
+		} `json:"owner"`
+	}
+	if err := json.Unmarshal(body, &rawRepos); err != nil {
+		return nil, fmt.Errorf("parse repositories: %w", err)
+	}
+	repos := make([]RepoInfo, 0, len(rawRepos))
+	for _, r := range rawRepos {
+		owner := strings.TrimSpace(r.Owner.Login)
+		name := strings.TrimSpace(r.Name)
+		if owner == "" || name == "" {
+			continue
+		}
+		branch := strings.TrimSpace(r.DefaultBranch)
+		if branch == "" {
+			branch = "main"
+		}
+		full := strings.TrimSpace(r.FullName)
+		if full == "" {
+			full = owner + "/" + name
+		}
+		repos = append(repos, RepoInfo{
+			ID:            r.ID,
+			Owner:         owner,
+			Name:          name,
+			FullName:      full,
+			Private:       r.Private,
+			DefaultBranch: branch,
+			UpdatedAt:     r.UpdatedAt,
+		})
+	}
+
+	m.mu.Lock()
+	m.availableRepos = repos
+	m.mu.Unlock()
+	return repos, nil
+}
+
+// LockRepo locks the GitHub Workspace strictly to a single user-selected
+// repository from the dropdown, starts the local loopback ScopedProxy bound
+// exclusively to that repository, and activates the requested execution mode.
+func (m *Manager) LockRepo(ctx context.Context, req LockRepoRequest) (Status, error) {
+	m.mu.Lock()
+	if !m.connected || m.pat == "" {
 		m.mu.Unlock()
 		return m.Status(), fmt.Errorf("connect your GitHub account first")
 	}
 	pat := m.pat
-	owner := m.owner
-	vis := m.visibility
-	if strings.TrimSpace(req.Visibility) != "" {
-		vis = normalizeVisibility(req.Visibility)
-		m.visibility = vis
-	}
-	if req.AutoClean != nil {
-		m.autoClean = *req.AutoClean
-	}
-	existingRepo := m.repoName
-	existingProxy := m.proxy
+	defaultOwner := m.owner
 	m.mu.Unlock()
 
-	// If we already have an active repo in memory, confirm it wasn't deleted on GitHub.
-	if existingRepo != "" && existingProxy != nil {
-		if m.repoExistsOnGitHub(ctx, pat, owner, existingRepo) {
-			return m.Status(), nil
-		}
-		// User deleted it on GitHub — stop old proxy and recreate!
-		existingProxy.Stop()
-		m.mu.Lock()
-		m.proxy = nil
-		m.repoName = ""
-		m.workspaceID = ""
-		m.mu.Unlock()
-	}
-
-	// 1. Search GitHub for an existing OpencodeX Cloud Workspace repo first
-	//    (handles logout + re-login seamlessly without creating duplicate repos!).
-	foundName, foundPrivate, foundID, err := m.findExistingWorkspaceRepo(ctx, pat, owner)
+	owner, repoName, err := parseOwnerRepo(req.RepoFullName, defaultOwner)
 	if err != nil {
 		m.setError(err.Error())
 		return m.Status(), err
 	}
 
-	var repoName string
-	var repoID int64
-	if foundName != "" {
-		repoName = foundName
-		repoID = foundID
-		if foundPrivate {
-			vis = "private"
-		} else {
-			vis = "public"
+	// Verify repository exists & is accessible with this PAT, and read its real default branch.
+	status, body, err := m.githubDirectRequest(ctx, pat, http.MethodGet, "/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repoName), nil)
+	if err != nil {
+		m.setError(err.Error())
+		return m.Status(), err
+	}
+	if status != http.StatusOK {
+		msg := fmt.Errorf("cannot access repository %s/%s (HTTP %d — verify PAT grants Contents, Actions, and Workflows Read & Write on this repo)", owner, repoName, status)
+		m.setError(msg.Error())
+		return m.Status(), msg
+	}
+	var meta struct {
+		Name          string `json:"name"`
+		Private       bool   `json:"private"`
+		DefaultBranch string `json:"default_branch"`
+		Owner         struct {
+			Login string `json:"login"`
+		} `json:"owner"`
+	}
+	if err := json.Unmarshal(body, &meta); err == nil {
+		if strings.TrimSpace(meta.Owner.Login) != "" {
+			owner = strings.TrimSpace(meta.Owner.Login)
 		}
-	} else {
-		// 2. Not found -> create a new random-named repo
-		createdName, createdID, err := m.createRandomWorkspaceRepo(ctx, pat, vis == "private")
-		if err != nil {
-			m.setError(err.Error())
-			return m.Status(), err
+		if strings.TrimSpace(meta.Name) != "" {
+			repoName = strings.TrimSpace(meta.Name)
 		}
-		repoName = createdName
-		repoID = createdID
-		// Tag with topic (best-effort; description marker already identifies it)
-		_ = m.applyWorkspaceTopic(ctx, pat, owner, repoName)
+	}
+	branch := strings.TrimSpace(meta.DefaultBranch)
+	if branch == "" {
+		branch = strings.TrimSpace(req.DefaultBranch)
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	isPrivate := meta.Private
+	if req.Private != nil && body == nil {
+		isPrivate = *req.Private
 	}
 
-	proxy, err := newScopedProxy(m.githubAPI, owner, repoName, pat)
+	proxy, err := newScopedProxy(m.githubAPI, owner, repoName, branch, pat, m.recordRateLimit)
 	if err != nil {
 		m.setError(err.Error())
 		return m.Status(), err
 	}
 
-	wsID := deriveSevenDigitWorkspaceID(owner, repoName, repoID)
+	mode := ModeGitHub
+	if reqMode := normalizeMode(req.ExecutionMode); reqMode != "" {
+		mode = reqMode
+	}
 
 	m.mu.Lock()
 	if m.proxy != nil {
 		m.proxy.Stop()
 	}
-	m.repoName = repoName
-	m.workspaceID = wsID
-	m.visibility = vis
 	m.proxy = proxy
+	m.repoLocked = true
+	m.lockedOwner = owner
+	m.lockedRepo = repoName
+	m.lockedBranch = branch
+	m.lockedPrivate = isPrivate
+	m.executionMode = mode
+	if req.PushCooldownSeconds > 0 {
+		m.pushCooldownSec = clampCooldownSeconds(req.PushCooldownSeconds)
+	}
+	m.recentRuns = []WorkflowRunInfo{}
+	m.lastBuild = ""
 	m.lastError = ""
 	m.mu.Unlock()
 
-	// Expose ONLY the local-only proxy URL & scoped local API key to child shells.
-	// NEVER expose the real PAT or raw repo name!
-	_ = os.Setenv("OCODEX_CLOUD_PROXY_URL", proxy.BaseURL())
-	_ = os.Setenv("OCODEX_CLOUD_API_KEY", proxy.ScopedKey())
+	publishGitHubEnvVars(proxy.BaseURL(), proxy.ScopedKey(), owner+"/"+repoName, mode)
 
 	// Populate initial recent runs (best-effort)
 	_, _ = m.ListRuns(ctx, 8)
 	return m.Status(), nil
 }
 
+// UnlockRepo releases the locked repository, stops the scoped loopback proxy,
+// and safely switches execution mode back to Local Workspace while staying
+// logged in to GitHub so the user can choose another repo from the dropdown.
+func (m *Manager) UnlockRepo() Status {
+	m.mu.Lock()
+	if m.proxy != nil {
+		m.proxy.Stop()
+		m.proxy = nil
+	}
+	m.repoLocked = false
+	m.lockedOwner = ""
+	m.lockedRepo = ""
+	m.lockedBranch = ""
+	m.lockedPrivate = false
+	m.executionMode = ModeLocal
+	m.recentRuns = []WorkflowRunInfo{}
+	m.lastBuild = ""
+	m.lastError = ""
+	m.mu.Unlock()
+	clearGitHubEnvVars()
+	return m.Status()
+}
+
+// SetExecutionMode toggles between "local" (Local Workspace — local builds
+// allowed) and "github" (GitHub Workspace — local builds blocked, strict locked
+// repo isolation enforced).
+func (m *Manager) SetExecutionMode(rawMode string) (Status, error) {
+	mode := normalizeMode(rawMode)
+	if mode == "" {
+		return m.Status(), fmt.Errorf("executionMode must be %q or %q", ModeLocal, ModeGitHub)
+	}
+	m.mu.Lock()
+	if mode == ModeGitHub {
+		if !m.connected || !m.repoLocked || m.proxy == nil || m.lockedOwner == "" || m.lockedRepo == "" {
+			m.mu.Unlock()
+			return m.Status(), fmt.Errorf("select and lock a GitHub repository first before switching to GitHub Workspace")
+		}
+	}
+	m.executionMode = mode
+	m.lastError = ""
+	var proxyURL, scopedKey, fullName string
+	if m.proxy != nil && m.repoLocked {
+		proxyURL = m.proxy.BaseURL()
+		scopedKey = m.proxy.ScopedKey()
+		fullName = m.lockedOwner + "/" + m.lockedRepo
+	}
+	m.mu.Unlock()
+
+	if proxyURL != "" {
+		publishGitHubEnvVars(proxyURL, scopedKey, fullName, mode)
+	} else {
+		_ = os.Setenv("OCODEX_WORKSPACE_MODE", mode)
+	}
+	return m.Status(), nil
+}
+
+// SetPushCooldown updates the enforced cooldown between pushes (strictly clamped
+// to 15..20 seconds).
+func (m *Manager) SetPushCooldown(seconds int) Status {
+	clamped := clampCooldownSeconds(seconds)
+	m.mu.Lock()
+	m.pushCooldownSec = clamped
+	m.mu.Unlock()
+	return m.Status()
+}
+
+// RefreshRateLimit calls GitHub's free `/rate_limit` endpoint (0 quota cost)
+// and updates the live core API quota snapshot.
+func (m *Manager) RefreshRateLimit(ctx context.Context) (RateLimitInfo, error) {
+	m.mu.Lock()
+	if !m.connected || m.pat == "" {
+		m.mu.Unlock()
+		return RateLimitInfo{}, fmt.Errorf("connect your GitHub account first")
+	}
+	pat := m.pat
+	m.mu.Unlock()
+
+	status, body, err := m.githubDirectRequest(ctx, pat, http.MethodGet, "/rate_limit", nil)
+	if err != nil {
+		return RateLimitInfo{}, err
+	}
+	if status != http.StatusOK {
+		return RateLimitInfo{}, fmt.Errorf("rate limit fetch failed (HTTP %d)", status)
+	}
+	var parsed struct {
+		Resources struct {
+			Core struct {
+				Limit     int   `json:"limit"`
+				Used      int   `json:"used"`
+				Remaining int   `json:"remaining"`
+				Reset     int64 `json:"reset"`
+			} `json:"core"`
+		} `json:"resources"`
+		Rate struct {
+			Limit     int   `json:"limit"`
+			Used      int   `json:"used"`
+			Remaining int   `json:"remaining"`
+			Reset     int64 `json:"reset"`
+		} `json:"rate"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return RateLimitInfo{}, err
+	}
+	core := parsed.Resources.Core
+	if core.Limit == 0 && parsed.Rate.Limit > 0 {
+		core = parsed.Rate
+	}
+	if core.Used == 0 && core.Limit > 0 && core.Remaining <= core.Limit {
+		core.Used = core.Limit - core.Remaining
+	}
+	rl := RateLimitInfo{
+		Limit:       core.Limit,
+		Used:        core.Used,
+		Remaining:   core.Remaining,
+		ResetAtUnix: core.Reset,
+		UpdatedAtMs: m.now().UnixMilli(),
+	}
+	m.recordRateLimit(rl)
+	return rl, nil
+}
+
 // PushWorkspace uploads project source files from the local workspace to the
-// Cloud Workspace repo through the local ScopedProxy (enforcing secret blocking
-// and PAT scrubbing so sensitive files never leave the device).
+// locked GitHub repository through the local ScopedProxy, enforcing:
+// 1. Server-side 15..20s push cooldown between pushes
+// 2. Secret Guard (blocks .env, keystores, SSH keys, embedded PAT/API tokens)
+// 3. Non-force fast-forward commit update on the locked repo's default branch
 func (m *Manager) PushWorkspace(ctx context.Context, req PushRequest) (PushResult, error) {
-	proxy, pat, err := m.requireActiveProxy()
+	m.pushMu.Lock()
+	defer m.pushMu.Unlock()
+
+	proxy, pat, branch, cooldownSec, err := m.requireActiveProxyWithCooldownCheck()
 	if err != nil {
 		return PushResult{}, err
 	}
+
 	rootDir := ""
 	if m.ws != nil {
 		resolved, jerr := m.ws.JailResolve(req.Dir)
@@ -290,10 +498,10 @@ func (m *Manager) PushWorkspace(ctx context.Context, req PushRequest) (PushResul
 		return PushResult{}, fmt.Errorf("workspace directory is empty")
 	}
 
-	// Get current main HEAD commit SHA via ScopedProxy
-	headSHA, err := m.proxyGetMainRefSHA(ctx, proxy)
+	// Get current HEAD commit SHA of the locked repo's default branch via ScopedProxy.
+	headSHA, err := m.proxyGetBranchRefSHA(ctx, proxy, branch)
 	if err != nil {
-		return PushResult{}, fmt.Errorf("cannot read cloud workspace main branch (if repo was deleted, recreate cloud workspace): %w", err)
+		return PushResult{}, fmt.Errorf("cannot read locked repo branch %q (ensure the repo is initialized and PAT has Contents Read & Write): %w", branch, err)
 	}
 
 	type treeEntry struct {
@@ -346,7 +554,7 @@ func (m *Manager) PushWorkspace(ctx context.Context, req PushRequest) (PushResul
 			skipped++
 			return nil
 		}
-		// Secret-content guard: never upload the user's real PAT or leaked API keys
+		// Secret-content guard: never upload the user's real PAT or leaked API keys.
 		if !isBinaryContent(raw) {
 			text := string(raw)
 			if (pat != "" && strings.Contains(text, pat)) || secretTokenRe.MatchString(text) {
@@ -376,16 +584,17 @@ func (m *Manager) PushWorkspace(ctx context.Context, req PushRequest) (PushResul
 		return PushResult{}, walkErr
 	}
 	if len(entries) == 0 {
-		return PushResult{}, fmt.Errorf("no eligible source files found in workspace to upload (skipped=%d)", skipped)
+		return PushResult{}, fmt.Errorf("no eligible source files found in workspace to push (skipped=%d)", skipped)
 	}
 
-	treeSHA, err := m.proxyCreateTree(ctx, proxy, entries)
+	// Base tree on headSHA so pushing a project subfolder preserves existing repo files safely!
+	treeSHA, err := m.proxyCreateTree(ctx, proxy, headSHA, entries)
 	if err != nil {
 		return PushResult{}, err
 	}
 	msg := strings.TrimSpace(req.Message)
 	if msg == "" {
-		msg = "OpencodeX cloud workspace sync"
+		msg = "OpencodeX GitHub workspace sync"
 	}
 	parents := []string{}
 	if headSHA != "" {
@@ -395,34 +604,44 @@ func (m *Manager) PushWorkspace(ctx context.Context, req PushRequest) (PushResul
 	if err != nil {
 		return PushResult{}, err
 	}
-	if err := m.proxyUpdateMainRef(ctx, proxy, commitSHA, false); err != nil {
+	// Strictly non-force update (force=false). Force-push is also hard-blocked in ScopedProxy.
+	if err := m.proxyUpdateBranchRef(ctx, proxy, branch, commitSHA); err != nil {
 		return PushResult{}, err
 	}
 
+	pushedAt := m.now()
+	nextAllowed := pushedAt.Add(time.Duration(cooldownSec) * time.Second).UnixMilli()
+
 	m.mu.Lock()
-	m.lastSyncMs = time.Now().UnixMilli()
+	m.lastPushAt = pushedAt
+	m.lastSyncMs = pushedAt.UnixMilli()
 	m.lastError = ""
+	lockedFull := m.lockedOwner + "/" + m.lockedRepo
 	m.mu.Unlock()
 
 	return PushResult{
-		CommitSHA:      commitSHA,
-		FilesUploaded:  len(entries),
-		FilesSkipped:   skipped,
-		SecretsBlocked: blocked,
-		Message:        fmt.Sprintf("Synced %d file(s) to Cloud Workspace (skipped %d, blocked %d secret(s))", len(entries), skipped, len(blocked)),
+		CommitSHA:           commitSHA,
+		FilesUploaded:       len(entries),
+		FilesSkipped:        skipped,
+		SecretsBlocked:      blocked,
+		CooldownSeconds:     cooldownSec,
+		NextPushAllowedAtMs: nextAllowed,
+		Message: fmt.Sprintf(
+			"Pushed %d file(s) to %s@%s (skipped %d, blocked %d secret(s); next push in %ds)",
+			len(entries), lockedFull, branch, skipped, len(blocked), cooldownSec,
+		),
 	}, nil
 }
 
-// DispatchWorkflow triggers a GitHub Actions workflow inside the Cloud Workspace
-// via the local ScopedProxy.
+// DispatchWorkflow triggers a GitHub Actions workflow inside the locked GitHub
+// Workspace repository via the local ScopedProxy.
 func (m *Manager) DispatchWorkflow(ctx context.Context, req DispatchRequest) (string, error) {
-	proxy, _, err := m.requireActiveProxy()
+	proxy, _, branch, err := m.requireActiveProxy()
 	if err != nil {
 		return "", err
 	}
 	wf := strings.TrimSpace(req.Workflow)
 	if wf == "" {
-		// Auto-discover first workflow if caller omitted the filename
 		discovered, derr := m.proxyFindFirstWorkflow(ctx, proxy)
 		if derr != nil || discovered == "" {
 			return "", fmt.Errorf("workflow filename is required (e.g. build.yml) and no existing workflow was found")
@@ -431,7 +650,7 @@ func (m *Manager) DispatchWorkflow(ctx context.Context, req DispatchRequest) (st
 	}
 	ref := strings.TrimSpace(req.Ref)
 	if ref == "" {
-		ref = "main"
+		ref = branch
 	}
 	payload := map[string]any{"ref": ref}
 	if len(req.Inputs) > 0 {
@@ -447,9 +666,10 @@ func (m *Manager) DispatchWorkflow(ctx context.Context, req DispatchRequest) (st
 	return fmt.Sprintf("Triggered GitHub Actions workflow %q on branch %s", wf, ref), nil
 }
 
-// ListRuns fetches recent GitHub Actions workflow runs via the local ScopedProxy.
+// ListRuns fetches recent GitHub Actions workflow runs for the locked repo via
+// the local ScopedProxy.
 func (m *Manager) ListRuns(ctx context.Context, limit int) ([]WorkflowRunInfo, error) {
-	proxy, _, err := m.requireActiveProxy()
+	proxy, _, _, err := m.requireActiveProxy()
 	if err != nil {
 		return nil, err
 	}
@@ -503,11 +723,10 @@ func (m *Manager) ListRuns(ctx context.Context, limit int) ([]WorkflowRunInfo, e
 }
 
 // PullAndDownloadBuild downloads source code and compiled build artifacts
-// (APKs, binaries, zips) from the Cloud Workspace into the local workspace.
-// If req.AutoClean is true, cleans the cloud repo contents right after a
-// verified local transfer while keeping the Cloud Workspace connected.
+// (APKs, binaries, zips) from the locked GitHub Workspace into the active
+// local Project Space / workspace folder. Never modifies or purges the remote repo.
 func (m *Manager) PullAndDownloadBuild(ctx context.Context, req PullRequest) (PullResult, error) {
-	proxy, _, err := m.requireActiveProxy()
+	proxy, _, branch, err := m.requireActiveProxy()
 	if err != nil {
 		return PullResult{}, err
 	}
@@ -526,12 +745,12 @@ func (m *Manager) PullAndDownloadBuild(ctx context.Context, req PullRequest) (Pu
 
 	res := PullResult{ArtifactFiles: []string{}}
 
-	// 1. Download & extract latest cloud source code into local workspace
+	// 1. Download & extract latest source code into local workspace / active project folder
 	if pullSrc {
 		srcTarget := strings.TrimSpace(req.SourceDir)
 		var destDir string
 		if srcTarget == "" {
-			destDir = filepath.Join(wsRoot, "cloud_source")
+			destDir = filepath.Join(wsRoot, "github_source")
 		} else if m.ws != nil {
 			resolved, jerr := m.ws.JailResolve(srcTarget)
 			if jerr != nil {
@@ -541,7 +760,7 @@ func (m *Manager) PullAndDownloadBuild(ctx context.Context, req PullRequest) (Pu
 		} else {
 			destDir = srcTarget
 		}
-		count, terr := m.downloadAndExtractSourceTarball(ctx, proxy, destDir)
+		count, terr := m.downloadAndExtractSourceTarball(ctx, proxy, branch, destDir)
 		if terr != nil {
 			return res, fmt.Errorf("pull source code: %w", terr)
 		}
@@ -549,7 +768,7 @@ func (m *Manager) PullAndDownloadBuild(ctx context.Context, req PullRequest) (Pu
 		res.SourceFilesPulled = count
 	}
 
-	// 2. Download & extract compiled build artifacts from target or latest run
+	// 2. Download & extract compiled build artifacts from target or latest completed run
 	targetRunID := req.RunID
 	if targetRunID <= 0 {
 		runs, rerr := m.ListRuns(ctx, 6)
@@ -566,16 +785,15 @@ func (m *Manager) PullAndDownloadBuild(ctx context.Context, req PullRequest) (Pu
 		res.RunID = targetRunID
 		artifacts, aerr := m.listRunArtifacts(ctx, proxy, targetRunID)
 		if aerr == nil && len(artifacts) > 0 {
-			// v5.2.0: an explicit BuildDir (the current chat's folder) overrides
-			// the workspace root as the artifact base. Invalid jail paths fall
-			// back to the workspace root instead of failing the whole pull.
+			// Preserve v5.2.0 Project Spaces: an explicit BuildDir (the active
+			// project/chat folder) overrides the workspace root as artifact base.
 			buildBase := wsRoot
 			if bd := strings.TrimSpace(req.BuildDir); bd != "" && m.ws != nil {
 				if resolved, berr := m.ws.JailResolve(bd); berr == nil {
 					buildBase = resolved
 				}
 			}
-			buildDir := filepath.Join(buildBase, "cloud_builds", fmt.Sprintf("run_%d", targetRunID))
+			buildDir := filepath.Join(buildBase, "github_builds", fmt.Sprintf("run_%d", targetRunID))
 			_ = os.MkdirAll(buildDir, 0o755)
 			for _, art := range artifacts {
 				if art.Expired {
@@ -592,103 +810,16 @@ func (m *Manager) PullAndDownloadBuild(ctx context.Context, req PullRequest) (Pu
 		}
 	}
 
-	if req.AutoClean {
-		if _, cerr := m.CleanWorkspaceRepo(ctx, CleanRequest{PullFirst: false}); cerr != nil {
-			return res, fmt.Errorf("transferred locally, but auto-clean failed: %w", cerr)
-		}
-		res.CleanedAfterPull = true
-	}
-
 	res.Message = fmt.Sprintf(
-		"Pulled %d source file(s) and %d compiled build file(s) into local workspace%s",
+		"Pulled %d source file(s) and %d compiled build file(s) into local workspace",
 		res.SourceFilesPulled,
 		len(res.ArtifactFiles),
-		func() string {
-			if res.CleanedAfterPull {
-				return " and cleaned cloud repo contents"
-			}
-			return ""
-		}(),
 	)
 	return res, nil
 }
 
-// CleanWorkspaceRepo purges ALL files, commit history, and old Actions runs
-// inside the Cloud Workspace repo (via a fresh orphan root commit force-pushed
-// to `main` + deleting Actions runs), while KEEPING the Cloud Workspace repo
-// alive and connected for the next build.
-func (m *Manager) CleanWorkspaceRepo(ctx context.Context, req CleanRequest) (CleanResult, error) {
-	proxy, _, err := m.requireActiveProxy()
-	if err != nil {
-		return CleanResult{}, err
-	}
-
-	var pulled *PullResult
-	if req.PullFirst {
-		pr, perr := m.PullAndDownloadBuild(ctx, PullRequest{
-			SourceDir: req.SourceDir,
-			AutoClean: false,
-		})
-		if perr != nil {
-			return CleanResult{}, fmt.Errorf("pre-clean local transfer failed (aborting clean to protect your files): %w", perr)
-		}
-		pulled = &pr
-	}
-
-	// 1. Create a fresh orphan root commit with only a blank placeholder README
-	//    and force-update refs/heads/main -> erases all code and git history!
-	blobSHA, err := m.proxyCreateBlob(ctx, proxy, []byte("# Cloud Workspace\n\nReady for next build.\n"))
-	if err != nil {
-		return CleanResult{}, fmt.Errorf("create clean blob: %w", err)
-	}
-	treeSHA, err := m.proxyCreateTree(ctx, proxy, []map[string]string{{
-		"path": "README.md",
-		"mode": "100644",
-		"type": "blob",
-		"sha":  blobSHA,
-	}})
-	if err != nil {
-		return CleanResult{}, fmt.Errorf("create clean tree: %w", err)
-	}
-	orphanSHA, err := m.proxyCreateCommit(ctx, proxy, "Reset cloud workspace", treeSHA, []string{})
-	if err != nil {
-		return CleanResult{}, fmt.Errorf("create orphan commit: %w", err)
-	}
-	if err := m.proxyUpdateMainRef(ctx, proxy, orphanSHA, true); err != nil {
-		return CleanResult{}, fmt.Errorf("reset main branch: %w", err)
-	}
-
-	// 2. Delete previous completed workflow runs & artifacts so no build outputs linger
-	deletedRuns := 0
-	if runs, rerr := m.ListRuns(ctx, 25); rerr == nil {
-		for _, r := range runs {
-			if r.Status == "completed" {
-				st, _, derr := m.proxyRequest(ctx, proxy, http.MethodDelete, fmt.Sprintf("actions/runs/%d", r.ID), nil)
-				if derr == nil && (st == http.StatusNoContent || st == http.StatusOK) {
-					deletedRuns++
-				}
-			}
-		}
-	}
-
-	m.mu.Lock()
-	m.lastCleanMs = time.Now().UnixMilli()
-	m.recentRuns = []WorkflowRunInfo{}
-	m.lastBuild = "cleaned"
-	m.lastError = ""
-	m.mu.Unlock()
-
-	return CleanResult{
-		OrphanCommitSHA: orphanSHA,
-		RunsDeleted:     deletedRuns,
-		PulledBefore:    pulled,
-		Message:         fmt.Sprintf("Cloud workspace contents & history purged (%d workflow run(s) deleted). Workspace remains connected and ready.", deletedRuns),
-	}, nil
-}
-
-// Disconnect logs out locally, stops the loopback ScopedProxy, and wipes the
-// PAT and scoped API key from memory (the remote repo is NOT deleted so
-// re-login finds it again automatically).
+// Disconnect logs out locally, stops the loopback ScopedProxy, switches back to
+// Local Workspace mode, and wipes the PAT from memory. Never touches any remote repo.
 func (m *Manager) Disconnect() Status {
 	m.mu.Lock()
 	if m.proxy != nil {
@@ -699,15 +830,21 @@ func (m *Manager) Disconnect() Status {
 	m.pat = ""
 	m.owner = ""
 	m.accountURL = ""
-	m.repoName = ""
-	m.workspaceID = ""
+	m.executionMode = ModeLocal
+	m.repoLocked = false
+	m.lockedOwner = ""
+	m.lockedRepo = ""
+	m.lockedBranch = ""
+	m.lockedPrivate = false
+	m.lastPushAt = time.Time{}
+	m.rateLimit = RateLimitInfo{}
+	m.availableRepos = []RepoInfo{}
 	m.lastSyncMs = 0
-	m.lastCleanMs = 0
 	m.lastBuild = ""
 	m.recentRuns = []WorkflowRunInfo{}
 	m.lastError = ""
 	m.mu.Unlock()
-	clearCloudEnvVars()
+	clearGitHubEnvVars()
 	return m.Status()
 }
 
@@ -716,7 +853,7 @@ func (m *Manager) Stop() {
 	m.Disconnect()
 }
 
-// Status returns the safe public snapshot (NEVER exposing PAT or raw repo name).
+// Status returns the safe public snapshot (NEVER exposing the real PAT).
 func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -730,26 +867,54 @@ func (m *Manager) Status() Status {
 		maskedKey = m.proxy.MaskedScopedKey()
 		proxyRunning = port > 0
 	}
+	lockedFull := ""
+	if m.repoLocked && m.lockedOwner != "" && m.lockedRepo != "" {
+		lockedFull = m.lockedOwner + "/" + m.lockedRepo
+	}
+	cooldownSec := clampCooldownSeconds(m.pushCooldownSec)
+	var nextAllowedMs int64
+	remSec := 0
+	if !m.lastPushAt.IsZero() {
+		nextAt := m.lastPushAt.Add(time.Duration(cooldownSec) * time.Second)
+		if rem := nextAt.Sub(m.now()); rem > 0 {
+			nextAllowedMs = nextAt.UnixMilli()
+			remSec = int(math.Ceil(rem.Seconds()))
+		}
+	}
+	mode := m.executionMode
+	if mode != ModeGitHub {
+		mode = ModeLocal
+	}
+	localBlocked := mode == ModeGitHub && m.connected && m.repoLocked && proxyRunning
 	runs := append([]WorkflowRunInfo(nil), m.recentRuns...)
+	repos := append([]RepoInfo(nil), m.availableRepos...)
 	return Status{
-		Connected:        m.connected,
-		GithubLogin:      m.owner,
-		AccountURL:       m.accountURL,
-		WorkspaceCreated: m.repoName != "" && proxyRunning,
-		WorkspaceID:      m.workspaceID,
-		Visibility:       m.visibility,
-		AutoClean:        m.autoClean,
-		ProxyRunning:     proxyRunning,
-		ProxyPort:        port,
-		ProxyURL:         proxyURL,
-		ScopedKeyMasked:  maskedKey,
-		Permissions:      []string{"contents:write", "actions:write", "workflows:write", "local-loopback-only"},
-		SecretGuardOn:    true,
-		LastSyncMs:       m.lastSyncMs,
-		LastCleanMs:      m.lastCleanMs,
-		LastBuildStatus:  m.lastBuild,
-		RecentRuns:       runs,
-		LastError:        m.lastError,
+		Connected:            m.connected,
+		GithubLogin:          m.owner,
+		AccountURL:           m.accountURL,
+		ExecutionMode:        mode,
+		RepoLocked:           m.repoLocked && proxyRunning,
+		LockedRepoFullName:   lockedFull,
+		LockedRepoOwner:      m.lockedOwner,
+		LockedRepoName:       m.lockedRepo,
+		LockedRepoBranch:     m.lockedBranch,
+		LockedRepoPrivate:    m.lockedPrivate,
+		LocalBuildBlocked:    localBlocked,
+		ProxyRunning:         proxyRunning,
+		ProxyPort:            port,
+		ProxyURL:             proxyURL,
+		ScopedKeyMasked:      maskedKey,
+		Permissions:          []string{"contents:write", "actions:write", "workflows:write", "no-delete", "single-repo-lock"},
+		SecretGuardOn:        true,
+		PushCooldownSeconds:  cooldownSec,
+		NextPushAllowedAtMs:  nextAllowedMs,
+		CooldownRemainingSec: remSec,
+		RateLimit:            m.rateLimit,
+		AvailableRepos:       repos,
+		LastSyncMs:           m.lastSyncMs,
+		LastBuildStatus:      m.lastBuild,
+		RecentRuns:           runs,
+		LastError:            m.lastError,
 	}
 }
 
@@ -759,16 +924,52 @@ func (m *Manager) setError(msg string) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) requireActiveProxy() (*ScopedProxy, string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.connected || m.proxy == nil || m.repoName == "" {
-		return nil, "", fmt.Errorf("cloud workspace is not active — connect GitHub and tap Create Cloud Workspace first")
+func (m *Manager) recordRateLimit(rl RateLimitInfo) {
+	if rl.Limit <= 0 && rl.Remaining <= 0 && rl.Used <= 0 {
+		return
 	}
-	return m.proxy, m.pat, nil
+	m.mu.Lock()
+	m.rateLimit = rl
+	m.mu.Unlock()
 }
 
-// ── Direct GitHub control-plane calls (used ONLY by Connect & CreateOrFind) ──
+func (m *Manager) requireActiveProxy() (*ScopedProxy, string, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.connected || !m.repoLocked || m.proxy == nil || m.lockedRepo == "" {
+		return nil, "", "", fmt.Errorf("GitHub Workspace repo is not locked — connect GitHub, select a repository from the dropdown, and tap Lock Repo first")
+	}
+	branch := m.lockedBranch
+	if branch == "" {
+		branch = "main"
+	}
+	return m.proxy, m.pat, branch, nil
+}
+
+func (m *Manager) requireActiveProxyWithCooldownCheck() (*ScopedProxy, string, string, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.connected || !m.repoLocked || m.proxy == nil || m.lockedRepo == "" {
+		return nil, "", "", 0, fmt.Errorf("GitHub Workspace repo is not locked — connect GitHub, select a repository from the dropdown, and tap Lock Repo first")
+	}
+	cooldownSec := clampCooldownSeconds(m.pushCooldownSec)
+	if !m.lastPushAt.IsZero() {
+		nextAt := m.lastPushAt.Add(time.Duration(cooldownSec) * time.Second)
+		if rem := nextAt.Sub(m.now()); rem > 0 {
+			return nil, "", "", cooldownSec, &CooldownError{
+				RemainingSeconds: int(math.Ceil(rem.Seconds())),
+				NextAllowedAtMs:  nextAt.UnixMilli(),
+			}
+		}
+	}
+	branch := m.lockedBranch
+	if branch == "" {
+		branch = "main"
+	}
+	return m.proxy, m.pat, branch, cooldownSec, nil
+}
+
+// ── Direct GitHub control-plane calls (Connect, ListRepos, LockRepo verify, RateLimit) ──
 
 func (m *Manager) githubDirectRequest(ctx context.Context, pat, method, path string, body any) (int, []byte, error) {
 	var rdr io.Reader
@@ -786,7 +987,7 @@ func (m *Manager) githubDirectRequest(ctx context.Context, pat, method, path str
 	req.Header.Set("Authorization", "Bearer "+pat)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "OpencodeX-CloudWorkspace/5.1.0")
+	req.Header.Set("User-Agent", "OpencodeX-GitHubWorkspace/5.3.0")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -795,6 +996,9 @@ func (m *Manager) githubDirectRequest(ctx context.Context, pat, method, path str
 		return 0, nil, fmt.Errorf("GitHub request failed: %s", scrubToken(err.Error(), pat))
 	}
 	defer resp.Body.Close()
+	if rl, ok := parseRateLimitHeaders(resp.Header); ok {
+		m.recordRateLimit(rl)
+	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 	return resp.StatusCode, data, nil
 }
@@ -819,92 +1023,7 @@ func (m *Manager) fetchAuthenticatedLogin(ctx context.Context, pat string) (stri
 	return strings.TrimSpace(u.Login), nil
 }
 
-func (m *Manager) repoExistsOnGitHub(ctx context.Context, pat, owner, repo string) bool {
-	status, _, err := m.githubDirectRequest(ctx, pat, http.MethodGet, "/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repo), nil)
-	return err == nil && status == http.StatusOK
-}
-
-func (m *Manager) findExistingWorkspaceRepo(ctx context.Context, pat, owner string) (string, bool, int64, error) {
-	status, body, err := m.githubDirectRequest(ctx, pat, http.MethodGet, "/user/repos?affiliation=owner&sort=updated&per_page=100", nil)
-	if err != nil {
-		return "", false, 0, err
-	}
-	if status != http.StatusOK {
-		return "", false, 0, fmt.Errorf("could not list GitHub repositories (HTTP %d): %s", status, truncateStr(string(body), 180))
-	}
-	var repos []struct {
-		ID          int64    `json:"id"`
-		Name        string   `json:"name"`
-		Private     bool     `json:"private"`
-		Description string   `json:"description"`
-		Topics      []string `json:"topics"`
-		Owner       struct {
-			Login string `json:"login"`
-		} `json:"owner"`
-	}
-	if err := json.Unmarshal(body, &repos); err != nil {
-		return "", false, 0, err
-	}
-	for _, r := range repos {
-		if !strings.EqualFold(r.Owner.Login, owner) {
-			continue
-		}
-		if !strings.HasPrefix(r.Name, workspaceRepoPrefix) {
-			continue
-		}
-		hasMarker := strings.Contains(r.Description, workspaceMarker)
-		if !hasMarker {
-			for _, t := range r.Topics {
-				if t == workspaceTopic {
-					hasMarker = true
-					break
-				}
-			}
-		}
-		if hasMarker {
-			return r.Name, r.Private, r.ID, nil
-		}
-	}
-	return "", false, 0, nil
-}
-
-func (m *Manager) createRandomWorkspaceRepo(ctx context.Context, pat string, isPrivate bool) (string, int64, error) {
-	var rnd [6]byte
-	_, _ = rand.Read(rnd[:])
-	repoName := workspaceRepoPrefix + hex.EncodeToString(rnd[:])
-
-	status, body, err := m.githubDirectRequest(ctx, pat, http.MethodPost, "/user/repos", map[string]any{
-		"name":        repoName,
-		"description": workspaceMarker + " Managed OpencodeX Cloud Build Workspace",
-		"private":     isPrivate,
-		"auto_init":   true,
-		"has_issues":  false,
-		"has_wiki":    false,
-	})
-	if err != nil {
-		return "", 0, err
-	}
-	if status != http.StatusCreated && status != http.StatusOK {
-		return "", 0, fmt.Errorf("GitHub refused workspace repo creation (HTTP %d — ensure PAT has repo + workflow permissions): %s", status, truncateStr(string(body), 200))
-	}
-	var created struct {
-		ID   int64  `json:"id"`
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(body, &created); err != nil || created.Name == "" {
-		return repoName, 0, nil
-	}
-	return created.Name, created.ID, nil
-}
-
-func (m *Manager) applyWorkspaceTopic(ctx context.Context, pat, owner, repoName string) error {
-	_, _, err := m.githubDirectRequest(ctx, pat, http.MethodPut, "/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repoName)+"/topics", map[string]any{
-		"names": []string{workspaceTopic},
-	})
-	return err
-}
-
-// ── ScopedProxy client helpers (ALL workspace data & Actions go through 127.0.0.1:<port>) ──
+// ── ScopedProxy client helpers (ALL locked-repo data & Actions go through 127.0.0.1:<port>) ──
 
 func (m *Manager) proxyRequest(ctx context.Context, proxy *ScopedProxy, method, subPath string, body any) (int, []byte, error) {
 	var rdr io.Reader
@@ -932,8 +1051,8 @@ func (m *Manager) proxyRequest(ctx context.Context, proxy *ScopedProxy, method, 
 	return resp.StatusCode, data, err
 }
 
-func (m *Manager) proxyGetMainRefSHA(ctx context.Context, proxy *ScopedProxy) (string, error) {
-	status, body, err := m.proxyRequest(ctx, proxy, http.MethodGet, "git/ref/heads/main", nil)
+func (m *Manager) proxyGetBranchRefSHA(ctx context.Context, proxy *ScopedProxy, branch string) (string, error) {
+	status, body, err := m.proxyRequest(ctx, proxy, http.MethodGet, "git/ref/heads/"+branch, nil)
 	if err != nil {
 		return "", err
 	}
@@ -971,10 +1090,12 @@ func (m *Manager) proxyCreateBlob(ctx context.Context, proxy *ScopedProxy, raw [
 	return parsed.SHA, nil
 }
 
-func (m *Manager) proxyCreateTree(ctx context.Context, proxy *ScopedProxy, entries any) (string, error) {
-	status, body, err := m.proxyRequest(ctx, proxy, http.MethodPost, "git/trees", map[string]any{
-		"tree": entries,
-	})
+func (m *Manager) proxyCreateTree(ctx context.Context, proxy *ScopedProxy, baseTreeSHA string, entries any) (string, error) {
+	payload := map[string]any{"tree": entries}
+	if baseTreeSHA != "" {
+		payload["base_tree"] = baseTreeSHA
+	}
+	status, body, err := m.proxyRequest(ctx, proxy, http.MethodPost, "git/trees", payload)
 	if err != nil {
 		return "", err
 	}
@@ -1011,10 +1132,10 @@ func (m *Manager) proxyCreateCommit(ctx context.Context, proxy *ScopedProxy, msg
 	return parsed.SHA, nil
 }
 
-func (m *Manager) proxyUpdateMainRef(ctx context.Context, proxy *ScopedProxy, sha string, force bool) error {
-	status, body, err := m.proxyRequest(ctx, proxy, http.MethodPatch, "git/refs/heads/main", map[string]any{
+func (m *Manager) proxyUpdateBranchRef(ctx context.Context, proxy *ScopedProxy, branch, sha string) error {
+	status, body, err := m.proxyRequest(ctx, proxy, http.MethodPatch, "git/refs/heads/"+branch, map[string]any{
 		"sha":   sha,
-		"force": force,
+		"force": false,
 	})
 	if err != nil {
 		return err
@@ -1074,8 +1195,8 @@ func (m *Manager) listRunArtifacts(ctx context.Context, proxy *ScopedProxy, runI
 	return out, nil
 }
 
-func (m *Manager) downloadAndExtractSourceTarball(ctx context.Context, proxy *ScopedProxy, destDir string) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxy.BaseURL()+"/gh/workspace/tarball/main", nil)
+func (m *Manager) downloadAndExtractSourceTarball(ctx context.Context, proxy *ScopedProxy, branch, destDir string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxy.BaseURL()+"/gh/workspace/tarball/"+branch, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -1227,27 +1348,74 @@ func (m *Manager) downloadAndUnzipArtifact(ctx context.Context, proxy *ScopedPro
 
 // ── Helpers & Secret Guards ──
 
-func normalizeVisibility(v string) string {
-	if strings.EqualFold(strings.TrimSpace(v), "private") {
-		return "private"
+func parseOwnerRepo(raw, defaultOwner string) (string, string, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.Trim(s, "/")
+	if s == "" {
+		return "", "", fmt.Errorf("select a repository from the dropdown first")
 	}
-	return "public"
+	var owner, repo string
+	if strings.Contains(s, "/") {
+		parts := strings.Split(s, "/")
+		if len(parts) != 2 {
+			return "", "", fmt.Errorf("invalid repository name %q (expected owner/repo)", raw)
+		}
+		owner = strings.TrimSpace(parts[0])
+		repo = strings.TrimSpace(parts[1])
+	} else {
+		owner = strings.TrimSpace(defaultOwner)
+		repo = s
+	}
+	if !githubOwnerRe.MatchString(owner) || !githubRepoRe.MatchString(repo) || repo == "." || repo == ".." {
+		return "", "", fmt.Errorf("invalid repository %q", raw)
+	}
+	return owner, repo, nil
 }
 
-func deriveSevenDigitWorkspaceID(owner, repoName string, repoID int64) string {
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", owner, repoName, repoID)))
-	num := 1000000 + (binary.BigEndian.Uint32(h[:4]) % 9000000)
-	return fmt.Sprintf("CW-%07d", num)
+func normalizeMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ModeLocal:
+		return ModeLocal
+	case ModeGitHub:
+		return ModeGitHub
+	default:
+		return ""
+	}
 }
 
-func clearCloudEnvVars() {
+func clampCooldownSeconds(sec int) int {
+	if sec < MinPushCooldownSeconds {
+		return MinPushCooldownSeconds
+	}
+	if sec > MaxPushCooldownSeconds {
+		return MaxPushCooldownSeconds
+	}
+	return sec
+}
+
+func publishGitHubEnvVars(proxyURL, scopedKey, lockedRepoFull, mode string) {
+	_ = os.Setenv("OCODEX_GITHUB_PROXY_URL", proxyURL)
+	_ = os.Setenv("OCODEX_GITHUB_API_KEY", scopedKey)
+	_ = os.Setenv("OCODEX_GITHUB_LOCKED_REPO", lockedRepoFull)
+	_ = os.Setenv("OCODEX_WORKSPACE_MODE", mode)
+	// Keep legacy alias env vars in sync for child scripts
+	_ = os.Setenv("OCODEX_CLOUD_PROXY_URL", proxyURL)
+	_ = os.Setenv("OCODEX_CLOUD_API_KEY", scopedKey)
+}
+
+func clearGitHubEnvVars() {
+	_ = os.Unsetenv("OCODEX_GITHUB_PROXY_URL")
+	_ = os.Unsetenv("OCODEX_GITHUB_API_KEY")
+	_ = os.Unsetenv("OCODEX_GITHUB_LOCKED_REPO")
+	_ = os.Setenv("OCODEX_WORKSPACE_MODE", ModeLocal)
 	_ = os.Unsetenv("OCODEX_CLOUD_PROXY_URL")
 	_ = os.Unsetenv("OCODEX_CLOUD_API_KEY")
 }
 
 func isExcludedDir(name, relSlash string) bool {
 	switch name {
-	case ".git", ".gradle", "build", "node_modules", ".idea", ".venv", "__pycache__", "cloud_builds", "cloud_source", ".aistudio", "dist", "target":
+	case ".git", ".gradle", "build", "node_modules", ".idea", ".venv", "__pycache__", "cloud_builds", "cloud_source", "github_builds", "github_source", ".aistudio", "dist", "target":
 		return true
 	}
 	return strings.HasPrefix(relSlash, "app/build")

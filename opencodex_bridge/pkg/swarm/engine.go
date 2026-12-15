@@ -878,6 +878,11 @@ func (e *Engine) executeTask(botID, taskID string) {
 }
 
 func (e *Engine) runShellStep(parentCtx context.Context, dir, command string) (int, int64, string) {
+	if e.ws != nil {
+		if reason := e.ws.CheckCommandGuard(command); reason != "" {
+			return 126, 0, reason
+		}
+	}
 	// On low available RAM (< 450 MB, e.g. 4 GB Android phone in Light Sleep),
 	// serialize subprocess launches through lowMemGate to avoid Android LMK OOM kills.
 	heldMemGate := false
